@@ -1,7 +1,7 @@
 fastapi
 uvicorn[standard]
 python-multipart
-PyJWT
+PyJWT[crypto]
 httpx
 ebooklib
 pypdf

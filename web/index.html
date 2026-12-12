@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <link rel="manifest" href="/manifest.webmanifest">
 <title>Bookplate — your ebook library</title>
-<link rel="stylesheet" href="/app.css?v=12">
+<link rel="stylesheet" href="/app.css?v=13">
 </head>
 <body>
 <script>
@@ -57,11 +57,15 @@ addEventListener("load", () => setTimeout(() => {
   <form id="auth-form">
     <input type="text" id="auth-user" placeholder="Username" autocomplete="username" required>
     <input type="password" id="auth-pass" placeholder="Password" autocomplete="current-password" required>
-    <div class="error-line" id="auth-error" role="alert"></div>
-    <div class="result-sub" id="auth-ok" hidden>Account created — waiting for admin approval.</div>
     <button class="btn-primary" id="auth-submit" type="submit">Sign in</button>
     <button class="btn-ghost" id="auth-toggle" type="button">New here? Create an account</button>
   </form>
+  <div id="auth-sso" hidden>
+    <div class="auth-divider" id="auth-divider"><span>or</span></div>
+    <a class="btn-primary" id="auth-oidc-btn" href="/api/auth/oidc/login">Sign in with Pocket ID</a>
+  </div>
+  <div class="error-line" id="auth-error" role="alert"></div>
+  <div class="result-sub" id="auth-ok" hidden>Account created — waiting for admin approval.</div>
 </section>
 
 <section id="app-view" hidden>
@@ -190,6 +194,7 @@ addEventListener("load", () => setTimeout(() => {
           <div class="admin-tabs" role="tablist">
             <button class="btn-ghost admin-tab active" data-tab="devices" type="button">Kindle devices</button>
             <button class="btn-ghost admin-tab" data-tab="api" type="button">API</button>
+            <button class="btn-ghost admin-tab" data-tab="sso" type="button" hidden>Single Sign-On</button>
             <button class="btn-ghost admin-tab" data-tab="users" type="button" hidden>Users</button>
             <button class="btn-ghost admin-tab" data-tab="settings" type="button" hidden>App settings</button>
             <button class="btn-ghost admin-tab" data-tab="zlib" type="button" hidden>Z-Library</button>
@@ -249,8 +254,47 @@ addEventListener("load", () => setTimeout(() => {
                 <option value="approval">new accounts need admin approval</option>
                 <option value="closed">registration closed</option>
               </select>
+              <h3>Single Sign-On (OIDC / Pocket ID)</h3>
+              <label class="check-row"><input type="checkbox" id="set-oidc-enabled"> enabled</label>
+              <input type="text" id="set-oidc-name" placeholder="button display name (default Pocket ID)">
+              <input type="url" id="set-oidc-issuer" placeholder="issuer URL, e.g. https://id.example.com">
+              <input type="text" id="set-oidc-client-id" placeholder="client ID">
+              <div class="secret-row"><input type="password" id="set-oidc-client-secret" placeholder="client secret (optional for public PKCE clients)" autocomplete="new-password">
+                <button type="button" class="btn-ghost link" data-clear="oidc.client_secret">clear</button></div>
+              <input type="url" id="set-oidc-public-url" placeholder="Bookplate public URL (optional, e.g. https://books.example.com)">
+              <div id="oidc-callback-row"><input type="text" id="oidc-callback-url" readonly aria-label="OIDC callback URL">
+                <button type="button" class="btn-ghost" id="oidc-copy-cb">Copy callback</button></div>
+              <input type="text" id="set-oidc-scopes" placeholder="scopes (default: openid profile email groups)">
+              <select id="set-oidc-provision">
+                <option value="auto">provision: auto-create active users</option>
+                <option value="approval">provision: new SSO users need admin approval</option>
+                <option value="existing_only">provision: existing linked accounts only</option>
+              </select>
+              <select id="set-oidc-autolink">
+                <option value="off">auto-link: off (link manually in Settings)</option>
+                <option value="email">auto-link: match verified email to username</option>
+                <option value="username">auto-link: match preferred_username to username</option>
+              </select>
+              <input type="text" id="set-oidc-allowed-group" placeholder="allowed group(s), comma-separated (optional)">
+              <input type="text" id="set-oidc-admin-group" placeholder="admin group name (optional)">
+              <label class="check-row"><input type="checkbox" id="set-oidc-disable-local"> disable local password login</label>
+              <div class="secret-row">
+                <button type="button" class="btn-ghost" id="oidc-test-btn">Test connection</button>
+                <span class="result-sub" id="oidc-test-result"></span>
+              </div>
+              <p class="result-sub">To use SSO with an existing local account (such as <code>admin</code>), link it under <em>Settings → Single Sign-On</em> before signing in via SSO.</p>
               <button class="btn-primary" id="settings-save" type="submit">Save settings</button>
             </form>
+          </section>
+
+          <section id="admin-sso" hidden>
+            <h3>Single Sign-On</h3>
+            <p class="result-sub" id="sso-status-line"></p>
+            <div class="au-actions">
+              <button type="button" class="btn-primary" id="sso-link-btn" hidden>Link Pocket ID</button>
+              <button type="button" class="btn-danger" id="sso-unlink-btn" hidden>Unlink</button>
+            </div>
+            <p class="result-sub" id="sso-pw-hint" hidden>This account signs in via SSO only and has no local password. To connect OPDS reader apps (KyBook, MapleRead, Yomu), create an API token under the <strong>API</strong> tab and use it as your OPDS password.</p>
           </section>
 
           <section id="admin-zlib" hidden>
@@ -430,6 +474,6 @@ addEventListener("load", () => setTimeout(() => {
 
 <div id="transfers" aria-live="polite"></div>
 
-<script type="module" src="/app.js?v=30"></script>
+<script type="module" src="/app.js?v=32"></script>
 </body>
 </html>

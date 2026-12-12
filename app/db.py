@@ -16,6 +16,15 @@ CREATE TABLE IF NOT EXISTS users(
   status TEXT NOT NULL DEFAULT 'active',
   created_at TEXT DEFAULT (datetime('now'))
 );
+CREATE TABLE IF NOT EXISTS oidc_identities(
+  id INTEGER PRIMARY KEY,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  issuer TEXT NOT NULL,
+  sub TEXT NOT NULL,
+  email TEXT NOT NULL DEFAULT '',
+  created_at TEXT DEFAULT (datetime('now')),
+  UNIQUE(issuer, sub)
+);
 -- app-managed settings (DB value wins over env fallback; see app/settings.py)
 CREATE TABLE IF NOT EXISTS settings(
   key TEXT PRIMARY KEY,

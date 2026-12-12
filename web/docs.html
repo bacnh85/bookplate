@@ -228,8 +228,10 @@ curl -H "Authorization: Bearer bp_YOUR_TOKEN" -H "Content-Type: application/json
   way reader apps browse and download from a library. Point your iOS reader app at:</p>
   <pre><code>http://&lt;your-server&gt;:8480/opds</code></pre>
   <p>Sign in with your <strong>Bookplate username and password</strong> (HTTP Basic auth) —
-  not an API token. You'll see every book you own plus books shared with you, with covers,
-  descriptions and one-tap downloads.</p>
+  not an API token. <strong>SSO-only accounts</strong> (without a local password) are the
+  exception: create a personal <code>bp_…</code> token under <em>Settings → API</em> and
+  use it as your OPDS password. You'll see every book you own plus books shared with you,
+  with covers, descriptions and one-tap downloads.</p>
 
   <h4>Adding the catalog on iOS</h4>
   <ul>
@@ -377,6 +379,13 @@ docker compose up -d
     STARTTLS/SSL, credentials) and the sender address users must approve in their Amazon
     account.</li>
     <li><strong>Registration</strong> — approval-required or closed.</li>
+    <li><strong>Single Sign-On (OIDC / Pocket ID)</strong> — create an OIDC client in Pocket
+    ID (confidential with a client secret, or public with PKCE) and paste the Callback URL
+    shown under <em>Admin → App settings</em> (<code>https://&lt;your-host&gt;/api/auth/oidc/callback</code>).
+    Set the Pocket ID issuer URL, client ID, optional client secret, and test the connection.
+    Existing local users link their Pocket ID under <em>Settings → Single Sign-On</em> (auto-link
+    defaults to off). Link at least one active admin before enabling <em>disable local password login</em>.
+    In emergencies, set <code>BOOKPLATE_ALLOW_LOCAL_LOGIN=1</code> to re-enable password sign-in.</li>
   </ul>
 
   <h4>Z-Library administration</h4>

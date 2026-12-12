@@ -7,7 +7,7 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <title>Reader — Bookplate</title>
 <link rel="manifest" href="/manifest.webmanifest">
-<link rel="stylesheet" href="/app.css?v=10">
+<link rel="stylesheet" href="/app.css?v=13">
 <link rel="preload" href="/fonts/Literata-VF.woff2" as="font" type="font/woff2" crossorigin>
 <style>
   @font-face {
@@ -276,7 +276,7 @@ body:not(.chrome-hidden) #peek { visibility: hidden; }
   </div>
 </div>
 <div id="peek"><span id="reading-now"></span></div>
-<script type="module" src="/reader.js?v=20"></script>
+<script type="module" src="/reader.js?v=21"></script>
 <script>
 if ("serviceWorker" in navigator) addEventListener("load", () =>
   navigator.serviceWorker.register("/sw.js").catch(() => {}));

@@ -12,6 +12,7 @@ from fastapi import Depends, HTTPException, Request
 from .db import DATA_DIR, conn
 
 _ITERATIONS = 200_000
+NO_PASSWORD_HASH = "!oidc"
 # legacy location (repo-root data/) — migrated to DATA_DIR on first use so
 # BOOKPLATE_DATA_DIR deployments keep their secret on the managed volume
 _LEGACY_SECRET = Path(__file__).resolve().parent.parent / "data" / ".secret"
@@ -60,6 +61,22 @@ def make_token(user_id: int) -> str:
     )
 
 
+def session_user(token_str: str):
+    """Return active user row for a valid session JWT, or None."""
+    if not token_str:
+        return None
+    try:
+        payload = jwt.decode(token_str, _secret(), algorithms=["HS256"])
+        user_id = int(payload["sub"])
+    except Exception:
+        return None
+    with conn() as con:
+        row = con.execute("SELECT * FROM users WHERE id=?", (user_id,)).fetchone()
+    if not row or row["status"] != "active":
+        return None
+    return row
+
+
 def make_api_token() -> tuple[str, str]:
     """External-tool bearer token: raw `bp_…` shown once, sha256 hash stored."""
     raw = "bp_" + secrets.token_urlsafe(32)
@@ -74,6 +91,12 @@ def _reject_inactive(row) -> None:
         raise HTTPException(403, "account disabled")
 
 
+def has_password(row) -> bool:
+    """True when the account has a real PBKDF2 hash (False for SSO-only '!oidc' accounts)."""
+    pw_hash = row["password_hash"] or ""
+    return ":" in pw_hash
+
+
 def _user_from_basic(request: Request):
     header = request.headers.get("Authorization", "")
     if not header.startswith("Basic "):
@@ -83,11 +106,22 @@ def _user_from_basic(request: Request):
     except Exception:
         return None
     # same normalization as the JSON login path: OPDS clients may send any case
-    row = conn().execute("SELECT * FROM users WHERE username=?",
-                         (user.strip().lower(),)).fetchone()
-    if row and verify_password(pw, row["password_hash"]):
-        _reject_inactive(row)
-        return row
+    with conn() as con:
+        row = con.execute("SELECT * FROM users WHERE username=?",
+                          (user.strip().lower(),)).fetchone()
+        if not row:
+            return None
+        if verify_password(pw, row["password_hash"]):
+            _reject_inactive(row)
+            return row
+        if not has_password(row) and pw.startswith("bp_"):
+            h = hashlib.sha256(pw.encode()).hexdigest()
+            if con.execute(
+                "SELECT 1 FROM api_tokens WHERE user_id=? AND token_hash=?",
+                (row["id"], h),
+            ).fetchone():
+                _reject_inactive(row)
+                return row
     return None
 
 

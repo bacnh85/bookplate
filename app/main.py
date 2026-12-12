@@ -9,15 +9,16 @@ import time
 from contextlib import asynccontextmanager, suppress
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from urllib.parse import urlencode
 
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import db, metadata, opds, settings, ai
+from . import db, metadata, oidc, opds, settings, ai
 from .annas_client import AnnasConfigError, AnnasUnavailable, annas
-from .auth import AdminDep, UserDep, admin_required, hash_password, make_token, verify_password
+from .auth import AdminDep, UserDep, admin_required, has_password, hash_password, make_token, session_user, verify_password
 from .auth import make_api_token
 from .kindle import KindleError, smtp_ready, send as kindle_send
 from .storage import book_path, cover_path, ensure_linearized, linearized_path, sha256_file, store_file
@@ -79,8 +80,15 @@ class Credentials(BaseModel):
     password: str
 
 
+@app.get("/api/auth/config")
+def auth_config():
+    return oidc.public_config()
+
+
 @app.post("/api/auth/register")
 def register(c: Credentials):
+    if not oidc.local_login_allowed():
+        raise HTTPException(403, "local password login is disabled")
     u = c.username.strip().lower()
     if not u or len(c.password) < 6:
         raise HTTPException(400, "username and password (>=6 chars) required")
@@ -97,7 +105,9 @@ def register(c: Credentials):
 
 
 @app.post("/api/auth/login")
-def login(c: Credentials, response: Response):
+def login(c: Credentials, response: Response, request: Request = None):
+    if not oidc.local_login_allowed():
+        raise HTTPException(403, "local password login is disabled")
     with db.conn() as con:
         row = con.execute(
             "SELECT * FROM users WHERE username=?",
@@ -109,21 +119,150 @@ def login(c: Credentials, response: Response):
     if row["status"] == "disabled":
         raise HTTPException(403, "account disabled")
     token = make_token(row["id"])
-    _set_session(response, token)
+    _set_session(response, token, request)
     return {"token": token}
 
 
-def _set_session(response: Response, token: str) -> None:
+@app.post("/api/auth/session")
+def auth_session(request: Request):
+    """Exchange the HttpOnly session cookie (set by SSO callback) for a bearer token."""
+    cookie_tok = request.cookies.get("session", "")
+    row = session_user(cookie_tok)
+    return {"token": cookie_tok if row else None}
+
+
+@app.post("/api/auth/logout")
+def auth_logout(response: Response):
+    response.delete_cookie("session", path="/", samesite="lax", httponly=True)
+    return {"ok": True}
+
+
+def _set_session(response: Response, token: str, request: Request | None = None) -> None:
     """Cookie fallback so <img>/OPDS clients authenticate without headers."""
-    response.set_cookie("session", token, httponly=True, samesite="lax",
-                        max_age=30 * 86400)
+    response.set_cookie(
+        "session",
+        token,
+        httponly=True,
+        samesite="lax",
+        secure=oidc.is_https(request) if request else False,
+        max_age=30 * 86400,
+    )
+
+
+def _oidc_redirect(params: dict[str, str], request: Request) -> RedirectResponse:
+    resp = RedirectResponse("/?" + urlencode(params), status_code=302)
+    resp.delete_cookie("oidc_state", path="/", samesite="lax", httponly=True)
+    return resp
+
+
+@app.get("/api/auth/oidc/login")
+async def oidc_login(request: Request):
+    try:
+        auth_url, cookie_token = await oidc.begin_auth(request, mode="login")
+    except oidc.OidcError as e:
+        return _oidc_redirect({"sso_error": str(e)}, request)
+    resp = RedirectResponse(auth_url, status_code=302)
+    resp.set_cookie(
+        "oidc_state",
+        cookie_token,
+        httponly=True,
+        samesite="lax",
+        secure=oidc.is_https(request),
+        max_age=600,
+    )
+    return resp
+
+
+@app.post("/api/auth/oidc/link")
+async def oidc_link_start(request: Request, response: Response, user=UserDep):
+    try:
+        auth_url, cookie_token = await oidc.begin_auth(
+            request, mode="link", link_user_id=user["id"]
+        )
+    except oidc.OidcError as e:
+        raise HTTPException(400, str(e))
+    response.set_cookie(
+        "oidc_state",
+        cookie_token,
+        httponly=True,
+        samesite="lax",
+        secure=oidc.is_https(request),
+        max_age=600,
+    )
+    return {"url": auth_url}
+
+
+@app.delete("/api/auth/oidc/link")
+def oidc_unlink_self(user=UserDep):
+    if not has_password(user):
+        raise HTTPException(409, "set a local password before unlinking SSO")
+    with db.conn() as con:
+        con.execute("DELETE FROM oidc_identities WHERE user_id=?", (user["id"],))
+    return {"ok": True}
+
+
+@app.get("/api/auth/oidc/callback")
+async def oidc_callback(
+    request: Request,
+    code: str = "",
+    state: str = "",
+    error: str = "",
+    error_description: str = "",
+):
+    if error:
+        return _oidc_redirect({"sso_error": error_description or error}, request)
+    mode = "login"
+    try:
+        st = oidc.consume_state(state, request.cookies.get("oidc_state"))
+        mode = st.get("mode", "login")
+        if not code:
+            raise oidc.OidcError("missing authorization code")
+        issuer = settings.get("oidc.issuer").strip()
+        client_id = settings.get("oidc.client_id").strip()
+        doc = await oidc.fetch_discovery(issuer)
+        tok = await oidc.exchange_code(doc, code, st["redirect_uri"], st["code_verifier"])
+        claims = await oidc.verify_id_token(tok["id_token"], doc, client_id, st["nonce"])
+        if tok.get("access_token"):
+            userinfo = await oidc.fetch_userinfo(doc, tok["access_token"], str(claims["sub"]))
+            claims = oidc.merge_claims(claims, userinfo)
+        with db.conn() as con:
+            user = oidc.resolve_user(
+                con,
+                doc["issuer"],
+                claims,
+                mode=mode,
+                link_user_id=st.get("link_user_id"),
+            )
+    except oidc.OidcPendingError as e:
+        return _oidc_redirect({"sso_ok": str(e)}, request)
+    except oidc.OidcError as e:
+        params = {"sso_error": str(e)}
+        if mode == "link":
+            params["tab"] = "sso"
+        return _oidc_redirect(params, request)
+
+    if mode == "link":
+        return _oidc_redirect({"sso": "linked"}, request)
+
+    token = make_token(user["id"])
+    resp = _oidc_redirect({"sso": "1"}, request)
+    _set_session(resp, token, request)
+    return resp
 
 
 @app.get("/api/me")
 def me(user=UserDep):
     devices = _devices(user["id"])
+    with db.conn() as con:
+        oidc_linked = bool(
+            con.execute("SELECT 1 FROM oidc_identities WHERE user_id=? LIMIT 1", (user["id"],)).fetchone()
+        )
     return {"id": user["id"], "username": user["username"],
             "role": user["role"], "status": user["status"],
+            "has_password": has_password(user),
+            "oidc_linked": oidc_linked,
+            "oidc_enabled": oidc.configured(),
+            "oidc_name": oidc.display_name(),
             "kindle": bool(smtp_ready() and devices), "devices": devices,
             "sources": {"zlib": zlib_accounts.configured(),
                         "annas": bool(settings.get("annas.secret_key")),
@@ -1296,10 +1435,19 @@ def _active_admin_others(con, uid: int) -> int:
 @app.get("/api/admin/users")
 def admin_users(admin=AdminDep):
     with db.conn() as con:
-        return [dict(r) for r in con.execute(
-            """SELECT u.id, u.username, u.role, u.status, u.created_at,
-               (SELECT COUNT(*) FROM user_books ub WHERE ub.user_id=u.id) AS books
-               FROM users u ORDER BY u.id""")]
+        rows = con.execute(
+            """SELECT u.id, u.username, u.password_hash, u.role, u.status, u.created_at,
+               (SELECT COUNT(*) FROM user_books ub WHERE ub.user_id=u.id) AS books,
+               EXISTS(SELECT 1 FROM oidc_identities oi WHERE oi.user_id=u.id) AS sso_linked
+               FROM users u ORDER BY u.id""").fetchall()
+    out = []
+    for r in rows:
+        d = dict(r)
+        d["has_password"] = has_password(r)
+        d["sso_linked"] = bool(d["sso_linked"])
+        d.pop("password_hash", None)
+        out.append(d)
+    return out
 
 
 @app.post("/api/admin/users")
@@ -1374,9 +1522,49 @@ def admin_reset_password(uid: int, req: PasswordReq, admin=AdminDep):
     return {"ok": True}
 
 
+@app.delete("/api/admin/users/{uid}/oidc")
+def admin_unlink_oidc(uid: int, admin=AdminDep):
+    with db.conn() as con:
+        row = con.execute("SELECT id, role, status, password_hash FROM users WHERE id=?", (uid,)).fetchone()
+        if not row:
+            _raise404()
+        if not has_password(row) and row["role"] == "admin" and row["status"] == "active" and _active_admin_others(con, uid) == 0:
+            raise HTTPException(409, "cannot unlink SSO from the last active admin without a password")
+        con.execute("DELETE FROM oidc_identities WHERE user_id=?", (uid,))
+    return {"ok": True}
+
+
+class OidcTestReq(BaseModel):
+    issuer: str | None = None
+
+
+@app.post("/api/admin/oidc/test")
+async def admin_oidc_test(req: OidcTestReq | None = None, admin=AdminDep):
+    try:
+        return await oidc.test_connection(req.issuer if req else None)
+    except oidc.OidcError as e:
+        raise HTTPException(400, str(e))
+
+
 # ---------- admin: z-library account management ----------
 
-SECRET_SETTINGS = {"zlib.password", "annas.secret_key", "ai.api_key", "kindle.smtp_password"}
+SECRET_SETTINGS = {
+    "zlib.password",
+    "annas.secret_key",
+    "ai.api_key",
+    "kindle.smtp_password",
+    "oidc.client_secret",
+}
+
+_SETTING_DEFAULTS = {
+    "registration": "approval",
+    "oidc.enabled": "0",
+    "oidc.display_name": "Pocket ID",
+    "oidc.scopes": "openid profile email groups",
+    "oidc.provision_mode": "auto",
+    "oidc.auto_link": "off",
+    "oidc.disable_local_login": "0",
+}
 
 
 def _mask(v: str) -> dict:
@@ -1387,7 +1575,7 @@ def _mask(v: str) -> dict:
 def admin_get_settings(admin=AdminDep):
     out = {}
     for key in settings.KEYS:
-        v = settings.get(key, "approval" if key == "registration" else "")
+        v = settings.get(key, _SETTING_DEFAULTS.get(key, ""))
         out[key] = _mask(v) if key in SECRET_SETTINGS else v
     return out
 
@@ -1407,8 +1595,36 @@ def admin_put_settings(req: SettingsReq, admin=AdminDep):
             raise HTTPException(400, "kindle.smtp_security must be starttls, ssl or none")
         if k == "kindle.smtp_port" and v and not v.isdigit():
             raise HTTPException(400, "kindle.smtp_port must be a number")
+        if k in ("oidc.enabled", "oidc.disable_local_login") and v not in ("", "0", "1"):
+            raise HTTPException(400, f"{k} must be '0' or '1'")
+        if k == "oidc.provision_mode" and v not in ("", "auto", "approval", "existing_only"):
+            raise HTTPException(400, "oidc.provision_mode must be auto, approval, or existing_only")
+        if k == "oidc.auto_link" and v not in ("", "off", "email", "username"):
+            raise HTTPException(400, "oidc.auto_link must be off, email, or username")
+        if k in ("oidc.issuer", "oidc.public_url") and v.strip():
+            u = v.strip()
+            if not (u.startswith("http://") or u.startswith("https://")):
+                raise HTTPException(400, f"{k} must start with http:// or https://")
+
+    eff_enabled = req.values.get("oidc.enabled", settings.get("oidc.enabled"))
+    eff_issuer = req.values.get("oidc.issuer", settings.get("oidc.issuer")).strip()
+    eff_client = req.values.get("oidc.client_id", settings.get("oidc.client_id")).strip()
+    eff_disable = req.values.get("oidc.disable_local_login", settings.get("oidc.disable_local_login"))
+    if eff_disable == "1":
+        if eff_enabled != "1" or not eff_issuer or not eff_client:
+            raise HTTPException(409, "configure and enable OIDC before disabling local login")
+        with db.conn() as con:
+            has_sso_admin = con.execute(
+                "SELECT 1 FROM oidc_identities oi JOIN users u ON u.id=oi.user_id "
+                "WHERE u.role='admin' AND u.status='active' LIMIT 1"
+            ).fetchone()
+        if not has_sso_admin:
+            raise HTTPException(409, "link at least one active admin to SSO before disabling local login")
+
     for k, v in req.values.items():  # validate all before writing any
         settings.set(k, v)
+    if any(k.startswith("oidc.") for k in req.values):
+        oidc.clear_cache()
     return {"ok": True}
 
 

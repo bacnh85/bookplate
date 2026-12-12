@@ -13,7 +13,11 @@ async function api(path, opts = {}) {
   return data;
 }
 
-function logout() { localStorage.removeItem("token"); location.reload(); }
+async function logout() {
+  try { await fetch("/api/auth/logout", { method: "POST" }); } catch { /* best-effort */ }
+  localStorage.removeItem("token");
+  location.reload();
+}
 
 /* ---------- xhr helper (fetch can't report upload/download progress) ---------- */
 function xhr(method, path, { body, responseType, onProgress, uploadProgress } = {}) {
@@ -71,6 +75,7 @@ applyTheme();
 let me_kindle = false;
 let me_sources = { zlib: false, annas: false, zlib_domain: "", annas_base: "" };
 let me_devices = [], me_role = "";
+let me_has_password = true, me_oidc_linked = false, me_oidc_enabled = false, me_oidc_name = "Pocket ID";
 
 /* ---------- transfer stack (upload progress) ---------- */
 function transferCard(name) {
@@ -91,6 +96,17 @@ function transferCard(name) {
 
 /* ---------- auth ---------- */
 let registerMode = false;
+async function loadAuthConfig() {
+  try {
+    const cfg = await api("/api/auth/config");
+    const name = cfg.oidc_name || "Pocket ID";
+    $("#auth-oidc-btn").textContent = `Sign in with ${name}`;
+    $("#auth-sso").hidden = !cfg.oidc_enabled;
+    $("#auth-form").hidden = !cfg.local_login;
+    $("#auth-divider").hidden = !(cfg.local_login && cfg.oidc_enabled);
+    $("#auth-toggle").hidden = cfg.registration === "closed";
+  } catch { /* offline or unreachable: keep local form visible */ }
+}
 $("#auth-toggle").onclick = () => {
   registerMode = !registerMode;
   $("#auth-submit").textContent = registerMode ? "Create account" : "Sign in";
@@ -100,6 +116,7 @@ $("#auth-form").onsubmit = async (e) => {
   e.preventDefault();
   $("#auth-error").textContent = "";
   $("#auth-ok").hidden = true;
+  $("#auth-ok").textContent = "Account created — waiting for admin approval.";
   $("#auth-submit").disabled = true;
   try {
     const fn = registerMode ? "/api/auth/register" : "/api/auth/login";
@@ -1450,9 +1467,29 @@ async function loadReadingStats() {
 
 /* ---------- boot ---------- */
 async function boot() {
+  const qs = new URLSearchParams(location.search);
+  const sso = qs.get("sso");
+  const ssoError = qs.get("sso_error");
+  const ssoOk = qs.get("sso_ok");
+  const ssoTab = qs.get("tab");
+  if (sso || ssoError || ssoOk || ssoTab) {
+    history.replaceState(null, "", location.pathname);
+  }
+  if (sso === "1") {
+    try {
+      const res = await api("/api/auth/session", { method: "POST" });
+      if (res.token) localStorage.setItem("token", res.token);
+    } catch { /* handled by !token() below */ }
+  }
   if (!token()) {
     $("#auth-view").hidden = false;
     $("#app-view").hidden = true;
+    await loadAuthConfig();
+    if (ssoError) $("#auth-error").textContent = ssoError;
+    if (ssoOk) {
+      $("#auth-ok").textContent = ssoOk;
+      $("#auth-ok").hidden = false;
+    }
     window.__booted = true;  // boot-fail watchdog stands down
     return;
   }
@@ -1463,6 +1500,11 @@ async function boot() {
     $("#user-name").textContent = me.username;
     $("#tab-settings").hidden = false;
     me_role = me.role;
+    me_has_password = me.has_password !== false;
+    me_oidc_linked = !!me.oidc_linked;
+    me_oidc_enabled = !!me.oidc_enabled;
+    me_oidc_name = me.oidc_name || "Pocket ID";
+    document.querySelector('.admin-tab[data-tab="sso"]').hidden = !(me_oidc_enabled || me_oidc_linked);
     document.querySelectorAll('.admin-tab[data-tab="users"],.admin-tab[data-tab="settings"],.admin-tab[data-tab="zlib"]')
       .forEach((b) => { b.hidden = me_role !== "admin"; });
     me_kindle = !!me.kindle;
@@ -1473,7 +1515,13 @@ async function boot() {
     me_sources = me.sources || me_sources;
     $("#ai-btn").hidden = !me_sources.ai;
     loadCollections();
-    show("home");
+    if (sso === "linked" || ssoTab === "sso") {
+      show("admin");
+      setAdminTab("sso");
+      if (ssoError) adminError(ssoError);
+    } else {
+      show("home");
+    }
     refreshQueue();  // badge + resume polling if jobs are active
     window.__booted = true;
   } catch (e) {
@@ -1540,20 +1588,48 @@ document.querySelectorAll(".admin-tab").forEach((b) => {
   b.onclick = () => setAdminTab(b.dataset.tab);
 });
 function setAdminTab(tab) {
-  if (me_role !== "admin" && tab !== "devices") tab = "devices";
+  if (me_role !== "admin" && !["devices", "api", "sso"].includes(tab)) tab = "devices";
   adminTab = tab;
   document.querySelectorAll(".admin-tab").forEach((b) =>
     b.classList.toggle("active", b.dataset.tab === tab));
-  ["devices", "users", "settings", "zlib", "api"].forEach((t) => { $(`#admin-${t}`).hidden = t !== tab; });
+  ["devices", "users", "settings", "zlib", "api", "sso"].forEach((t) => { $(`#admin-${t}`).hidden = t !== tab; });
   $("#admin-error").textContent = "";
   if (tab === "devices") loadDevices();
   if (tab === "users") loadAdminUsers();
   if (tab === "settings") loadAdminSettings();
   if (tab === "zlib") loadAdminZlib();
   if (tab === "api") loadTokens();
+  if (tab === "sso") loadUserSso();
 }
 const adminFail = (e) => { $("#admin-error").textContent = e.message; };
 const adminError = (msg) => { $("#admin-error").textContent = msg || ""; };
+
+/* ----- SSO tab (per-user link/unlink) ----- */
+function loadUserSso() {
+  const name = me_oidc_name || "Pocket ID";
+  $("#sso-link-btn").textContent = `Link ${name}`;
+  $("#sso-status-line").textContent = me_oidc_linked
+    ? `Your Bookplate account is linked to ${name}.`
+    : `Your Bookplate account is not linked to ${name}.`;
+  $("#sso-link-btn").hidden = me_oidc_linked || !me_oidc_enabled;
+  $("#sso-unlink-btn").hidden = !me_oidc_linked;
+  $("#sso-unlink-btn").disabled = !me_has_password;
+  $("#sso-pw-hint").hidden = me_has_password;
+}
+$("#sso-link-btn").onclick = async () => {
+  try {
+    const out = await api("/api/auth/oidc/link", { method: "POST" });
+    location.assign(out.url);
+  } catch (e) { adminFail(e); }
+};
+$("#sso-unlink-btn").onclick = async () => {
+  if (!await confirmDialog("Unlink SSO?", `You will no longer be able to sign in with ${me_oidc_name}.`, "Unlink")) return;
+  try {
+    await api("/api/auth/oidc/link", { method: "DELETE" });
+    me_oidc_linked = false;
+    loadUserSso();
+  } catch (e) { adminFail(e); }
+};
 
 /* ---------- docs ---------- */
 let docsTab = "api", docsLoaded = false;
@@ -1629,6 +1705,7 @@ async function loadAdminUsers() {
     row.innerHTML = `
       <div class="au-email">${esc(u.username)}</div>
       <span class="badge">${esc(u.role)}</span>
+      ${u.sso_linked ? '<span class="badge">SSO</span>' : ""}
       <span class="badge ${u.status === "active" ? "" : u.status === "disabled" ? "badge-danger" : "badge-warn"}">${esc(u.status)}</span>
       <span class="result-sub">${u.books} books</span>
       <span class="au-actions"></span>`;
@@ -1647,9 +1724,19 @@ async function loadAdminUsers() {
       act(u.role === "admin" ? "Demote" : "Make admin", () =>
         api(`/api/admin/users/${u.id}/set-role`, { method: "POST", json: { role: u.role === "admin" ? "user" : "admin" } }));
       act("Disable", () => api(`/api/admin/users/${u.id}/disable`, { method: "POST" }));
-      act("Reset PW", async () => {
+      act(u.has_password ? "Reset PW" : "Set PW", async () => {
         const pw = await promptDialog(`New password for ${u.username} (min 6 chars)`);
         if (pw) await api(`/api/admin/users/${u.id}/reset-password`, { method: "POST", json: { password: pw } });
+      });
+    }
+    if (u.sso_linked && u.id !== me_id) {
+      act("Unlink SSO", async () => {
+        const msg = u.has_password
+          ? "Remove this user's Pocket ID link so it can be linked elsewhere."
+          : "This account has no local password — unlinking SSO will prevent sign-in until a password is set or SSO is linked again.";
+        if (await confirmDialog(`Unlink SSO from ${u.username}?`, msg, "Unlink")) {
+          await api(`/api/admin/users/${u.id}/oidc`, { method: "DELETE" });
+        }
       });
     }
     box.appendChild(row);
@@ -1668,11 +1755,40 @@ $("#admin-user-form").onsubmit = async (e) => {
 };
 
 /* ----- settings tab ----- */
-const SECRET_FIELDS = { "annas.secret_key": "#set-annas-key", "ai.api_key": "#set-ai-key", "kindle.smtp_password": "#set-kindle-password" };
+const SECRET_FIELDS = {
+  "annas.secret_key": "#set-annas-key",
+  "ai.api_key": "#set-ai-key",
+  "kindle.smtp_password": "#set-kindle-password",
+  "oidc.client_secret": "#set-oidc-client-secret",
+};
 const clearFlags = new Set();
 document.querySelectorAll("[data-clear]").forEach((b) => {
   b.onclick = () => { clearFlags.add(b.dataset.clear); $(SECRET_FIELDS[b.dataset.clear]).value = ""; b.textContent = "cleared on save"; };
 });
+function updateOidcCallbackUrl() {
+  const pub = $("#set-oidc-public-url").value.trim().replace(/\/+$/, "");
+  $("#oidc-callback-url").value = `${pub || location.origin}/api/auth/oidc/callback`;
+}
+$("#set-oidc-public-url").addEventListener("input", updateOidcCallbackUrl);
+$("#oidc-copy-cb").onclick = async () => {
+  try {
+    await navigator.clipboard.writeText($("#oidc-callback-url").value);
+    $("#oidc-copy-cb").textContent = "Copied";
+    setTimeout(() => { $("#oidc-copy-cb").textContent = "Copy callback"; }, 1500);
+  } catch { $("#oidc-callback-url").select(); }
+};
+$("#oidc-test-btn").onclick = async () => {
+  const resEl = $("#oidc-test-result");
+  resEl.textContent = "Testing…";
+  $("#oidc-test-btn").disabled = true;
+  try {
+    const out = await api("/api/admin/oidc/test", { method: "POST", json: { issuer: $("#set-oidc-issuer").value.trim() } });
+    resEl.textContent = `OK — ${out.issuer} (${out.jwks_keys} key${out.jwks_keys === 1 ? "" : "s"})`;
+  } catch (e) {
+    resEl.textContent = `Failed: ${e.message}`;
+  }
+  $("#oidc-test-btn").disabled = false;
+};
 
 let settingsLoaded = false;
 async function loadAdminSettings() {
@@ -1695,10 +1811,24 @@ async function loadAdminSettings() {
   $("#set-kindle-security").value = s["kindle.smtp_security"] || "starttls";
   $("#set-registration").value = s.registration || "approval";
   $("#set-ai-enabled").checked = s["ai.enabled"] !== "0";
+  $("#set-oidc-enabled").checked = s["oidc.enabled"] === "1";
+  $("#set-oidc-name").value = s["oidc.display_name"] || "Pocket ID";
+  $("#set-oidc-issuer").value = s["oidc.issuer"] || "";
+  $("#set-oidc-client-id").value = s["oidc.client_id"] || "";
+  $("#set-oidc-public-url").value = s["oidc.public_url"] || "";
+  $("#set-oidc-scopes").value = s["oidc.scopes"] || "openid profile email groups";
+  $("#set-oidc-provision").value = s["oidc.provision_mode"] || "auto";
+  $("#set-oidc-autolink").value = s["oidc.auto_link"] || "off";
+  $("#set-oidc-allowed-group").value = s["oidc.allowed_group"] || "";
+  $("#set-oidc-admin-group").value = s["oidc.admin_group"] || "";
+  $("#set-oidc-disable-local").checked = s["oidc.disable_local_login"] === "1";
+  $("#oidc-test-result").textContent = "";
+  updateOidcCallbackUrl();
   for (const [key, sel] of Object.entries(SECRET_FIELDS)) {
     const v = s[key];
     $(sel).placeholder = v?.set ? `saved (…${v.hint.slice(-4)}) — type to replace` : sel.includes("annas") ? "secret key"
-      : sel.includes("kindle") ? "SMTP password" : "API key";
+      : sel.includes("kindle") ? "SMTP password"
+      : sel.includes("oidc") ? "client secret (optional for public PKCE clients)" : "API key";
     $(sel).value = "";
   }
   clearFlags.clear();
@@ -1718,6 +1848,17 @@ $("#admin-settings-form").onsubmit = async (e) => {
     "kindle.smtp_security": $("#set-kindle-security").value,
     "kindle.smtp_user": $("#set-kindle-user").value.trim(),
     "ai.enabled": $("#set-ai-enabled").checked ? "1" : "0",
+    "oidc.enabled": $("#set-oidc-enabled").checked ? "1" : "0",
+    "oidc.display_name": $("#set-oidc-name").value.trim() || "Pocket ID",
+    "oidc.issuer": $("#set-oidc-issuer").value.trim(),
+    "oidc.client_id": $("#set-oidc-client-id").value.trim(),
+    "oidc.public_url": $("#set-oidc-public-url").value.trim(),
+    "oidc.scopes": $("#set-oidc-scopes").value.trim() || "openid profile email groups",
+    "oidc.provision_mode": $("#set-oidc-provision").value,
+    "oidc.auto_link": $("#set-oidc-autolink").value,
+    "oidc.allowed_group": $("#set-oidc-allowed-group").value.trim(),
+    "oidc.admin_group": $("#set-oidc-admin-group").value.trim(),
+    "oidc.disable_local_login": $("#set-oidc-disable-local").checked ? "1" : "0",
     registration: $("#set-registration").value,
   };
   for (const [key, sel] of Object.entries(SECRET_FIELDS)) {

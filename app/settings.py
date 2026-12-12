@@ -26,6 +26,19 @@ KEYS = (
     "kindle.smtp_security",
     "kindle.smtp_user",
     "kindle.smtp_password",
+    # OIDC / Pocket ID SSO
+    "oidc.enabled",
+    "oidc.issuer",
+    "oidc.client_id",
+    "oidc.client_secret",
+    "oidc.display_name",
+    "oidc.public_url",
+    "oidc.scopes",
+    "oidc.provision_mode",
+    "oidc.auto_link",
+    "oidc.allowed_group",
+    "oidc.admin_group",
+    "oidc.disable_local_login",
     # UI-only toggle
     "registration",
 )

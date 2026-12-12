@@ -109,7 +109,9 @@ OPDS for iOS reader apps, AI metadata fallback (optional).
   then just works on every registered device.
 
 **Users & admin**
-- Multi-user with roles: **admin** and **user**. Login is **username + password**.
+- Multi-user with roles: **admin** and **user**. Login is **username + password**,
+  with optional **Pocket ID / OIDC Single Sign-On** (Authorization Code + PKCE S256,
+  group access/admin mapping, per-user linking under Settings).
 - **First boot creates the admin account**: username from `BOOKPLATE_ADMIN_USER`
   (default `admin`), password from `BOOKPLATE_ADMIN_PASS` — or generated, printed
   once to the container log and saved to `data/initial_admin_password` (delete it

@@ -5,7 +5,7 @@ const $ = (s) => document.querySelector(s);
 let Overlayer = null;  // drawn types for annotations — set when foliate loads (openFoliate)
 const id = new URLSearchParams(location.search).get("id");
 const token = localStorage.getItem("token");
-const headers = { Authorization: `Bearer ${token}` };
+const headers = token ? { Authorization: `Bearer ${token}` } : {};
 const progressKey = `progress-${id}`;
 
 const bookRes = await fetch(`/api/books/${id}`, { headers });
