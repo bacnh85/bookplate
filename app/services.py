@@ -8,11 +8,12 @@ from . import db
 from .storage import book_path, cover_path, linearized_path
 
 
-def log_audit(actor: dict | None, action: str, target: str = "", detail: str = "") -> None:
+def log_audit(actor, action: str, target: str = "", detail: str = "") -> None:
     """Append an admin/security audit entry (best-effort; never masks primary action)."""
     try:
-        uid = actor.get("id") if actor else None
-        uname = str((actor or {}).get("username") or "")
+        info = dict(actor) if actor is not None else {}
+        uid = info.get("id")
+        uname = str(info.get("username") or "")
         with db.conn() as con:
             con.execute(
                 "INSERT INTO audit_log(actor_id, actor_name, action, target, detail) VALUES(?,?,?,?,?)",

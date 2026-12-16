@@ -1008,7 +1008,7 @@ def book_cover(book_id: int, user=UserDep):
 
 
 @app.delete("/api/books/{book_id}")
-def remove_book(book_id: int, trash: int = 0, user=UserDep):
+def remove_book(book_id: int, user=UserDep, trash: int = 0):
     with db.conn() as con:
         unlink_targets = services.soft_or_hard_remove_book(con, book_id, user["id"], trash=bool(trash))
     for p in unlink_targets:
