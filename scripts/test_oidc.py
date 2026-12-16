@@ -89,6 +89,7 @@ def _make_request(
         "type": "http",
         "scheme": parsed.scheme or "http",
         "server": (parsed.hostname or "localhost", parsed.port or 8480),
+        "client": ("127.0.0.1", 12345),
         "path": parsed.path or "/",
         "query_string": (parsed.query or "").encode(),
         "headers": hdrs,
@@ -411,10 +412,11 @@ class ProvisioningAndAccessTests(unittest.TestCase):
         other = _mk_user("grace", password="password1")
         with db.conn() as con:
             oidc.resolve_user(con, ISSUER, {"sub": "s6", "email": "f@x"}, mode="link", link_user_id=uid)
-            # linking same sub to another user fails and names the existing owner
+            # linking same sub to another user fails without leaking the existing owner's username
             with self.assertRaises(oidc.OidcError) as cm_dup:
                 oidc.resolve_user(con, ISSUER, {"sub": "s6"}, mode="link", link_user_id=other)
-            self.assertIn("frank", str(cm_dup.exception))
+            self.assertNotIn("frank", str(cm_dup.exception))
+            self.assertIn("already linked", str(cm_dup.exception))
             row = con.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
         self.assertEqual(main.oidc_unlink_self(user=row), {"ok": True})
 
@@ -528,8 +530,8 @@ class LockoutAndSessionTests(unittest.TestCase):
         uid = _mk_user("cookie_user", password="password1")
         tok = auth.make_token(uid)
         req = _make_request(cookies={"session": tok})
-        self.assertEqual(main.auth_session(req), {"token": tok})
-        self.assertEqual(main.auth_session(_make_request()), {"token": None})
+        self.assertEqual(main.auth_session(req), {"authenticated": True})
+        self.assertEqual(main.auth_session(_make_request()), {"authenticated": False})
 
         resp = Response()
         self.assertEqual(main.auth_logout(resp), {"ok": True})

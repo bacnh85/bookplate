@@ -1,4 +1,5 @@
 """Metadata pipeline: embedded metadata -> filename parse -> Google Books/OpenLibrary -> AI fallback."""
+import asyncio
 import base64
 import hashlib
 import html
@@ -14,8 +15,42 @@ from pypdf import PdfReader
 
 from . import settings
 from .ai import ai_enabled, ai_extract
+from .webfetch import _fetch_bytes
 
 EXTS = {"pdf", "epub", "mobi", "azw", "azw3", "prc", "fb2", "cbz"}
+MAX_ZIP_ENTRY_BYTES = 20 * 1024 * 1024
+MAX_XML_ENTRY_BYTES = 2 * 1024 * 1024
+
+
+def _safe_zip_read(z: zipfile.ZipFile, name: str, max_bytes: int) -> bytes | None:
+    try:
+        info = z.getinfo(name)
+    except KeyError:
+        return None
+    if info.file_size > max_bytes:
+        return None
+    with z.open(info) as f:
+        data = f.read(max_bytes + 1)
+    return None if len(data) > max_bytes else data
+
+
+def validate_file_magic(path: Path, ext: str) -> bool:
+    ext = ext.lower().lstrip(".")
+    try:
+        with open(path, "rb") as f:
+            head = f.read(4096)
+    except OSError:
+        return False
+    if ext == "pdf":
+        return head.startswith(b"%PDF-")
+    if ext in ("epub", "cbz"):
+        return head.startswith((b"PK\x03\x04", b"PK\x05\x06"))
+    if ext in ("mobi", "azw", "azw3", "prc"):
+        return (len(head) >= 68 and head[60:68] in (b"BOOKMOBI", b"TEXtREAd")) or head[:8] == b"BOOKMOBI"
+    if ext == "fb2":
+        stripped = head.lstrip(b"\xef\xbb\xbf \t\r\n")
+        return stripped.startswith(b"<") and b"fictionbook" in stripped.lower()
+    return False
 
 
 def blank() -> dict:
@@ -72,8 +107,10 @@ def from_epub(path: Path, meta: dict) -> None:
                 item = img
                 break
     if item is not None:
-        meta["cover"] = item.get_content()
-        meta["cover_ext"] = Path(item.file_name).suffix.lstrip(".") or "jpg"
+        raw = item.get_content()
+        if raw and (ext := _image_kind(raw)):
+            meta["cover"] = raw
+            meta["cover_ext"] = ext
 
 
 def _render_pdf_page(path: Path) -> tuple[bytes, str] | None:
@@ -282,7 +319,7 @@ def from_fb2(path: Path, meta: dict) -> None:
         meta["cover"], meta["cover_ext"] = data, ext
 
 
-_IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".jxl", ".avif", ".svg")
+_IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".jxl", ".avif")
 
 
 def from_cbz(path: Path, meta: dict) -> None:
@@ -292,7 +329,9 @@ def from_cbz(path: Path, meta: dict) -> None:
         ci = next((n for n in z.namelist() if n.lower().endswith("comicinfo.xml")), None)
         if ci:
             try:
-                info = ElementTree.fromstring(z.read(ci))
+                xml_bytes = _safe_zip_read(z, ci, MAX_XML_ENTRY_BYTES)
+                if xml_bytes:
+                    info = ElementTree.fromstring(xml_bytes)
             except Exception:
                 info = None
         names = [n for n in z.namelist()
@@ -302,7 +341,9 @@ def from_cbz(path: Path, meta: dict) -> None:
         names.sort(key=lambda n: [int(t) if t.isdigit() else t.lower()
                                   for t in re.split(r"(\d+)", n)])
         try:
-            meta["cover"], meta["cover_ext"] = z.read(names[0]), Path(names[0]).suffix.lstrip(".")
+            raw = _safe_zip_read(z, names[0], MAX_ZIP_ENTRY_BYTES)
+            if raw and (ext := _image_kind(raw)):
+                meta["cover"], meta["cover_ext"] = raw, ext
         except (KeyError, OSError):
             pass
     if info is None:
@@ -408,19 +449,16 @@ async def enrich(meta: dict) -> None:
         _fill(meta, got2)
         cover_url = cover_url or got2.get("cover_url")
     if meta.get("cover") is None and cover_url:
-        try:
-            async with httpx.AsyncClient(timeout=10, follow_redirects=True) as cx:
-                r = await cx.get(cover_url)
-                if r.status_code == 200 and r.content[:100]:
-                    meta["cover"] = r.content
-                    meta["cover_ext"] = cover_url.rsplit(".", 1)[-1].lower() or "jpg"
-        except Exception:
-            pass
+        img = await _fetch_bytes(cover_url)
+        if img and (ext := _image_kind(img)):
+            meta["cover"] = img
+            meta["cover_ext"] = ext
 
 
 def cover_color(data: bytes, ext: str | None) -> str | None:
     """Apple-style 3D case colour: the artwork's EDGE colour, so letterbox bars
     and the backing melt invisibly into the art (full-bleed look). None → CSS ink."""
+    doc = None
     try:
         ext = (ext or "").lower()  # EPUB item names keep original case ('cover.PNG')
         if ext == "svg":  # generated covers: palette colour is in the markup
@@ -450,6 +488,9 @@ def cover_color(data: bytes, ext: str | None) -> str | None:
         return "#%02x%02x%02x" % tuple(int(c) for c in rgb)
     except Exception:
         return None
+    finally:
+        if doc is not None:
+            doc.close()
 
 
 def generated_cover(title: str, authors: str, seed: str) -> bytes:
@@ -475,20 +516,24 @@ def generated_cover(title: str, authors: str, seed: str) -> bytes:
     return svg.encode()
 
 
+def _extract_embedded(path: Path, ext: str, meta: dict) -> None:
+    if ext == ".epub":
+        from_epub(path, meta)
+    elif ext == ".pdf":
+        from_pdf(path, meta)
+    elif ext in (".mobi", ".azw", ".azw3", ".prc"):
+        from_mobi(path, meta)
+    elif ext == ".fb2":
+        from_fb2(path, meta)
+    elif ext == ".cbz":
+        from_cbz(path, meta)
+
+
 async def build_metadata(path: Path, orig_name: str) -> dict:
     meta = blank()
     ext = path.suffix.lower()
     try:
-        if ext == ".epub":
-            from_epub(path, meta)
-        elif ext == ".pdf":
-            from_pdf(path, meta)
-        elif ext in (".mobi", ".azw", ".azw3", ".prc"):
-            from_mobi(path, meta)
-        elif ext == ".fb2":
-            from_fb2(path, meta)
-        elif ext == ".cbz":
-            from_cbz(path, meta)
+        await asyncio.to_thread(_extract_embedded, path, ext, meta)
     except Exception:
         pass  # corrupt metadata -> fall through to filename/API/AI
     fn_title, fn_author = from_filename(orig_name)

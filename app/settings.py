@@ -39,6 +39,9 @@ KEYS = (
     "oidc.allowed_group",
     "oidc.admin_group",
     "oidc.disable_local_login",
+    # Auto-watch ingest folder
+    "ingest.enabled",
+    "ingest.user_id",
     # UI-only toggle
     "registration",
 )

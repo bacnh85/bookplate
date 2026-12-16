@@ -1,0 +1,294 @@
+#!/usr/bin/env python3
+"""Offline tests for Phase 3 backend endpoints and SSE streaming."""
+import asyncio
+import io
+import json
+import os
+import pathlib
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
+
+_TMP = pathlib.Path(tempfile.mkdtemp(prefix="bookplate-phase3-test-"))
+import app.db as db  # noqa: E402
+
+db.DATA_DIR = _TMP
+db.DB_PATH = _TMP / "ebook.db"
+os.environ["BOOKPLATE_ADMIN_USER"] = "rootadmin"
+os.environ["BOOKPLATE_ADMIN_PASS"] = "bootpass1"
+
+from app import ai, main, settings, storage  # noqa: E402
+from app.auth import hash_password, make_token, session_user, verify_password  # noqa: E402
+from fastapi import HTTPException, Response, UploadFile  # noqa: E402
+from starlette.requests import Request  # noqa: E402
+
+_PNG_1X1 = (
+    b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+    b"\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc```\x00\x00"
+    b"\x00\x04\x00\x01\xdd\x8d\xb4\x1c\x00\x00\x00\x00IEND\xaeB`\x82"
+)
+
+
+def _dummy_request() -> Request:
+    return Request({"type": "http", "method": "POST", "path": "/", "headers": [], "scheme": "https"})
+
+
+def mk_user(username: str, pw: str = "secret6", role: str = "user") -> dict:
+    with db.conn() as con:
+        ph = hash_password(pw) if pw else ""
+        cur = con.execute(
+            "INSERT INTO users(username, password_hash, role, status) VALUES(?,?,?,?)",
+            (username, ph, role, "active"))
+        return dict(con.execute("SELECT * FROM users WHERE id=?", (cur.lastrowid,)).fetchone())
+
+
+class Phase3Tests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.u1 = mk_user("p3_owner")
+        cls.u2 = mk_user("p3_other")
+        cls.sso = mk_user("p3_sso", pw="")
+
+    def test_password_change_and_token_rotation(self):
+        # Short password -> 400
+        with self.assertRaises(HTTPException) as cm:
+            main.auth_change_password(
+                main.ChangePasswordReq(current_password="secret6", new_password="123"),
+                _dummy_request(), Response(), self.u1)
+        self.assertEqual(cm.exception.status_code, 400)
+
+        # Wrong current password -> 401
+        with self.assertRaises(HTTPException) as cm:
+            main.auth_change_password(
+                main.ChangePasswordReq(current_password="wrong", new_password="newpass6"),
+                _dummy_request(), Response(), self.u1)
+        self.assertEqual(cm.exception.status_code, 401)
+
+        old_tok = make_token(self.u1["id"], 1)
+        resp = Response()
+        out = main.auth_change_password(
+            main.ChangePasswordReq(current_password="secret6", new_password="newpass6"),
+            _dummy_request(), resp, self.u1)
+        self.assertEqual(out, {"ok": True})
+        # Old token invalidated via token_version increment
+        self.assertIsNone(session_user(old_tok))
+        # Password updated in DB & fresh cookie issued
+        with db.conn() as con:
+            row = con.execute("SELECT password_hash, token_version FROM users WHERE id=?", (self.u1["id"],)).fetchone()
+        self.assertTrue(verify_password("newpass6", row["password_hash"]))
+        self.assertGreaterEqual(row["token_version"], 2)
+        self.assertIn("session=", resp.headers.get("set-cookie", ""))
+
+        # Passwordless SSO user can set an initial password without current_password
+        out2 = main.auth_change_password(
+            main.ChangePasswordReq(current_password="", new_password="firstpw6"),
+            _dummy_request(), Response(), self.sso)
+        self.assertEqual(out2, {"ok": True})
+
+    def test_custom_cover_upload_and_shares(self):
+        sha = "c" * 64
+        with db.conn() as con:
+            bid = con.execute(
+                "INSERT INTO books(sha256, ext, size, title, added_by) VALUES(?,?,?,?,?)",
+                (sha, "epub", 500, "Cover Book", self.u1["id"])).lastrowid
+            con.execute("INSERT INTO user_books(user_id, book_id) VALUES(?,?)", (self.u1["id"], bid))
+
+        # Non-owner rejected (404 because not visible yet)
+        uf_svg = UploadFile(filename="x.svg", file=io.BytesIO(b"<svg/>"))
+        with self.assertRaises(HTTPException) as cm:
+            asyncio.run(main.upload_book_cover(bid, uf_svg, user=self.u2))
+        self.assertEqual(cm.exception.status_code, 404)
+
+        # Share with u2, u2 still cannot upload cover (403)
+        main.share_book(bid, main.ShareReq(username="p3_other"), user=self.u1)
+        with self.assertRaises(HTTPException) as cm:
+            asyncio.run(main.upload_book_cover(bid, UploadFile(filename="x.png", file=io.BytesIO(_PNG_1X1)), user=self.u2))
+        self.assertEqual(cm.exception.status_code, 403)
+
+        # Owner uploading non-raster (SVG) -> 400
+        with self.assertRaises(HTTPException) as cm:
+            asyncio.run(main.upload_book_cover(bid, UploadFile(filename="x.svg", file=io.BytesIO(b"<svg/>")), user=self.u1))
+        self.assertEqual(cm.exception.status_code, 400)
+
+        # Oversized (>5MB) -> 413
+        big = UploadFile(filename="big.png", file=io.BytesIO(b"\x89PNG" + b"0" * (5 * 1024 * 1024 + 10)))
+        with self.assertRaises(HTTPException) as cm:
+            asyncio.run(main.upload_book_cover(bid, big, user=self.u1))
+        self.assertEqual(cm.exception.status_code, 413)
+
+        # Valid PNG upload succeeds
+        res = asyncio.run(main.upload_book_cover(bid, UploadFile(filename="ok.png", file=io.BytesIO(_PNG_1X1)), user=self.u1))
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["cover_ext"], "png")
+        self.assertTrue(storage.cover_path(sha, "png", mkdir=False).exists())
+
+        # List & revoke shares
+        shares = main.list_book_shares(bid, user=self.u1)
+        self.assertEqual([s["username"] for s in shares], ["p3_other"])
+        main.revoke_book_share(bid, self.u2["id"], user=self.u1)
+        self.assertEqual(main.list_book_shares(bid, user=self.u1), [])
+
+    def test_pagination_and_bulk_actions(self):
+        bids = []
+        for i in range(4):
+            sha = f"{i}" * 64
+            storage.book_path(sha, "epub").write_bytes(b"EPUB")
+            with db.conn() as con:
+                bid = con.execute(
+                    "INSERT INTO books(sha256, ext, size, title, added_by) VALUES(?,?,?,?,?)",
+                    (sha, "epub", 4, f"Bulk {i}", self.u1["id"])).lastrowid
+                con.execute("INSERT INTO user_books(user_id, book_id) VALUES(?,?)", (self.u1["id"], bid))
+                bids.append(bid)
+
+        resp = Response()
+        page1 = main.list_books(q="", limit=2, offset=0, response=resp, user=self.u1)
+        self.assertEqual(len(page1), 2)
+        self.assertGreaterEqual(int(resp.headers["X-Total-Count"]), 4)
+        self.assertIn("progress_at", page1[0])
+
+        # Bulk status + clear status
+        out = main.bulk_books(main.BulkBooksReq(book_ids=bids[:2], action="status", status="reading"), user=self.u1)
+        self.assertEqual(out["affected"], 2)
+        out_clr = main.bulk_books(main.BulkBooksReq(book_ids=bids[:1], action="status", status=None), user=self.u1)
+        self.assertEqual(out_clr["affected"], 1)
+
+        # Bulk collection add
+        cid = main.create_collection(main.CollectionReq(name="BulkCol"), user=self.u1)["id"]
+        out_col = main.bulk_books(main.BulkBooksReq(book_ids=bids[:3], action="collection_add", collection_id=cid), user=self.u1)
+        self.assertEqual(out_col["affected"], 3)
+
+        # Bulk delete unlinks sole-owner files after commit
+        out_del = main.bulk_books(main.BulkBooksReq(book_ids=bids[:2], action="delete"), user=self.u1)
+        self.assertEqual(out_del["affected"], 2)
+        self.assertFalse(storage.book_path("0" * 64, "epub", mkdir=False).exists())
+        self.assertFalse(storage.book_path("1" * 64, "epub", mkdir=False).exists())
+
+    def test_ai_chat_stream_sse_and_fallback(self):
+        settings.set("ai.api_key", "sk-test-phase3")
+        settings.set("ai.enabled", "1")
+
+        # Fake SSE stream payload
+        chunks = [
+            b'data: {"choices":[{"delta":{"content":"Hello "}}]}\n\n',
+            b'data: {"choices":[{"delta":{"content":"world! ```actions\\n[{\\"type\\":\\"refetch_cover\\",\\"book_id\\":7}]\\n```"}}]}\n\n',
+            b"data: [DONE]\n\n",
+        ]
+
+        class FakeResp:
+            status_code = 200
+            headers = {"content-type": "text/event-stream"}
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *a):
+                return False
+
+            async def aiter_lines(self):
+                for line in b"".join(chunks).decode().splitlines():
+                    yield line
+
+        class FakeClient:
+            def __init__(self, *a, **kw):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *a):
+                return False
+
+            def stream(self, *a, **kw):
+                return FakeResp()
+
+        async def collect():
+            with mock.patch("app.ai.httpx.AsyncClient", FakeClient):
+                return [ev async for ev in ai.ai_chat_stream("sys", [{"role": "user", "content": "hi"}], None)]
+
+        evs = asyncio.run(collect())
+        done_ev = next(e for e in evs if e.get("done"))
+        self.assertEqual(done_ev["reply"], "Hello world!")
+        self.assertEqual(done_ev["actions"], [{"type": "refetch_cover", "book_id": 7}])
+        deltas = "".join(e["delta"] for e in evs if "delta" in e)
+        self.assertNotIn("```actions", deltas)
+
+        # Partial ```actions marker split across chunks must not leak backticks in delta
+        split_chunks = [
+            b'data: {"choices":[{"delta":{"content":"Answer."}}]}\n\n',
+            b'data: {"choices":[{"delta":{"content":"```"}}]}\n\n',
+            b'data: {"choices":[{"delta":{"content":"actions\\n[]\\n```"}}]}\n\n',
+            b"data: [DONE]\n\n",
+        ]
+
+        class SplitResp(FakeResp):
+            async def aiter_lines(self):
+                for line in b"".join(split_chunks).decode().splitlines():
+                    yield line
+
+        class SplitClient(FakeClient):
+            def stream(self, *a, **kw):
+                return SplitResp()
+
+        async def collect_split():
+            with mock.patch("app.ai.httpx.AsyncClient", SplitClient):
+                return [ev async for ev in ai.ai_chat_stream("sys", [{"role": "user", "content": "hi"}], None)]
+
+        evs2 = asyncio.run(collect_split())
+        deltas2 = "".join(e["delta"] for e in evs2 if "delta" in e)
+        self.assertEqual(deltas2, "Answer.")
+
+    def test_cross_owner_shares_idor_meta_clear_annotation_kind_and_define(self):
+        adm = mk_user("p3_admin", role="admin")
+        co = mk_user("p3_coowner")
+        rec = mk_user("p3_recipient")
+        sha = "d" * 64
+        with db.conn() as con:
+            bid = con.execute(
+                "INSERT INTO books(sha256, ext, size, title, year, series_index, added_by) VALUES(?,?,?,?,?,?,?)",
+                (sha, "epub", 100, "Shared Co Book", 2020, 2.0, self.u1["id"])).lastrowid
+            con.execute("INSERT INTO user_books(user_id, book_id) VALUES(?,?)", (self.u1["id"], bid))
+            con.execute("INSERT INTO user_books(user_id, book_id) VALUES(?,?)", (co["id"], bid))
+            con.execute("INSERT INTO shares(book_id, from_user, to_user) VALUES(?,?,?)", (bid, self.u1["id"], rec["id"]))
+            cid = con.execute("INSERT INTO collections(user_id, name) VALUES(?,?)", (rec["id"], "RecCol")).lastrowid
+            con.execute("INSERT INTO collection_books(collection_id, book_id) VALUES(?,?)", (cid, bid))
+
+        # Co-owner cannot see or revoke u1's shares
+        self.assertEqual(main.list_book_shares(bid, user=co), [])
+        with self.assertRaises(HTTPException) as cm:
+            main.revoke_book_share(bid, rec["id"], user=co)
+        self.assertEqual(cm.exception.status_code, 404)
+
+        # Admin can see all shares even when not owning the book
+        self.assertEqual([s["username"] for s in main.list_book_shares(bid, user=adm)], ["p3_recipient"])
+
+        # Owner revoking share cleans up recipient's collection_books entry too
+        main.revoke_book_share(bid, rec["id"], user=self.u1)
+        with db.conn() as con:
+            self.assertIsNone(con.execute("SELECT 1 FROM collection_books WHERE collection_id=? AND book_id=?", (cid, bid)).fetchone())
+
+        # PATCH book can clear year & series_index to None
+        patched = main.update_book(bid, main.BookPatch(year=None, series_index=None), user=self.u1)
+        self.assertIsNone(patched["year"])
+        self.assertIsNone(patched["series_index"])
+
+        # PATCH annotation updates kind
+        anno = main.create_annotation(bid, main.AnnotationReq(cfi="epubcfi(/6/2)", kind="underline", color="under"), user=self.u1)
+        anno2 = main.update_annotation(anno["id"], main.AnnotationPatch(color="yellow", kind="highlight"), user=self.u1)
+        self.assertEqual(anno2["kind"], "highlight")
+        self.assertEqual(anno2["color"], "yellow")
+
+        # GET /api/define validates word and parses meanings via SSRF-pinned fetch
+        with self.assertRaises(HTTPException) as cm:
+            asyncio.run(main.define_word("123!", user=self.u1))
+        self.assertEqual(cm.exception.status_code, 400)
+        fake_dict = json.dumps([{"meanings": [{"partOfSpeech": "noun", "definitions": [{"definition": "A test."}]}]}]).encode()
+        with mock.patch.object(main, "_fetch_bytes", new=mock.AsyncMock(return_value=fake_dict)):
+            res = asyncio.run(main.define_word("book", user=self.u1))
+            self.assertEqual(res["meanings"], [{"part": "noun", "definition": "A test."}])
+
+
+if __name__ == "__main__":
+    unittest.main()

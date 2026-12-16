@@ -1,7 +1,9 @@
 """Content-addressed file store: /data/books/<aa>/<bb>/<sha256>.<ext>, covers likewise.
 PDFs additionally get a REGENERABLE linearized derivative under /data/linearized —
 identity (dedupe/OPDS) always keys on the ORIGINAL's sha256, never the derivative."""
+from collections import OrderedDict
 import hashlib
+import os
 import shutil
 from pathlib import Path
 
@@ -14,34 +16,63 @@ COVERS_DIR = DATA_DIR / "covers"
 
 
 def sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
+    return file_hashes(path)[0]
+
+
+def file_hashes(path: Path) -> tuple[str, str]:
+    """Compute (sha256_hex, md5_hex) in a single streaming pass."""
+    h256 = hashlib.sha256()
+    hmd5 = hashlib.md5(usedforsecurity=False)
     with open(path, "rb") as f:
         for chunk in iter(lambda: f.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
+            h256.update(chunk)
+            hmd5.update(chunk)
+    return h256.hexdigest(), hmd5.hexdigest()
 
 
-def book_path(sha: str, ext: str) -> Path:
+def book_path(sha: str, ext: str, *, mkdir: bool = True) -> Path:
     p = BOOKS_DIR / sha[:2] / sha[2:4]
-    p.mkdir(parents=True, exist_ok=True)
+    if mkdir:
+        p.mkdir(parents=True, exist_ok=True)
     return p / f"{sha}.{ext}"
 
 
-def cover_path(sha: str, ext: str) -> Path:
+def cover_path(sha: str, ext: str, *, mkdir: bool = True) -> Path:
     p = COVERS_DIR / sha[:2]
-    p.mkdir(parents=True, exist_ok=True)
+    if mkdir:
+        p.mkdir(parents=True, exist_ok=True)
     return p / f"{sha}.{ext}"
 
 
 LINEARIZED_DIR = DATA_DIR / "linearized"
-_LIN_LOCKS: dict[str, threading.Lock] = {}
+_LIN_LOCKS: OrderedDict[str, threading.Lock] = OrderedDict()
+_LIN_LOCKS_GUARD = threading.Lock()
+_MAX_LIN_LOCKS = 256
 
 
-def linearized_path(sha: str) -> Path:
+def linearized_path(sha: str, *, mkdir: bool = True) -> Path:
     """Reader-optimized PDF derivative (may not exist — build on demand)."""
     p = LINEARIZED_DIR / sha[:2]
-    p.mkdir(parents=True, exist_ok=True)
+    if mkdir:
+        p.mkdir(parents=True, exist_ok=True)
     return p / f"{sha}.pdf"
+
+
+def _get_lin_lock(sha: str) -> threading.Lock:
+    with _LIN_LOCKS_GUARD:
+        lock = _LIN_LOCKS.get(sha)
+        if lock is None:
+            lock = threading.Lock()
+            _LIN_LOCKS[sha] = lock
+        else:
+            _LIN_LOCKS.move_to_end(sha)
+        if len(_LIN_LOCKS) > _MAX_LIN_LOCKS:
+            for k in list(_LIN_LOCKS):
+                if len(_LIN_LOCKS) <= _MAX_LIN_LOCKS:
+                    break
+                if k != sha and not _LIN_LOCKS[k].locked():
+                    _LIN_LOCKS.pop(k, None)
+        return lock
 
 
 def ensure_linearized(original: Path, sha: str) -> Path | None:
@@ -55,7 +86,7 @@ def ensure_linearized(original: Path, sha: str) -> Path | None:
     # per-sha lock (threading — callers are worker threads): two cold requests
     # for the same book must not interleave on one tmp file (a torn write would
     # install a corrupt derivative forever)
-    lock = _LIN_LOCKS.setdefault(sha, threading.Lock())
+    lock = _get_lin_lock(sha)
     with lock:
         if dest.exists():  # loser of the lock wait: winner already built it
             return dest
@@ -83,9 +114,22 @@ def _validate_linearized(path: Path, sha: str) -> None:
             raise ValueError("save(linearize=True) did not linearize")
 
 
-def store_file(tmp: Path, sha: str, ext: str) -> Path:
-    """Move tmp file into the store; no-op if content already present."""
+def store_file(tmp: Path, sha: str, ext: str) -> tuple[Path, bool]:
+    """Move tmp file into the store; no-op if content already present.
+    Returns (dest, created)."""
     dest = book_path(sha, ext)
     if not dest.exists():
         shutil.move(str(tmp), dest)
-    return dest
+        return dest, True
+    return dest, False
+
+
+def write_bytes_atomic(dest: Path, data: bytes) -> None:
+    """Write bytes atomically via a thread-unique sibling temp file + os.replace()."""
+    tmp = dest.with_name(f".{dest.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        tmp.write_bytes(data)
+        os.replace(tmp, dest)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise

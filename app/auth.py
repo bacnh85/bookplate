@@ -1,6 +1,7 @@
 """Auth: pbkdf2 password hashing, JWT bearer tokens, Basic-auth fallback (for OPDS apps)."""
 import base64
 import hashlib
+import ipaddress
 import os
 import secrets
 import time
@@ -13,6 +14,8 @@ from .db import DATA_DIR, conn
 
 _ITERATIONS = 200_000
 NO_PASSWORD_HASH = "!oidc"
+_MAX_RATE_KEYS = 10_000
+_RATE_BUCKETS: dict[tuple[str, str], list[float]] = {}
 # legacy location (repo-root data/) — migrated to DATA_DIR on first use so
 # BOOKPLATE_DATA_DIR deployments keep their secret on the managed volume
 _LEGACY_SECRET = Path(__file__).resolve().parent.parent / "data" / ".secret"
@@ -55,9 +58,81 @@ def verify_password(pw: str, stored: str) -> bool:
     return secrets.compare_digest(dk.hex(), dk_hex)
 
 
-def make_token(user_id: int) -> str:
+def _row_token_version(row) -> int:
+    try:
+        return int(row["token_version"])
+    except (KeyError, IndexError, TypeError, ValueError):
+        return 1
+
+
+def _is_trusted_proxy_ip(host: str) -> bool:
+    if os.getenv("BOOKPLATE_TRUST_PROXY") == "1":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def client_ip(request: Request) -> str:
+    host = request.client.host if request.client else "unknown"
+    if host != "unknown" and _is_trusted_proxy_ip(host):
+        xff = request.headers.get("x-forwarded-for", "")
+        last_valid = ""
+        for raw_part in reversed(xff.split(",")):
+            cand = raw_part.strip()
+            if not cand:
+                continue
+            try:
+                addr = ipaddress.ip_address(cand)
+            except ValueError:
+                break
+            last_valid = str(addr)
+            if not addr.is_loopback:
+                return last_valid
+        if last_valid:
+            return last_valid
+    return host
+
+
+def check_rate_limit(bucket: str, key: str, limit: int, window_s: int) -> None:
+    now = time.monotonic()
+    bk = (bucket, key)
+    hits = [t for t in _RATE_BUCKETS.get(bk, []) if now - t < window_s]
+    if hits:
+        _RATE_BUCKETS[bk] = hits
+    else:
+        _RATE_BUCKETS.pop(bk, None)
+    if len(hits) >= limit:
+        raise HTTPException(429, "too many authentication attempts — try again later")
+
+
+def record_attempt(bucket: str, key: str, window_s: int) -> None:
+    now = time.monotonic()
+    bk = (bucket, key)
+    hits = [t for t in _RATE_BUCKETS.get(bk, []) if now - t < window_s]
+    hits.append(now)
+    if bk not in _RATE_BUCKETS and len(_RATE_BUCKETS) >= _MAX_RATE_KEYS:
+        _RATE_BUCKETS.pop(next(iter(_RATE_BUCKETS)), None)
+    _RATE_BUCKETS[bk] = hits
+
+
+def clear_attempts(bucket: str, key: str) -> None:
+    _RATE_BUCKETS.pop((bucket, key), None)
+
+
+def reset_rate_limits() -> None:
+    _RATE_BUCKETS.clear()
+
+
+def make_token(user_id: int, token_version: int | None = None) -> str:
+    if token_version is None:
+        with conn() as con:
+            row = con.execute("SELECT token_version FROM users WHERE id=?", (user_id,)).fetchone()
+        token_version = _row_token_version(row) if row else 1
     return jwt.encode(
-        {"sub": str(user_id), "exp": int(time.time()) + 30 * 86400}, _secret()
+        {"sub": str(user_id), "tv": int(token_version), "exp": int(time.time()) + 30 * 86400},
+        _secret(),
     )
 
 
@@ -68,11 +143,12 @@ def session_user(token_str: str):
     try:
         payload = jwt.decode(token_str, _secret(), algorithms=["HS256"])
         user_id = int(payload["sub"])
+        tok_ver = int(payload.get("tv", 1))
     except Exception:
         return None
     with conn() as con:
         row = con.execute("SELECT * FROM users WHERE id=?", (user_id,)).fetchone()
-    if not row or row["status"] != "active":
+    if not row or row["status"] != "active" or tok_ver != _row_token_version(row):
         return None
     return row
 
@@ -101,17 +177,22 @@ def _user_from_basic(request: Request):
     header = request.headers.get("Authorization", "")
     if not header.startswith("Basic "):
         return None
+    ip = client_ip(request)
+    check_rate_limit("basic_fail", ip, 10, 300)
     try:
         user, _, pw = base64.b64decode(header[6:]).decode().partition(":")
     except Exception:
+        record_attempt("basic_fail", ip, 300)
         return None
     # same normalization as the JSON login path: OPDS clients may send any case
     with conn() as con:
         row = con.execute("SELECT * FROM users WHERE username=?",
                           (user.strip().lower(),)).fetchone()
         if not row:
+            record_attempt("basic_fail", ip, 300)
             return None
         if verify_password(pw, row["password_hash"]):
+            clear_attempts("basic_fail", ip)
             _reject_inactive(row)
             return row
         if not has_password(row) and pw.startswith("bp_"):
@@ -120,8 +201,10 @@ def _user_from_basic(request: Request):
                 "SELECT 1 FROM api_tokens WHERE user_id=? AND token_hash=?",
                 (row["id"], h),
             ).fetchone():
+                clear_attempts("basic_fail", ip)
                 _reject_inactive(row)
                 return row
+    record_attempt("basic_fail", ip, 300)
     return None
 
 
@@ -133,9 +216,10 @@ def current_user(request: Request):
         token_str = header[7:]
         if token_str.startswith("bp_"):  # API token (external tools / MCP clients)
             h = hashlib.sha256(token_str.encode()).hexdigest()
-            row = conn().execute(
-                "SELECT u.* FROM api_tokens t JOIN users u ON u.id=t.user_id "
-                "WHERE t.token_hash=?", (h,)).fetchone()
+            with conn() as con:
+                row = con.execute(
+                    "SELECT u.* FROM api_tokens t JOIN users u ON u.id=t.user_id "
+                    "WHERE t.token_hash=?", (h,)).fetchone()
             if not row:
                 raise HTTPException(401, "invalid token")
             _reject_inactive(row)
@@ -146,12 +230,16 @@ def current_user(request: Request):
         try:
             payload = jwt.decode(token_str, _secret(), algorithms=["HS256"])
             user_id = int(payload["sub"])
+            tok_ver = int(payload.get("tv", 1))
         except Exception:
             raise HTTPException(401, "invalid token")
-        row = conn().execute("SELECT * FROM users WHERE id=?", (user_id,)).fetchone()
+        with conn() as con:
+            row = con.execute("SELECT * FROM users WHERE id=?", (user_id,)).fetchone()
         if not row:
             raise HTTPException(401, "user not found")
         _reject_inactive(row)
+        if tok_ver != _row_token_version(row):
+            raise HTTPException(401, "session revoked")
         return row
     user = _user_from_basic(request)
     if user:

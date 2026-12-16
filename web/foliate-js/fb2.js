@@ -1,3 +1,5 @@
+import { sanitizeDocument } from './sanitize.js?v=4'
+
 const normalizeWhitespace = str => str ? str
     .replace(/[\t\n\f\r ]+/g, ' ')
     .replace(/^[\t\n\f\r ]+/, '')
@@ -304,7 +306,10 @@ export const makeFB2 = async blob => {
             return { ids, el: body, linear: 'no' }
         }))
         .map(({ ids, titles, el, linear }) => {
-            const str = template(el.outerHTML)
+            const raw = template(el.outerHTML)
+            const doc = new DOMParser().parseFromString(raw, MIME.XHTML)
+            sanitizeDocument(doc, MIME.XHTML)
+            const str = new XMLSerializer().serializeToString(doc)
             const blob = new Blob([str], { type: MIME.XHTML })
             const url = URL.createObjectURL(blob)
             urls.push(url)

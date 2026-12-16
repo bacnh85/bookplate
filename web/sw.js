@@ -4,9 +4,10 @@
    Book files: cached whole on first full-body fetch; Range requests are
    answered by slicing the cached body (206 + Content-Range synthesized).
    Never cached: anything but GET, auth/admin/store endpoints, /api/me. */
-const VERSION = "bookplate-v3";
+const VERSION = "bookplate-v7";
 const SHELL = [
   "/", "/index.html", "/reader.html", "/app.css", "/app.js", "/reader.js",
+  "/js/utils.js", "/js/markdown.js",
   "/manifest.webmanifest", "/fonts/Literata-VF.woff2",
   "/fonts/Literata-Italic-VF.woff2", "/icons/icon-192.png", "/icons/icon-512.png",
 ];
@@ -58,8 +59,8 @@ self.addEventListener("fetch", (e) => {
   const path = url.pathname;
 
   if (e.request.method !== "GET") return;
-  // never touch auth/admin/store or user endpoints
-  if (/^\/api\/(auth|admin|zlib|annas|me|tokens|mcp)/.test(path) || path === "/mcp") return;
+  // never touch auth/admin/store/koreader/health/trash or sensitive user endpoints
+  if (/^\/api\/(auth|admin|zlib|annas|me|tokens|mcp|kindle|oidc|ai|downloads|health|koreader|trash|annotations\/export\.md)/.test(path) || path === "/mcp") return;
 
   // book files: serve Range requests from the cache; cache whole bodies
   if (isBookFile(url)) {
@@ -70,7 +71,7 @@ self.addEventListener("fetch", (e) => {
       // only cache complete 200 bodies — partials would corrupt future slices
       if (network.status === 200 && !e.request.headers.get("range")) {
         const cache = await caches.open(API_CACHE);
-        cache.put(url.pathname + url.search, network.clone());
+        await cache.put(url.pathname + url.search, network.clone());
       }
       return network;
     })());
@@ -103,19 +104,25 @@ self.addEventListener("fetch", (e) => {
     if (cached) {
       // background revalidate (stale-while-revalidate)
       e.waitUntil(fetch(e.request).then((r) => {
-        if (r.ok) caches.open(VERSION).then((c) => c.put(e.request, r.clone()));
+        if (r.status === 200) caches.open(VERSION).then((c) => c.put(e.request, r.clone()));
       }).catch(() => {}));
       return cached;
     }
-    // exact miss: fall back to any stamped version of the same path
-    const anyVersion = await caches.match(e.request, { ignoreSearch: true });
-    if (anyVersion) return anyVersion;
+    // exact miss: try network first for new stamped assets, falling back to any
+    // stamped version only when offline so a new deploy never serves stale JS/CSS.
     try {
       const r = await fetch(e.request);
-      if (r.ok) caches.open(VERSION).then((c) => c.put(e.request, r.clone()));
+      if (r.status === 200) caches.open(VERSION).then((c) => c.put(e.request, r.clone()));
       return r;
     } catch {
-      return new Response("offline", { status: 503 });
+      const anyVersion = await caches.match(e.request, { ignoreSearch: true });
+      return anyVersion || new Response("offline", { status: 503 });
     }
   })());
+});
+
+self.addEventListener("message", (e) => {
+  if (e.data && e.data.type === "CLEAR_API_CACHE") {
+    e.waitUntil(caches.delete(API_CACHE));
+  }
 });

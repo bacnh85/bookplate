@@ -1,15 +1,31 @@
 /* Reader: epub/mobi/azw3/fb2/cbz/pdf via foliate-js. PDFs stream page-by-page
    through HTTP Range requests — the whole file is never downloaded up front.
    ?reader=1 prefers the server's linearized PDF derivative when present. */
+if ("serviceWorker" in navigator) addEventListener("load", () =>
+  navigator.serviceWorker.register("/sw.js").catch(() => {}));
 const $ = (s) => document.querySelector(s);
 let Overlayer = null;  // drawn types for annotations — set when foliate loads (openFoliate)
-const id = new URLSearchParams(location.search).get("id");
-const token = localStorage.getItem("token");
-const headers = token ? { Authorization: `Bearer ${token}` } : {};
+const rawId = new URLSearchParams(location.search).get("id");
+if (!rawId || !/^\d+$/.test(rawId)) {
+  showOpenError(new Error("invalid book id"));
+  throw new Error("invalid book id");
+}
+const id = encodeURIComponent(rawId);
+const headers = {};
 const progressKey = `progress-${id}`;
 
-const bookRes = await fetch(`/api/books/${id}`, { headers });
-if (bookRes.status === 401) location.assign("/");
+const bookRes = await fetch(`/api/books/${id}`, { credentials: "same-origin" });
+if (bookRes.status === 401) {
+  try { await caches?.delete?.("bookplate-api-v1"); } catch {}
+  try { navigator.serviceWorker?.controller?.postMessage({ type: "CLEAR_API_CACHE" }); } catch {}
+  location.assign("/");
+  throw new Error("unauthenticated");
+}
+if (!bookRes.ok) {
+  const err = new Error(`HTTP ${bookRes.status}`);
+  showOpenError(err);
+  throw err;
+}
 const book = await bookRes.json();
 $("#title").textContent = book.title || "";
 $("#load-title").textContent = book.title || "Opening…";
@@ -17,7 +33,9 @@ $("#load-title").textContent = book.title || "Opening…";
 /* ---- reader settings (global, like the old reader-font) ----
    Invariant (test_frontend.py enforces it): settings keys ARE localStorage
    suffixes — put(k) writes "reader-<k>", reads come back via get(). */
-const get = (k, d) => localStorage.getItem(k) ?? d;
+const lsGet = (k) => { try { return localStorage.getItem(k); } catch { return null; } };
+const lsSet = (k, v) => { try { localStorage.setItem(k, v); } catch {} };
+const get = (k, d) => lsGet(k) ?? d;
 const settings = {
   theme: get("reader-theme", "day"),
   "font-family": get("reader-font-family", "literata"),
@@ -26,7 +44,7 @@ const settings = {
   margin: get("reader-margin", "32px"),
   flow: get("reader-flow", "paginated"),
 };
-const put = (k, v) => { settings[k] = v; localStorage.setItem(`reader-${k}`, v); };
+const put = (k, v) => { settings[k] = v; lsSet(`reader-${k}`, v); };
 document.body.dataset.theme = settings.theme;
 if (book.ext === "pdf") document.body.classList.add("reading-pdf");  // enables canvas filters
 
@@ -52,7 +70,8 @@ function probeSafeInset(side) {  // "top" | "bottom" — computed px value of en
   const probe = document.createElement("div");
   probe.style.cssText = `position:absolute;visibility:hidden;padding-${side}:env(safe-area-inset-${side},0px)`;
   document.body.appendChild(probe);
-  const v = parseFloat(getComputedStyle(probe).paddingTop) || 0;
+  const cs = getComputedStyle(probe);
+  const v = parseFloat(side === "bottom" ? cs.paddingBottom : cs.paddingTop) || 0;
   probe.remove();
   return v;
 }
@@ -138,7 +157,8 @@ const FONT_URLS = {
 if (!FONTS[settings["font-family"]]) put("font-family", "literata");
 
 let view = null;
-let fontPx = parseFloat(localStorage.getItem("reader-font")) || 18;  // size — separate key from font-family
+let fontPx = 18;  // size — separate key from font-family
+try { fontPx = parseFloat(localStorage.getItem("reader-font")) || 18; } catch {}
 
 function applyStyles() {
   if (!view || view.isFixedLayout) return;  // PDF/CBZ render canvases — no book CSS to restyle
@@ -182,8 +202,13 @@ function applyLayout() {
 
 function applyZoom() {  // fit-page is tiny on phones — fit width in narrow viewports
   if (!view?.renderer) return;  // resize before the book opened
-  view.renderer.setAttribute("zoom",
-    innerWidth < 700 || innerHeight < 500 ? "fit-width" : "fit-page");
+  const chosen = ($("#fixed-zoom")?.value || lsGet("reader-fixed-zoom") || "").trim();
+  if (chosen) {
+    view.renderer.setAttribute("zoom", chosen);
+    return;
+  }
+  const auto = innerWidth < 700 || innerHeight < 500 ? "fit-width" : "fit-page";
+  view.renderer.setAttribute("zoom", auto);
 }
 addEventListener("resize", applyZoom);
 
@@ -210,15 +235,20 @@ function syncProgress() {  // also flushes on close — server never staler than
   if (!pendingPos) return;
   const pos = pendingPos;
   const body = JSON.stringify(pos);
-  headers["Content-Type"] = "application/json";
-  fetch(`/api/books/${id}/progress`, { method: "PUT", headers, body, keepalive: true })
+  fetch(`/api/books/${id}/progress`, {
+    method: "PUT",
+    credentials: "same-origin",
+    headers: { "Content-Type": "application/json", "X-Requested-With": "fetch" },
+    body,
+    keepalive: true,
+  })
     .then(async (r) => {
       if (r.status >= 400 && r.status < 500) { pendingPos = null; return; }  // rejected token/body — permanent
       if (!r.ok) throw new Error(`HTTP ${r.status}`);  // 5xx — transient
       if (pendingPos === pos) pendingPos = null;
       // anchor local clock to the server's — keeps newer-of resume skew-proof
       const { updated_at } = await r.json().catch(() => ({}));
-      if (updated_at) localStorage.setItem(`${progressKey}-off`,
+      if (updated_at) lsSet(`${progressKey}-off`,
         Date.parse(updated_at.replace(" ", "T") + "Z") - Date.now());
     })
     .catch(() => {  // network/5xx — retry, a dropped sync must not lose the position
@@ -239,15 +269,21 @@ function drawAnnotation(e) {  // vendored view asks us HOW to draw; pass its own
 }
 const annosByValue = new Map();  // cfi -> anno (show-annotation only hands us the value)
 
-async function annoApi(path, opts) {
-  const r = await fetch(path, { headers: { ...headers, "Content-Type": "application/json" }, ...opts });
+async function annoApi(path, opts = {}) {
+  const r = await fetch(path, {
+    credentials: "same-origin",
+    ...opts,
+    headers: { "Content-Type": "application/json", "X-Requested-With": "fetch", ...(opts.headers || {}) },
+  });
   if (!r.ok) throw new Error(`HTTP ${r.status}`);
   return r.status === 204 ? null : r.json();
 }
 
 async function loadAnnotations() {
   if (ANNO_HIDDEN()) return;
-  for (const a of await annoApi(`/api/books/${id}/annotations`)) {
+  let items = [];
+  try { items = await annoApi(`/api/books/${id}/annotations`); } catch { return; }
+  for (const a of items) {
     annos.set(a.id, a); annosByValue.set(a.cfi, a);
     try { await view.addAnnotation({ value: a.cfi, color: a.color, note: a.note }); } catch {}
   }
@@ -296,43 +332,135 @@ function onDocSelection() {  // fires on the SECTION doc — iframe selections d
 }
 document.addEventListener("selectionchange", onDocSelection);
 
-$("#sel-highlight").onclick = async () => {
+let noteTarget = null;  // null = creating new selection note; annotation obj = editing existing
+let noteColor = "yellow";
+let noteKind = "highlight";
+
+function syncNoteKindUI() {
+  document.querySelectorAll("[data-note-color]").forEach((b) =>
+    b.classList.toggle("active", noteKind !== "underline" && b.dataset.noteColor === noteColor));
+  $("#note-under").classList.toggle("active", noteKind === "underline" || noteColor === "under");
+}
+
+function openNotePop(opts) {
+  hideSelPop();
+  $("#dict-pop").hidden = true;
+  $("#ai-passage-pop").hidden = true;
+  noteTarget = opts.anno || null;
+  noteColor = opts.color || "yellow";
+  noteKind = opts.kind || "highlight";
+  syncNoteKindUI();
+  $("#note-text").value = opts.note || "";
+  $("#note-del").hidden = !noteTarget;
+  $("#note-pop").hidden = false;
+  $("#note-text").focus();
+}
+function hideNotePop() { $("#note-pop").hidden = true; noteTarget = null; }
+
+async function saveHighlightWithColor(color, kind = "highlight") {
   if (!selCfi) return;
   const a = await annoApi(`/api/books/${id}/annotations`, {
-    method: "POST", body: JSON.stringify({ cfi: selCfi, text: selText, kind: "highlight", color: "yellow" }),
+    method: "POST", body: JSON.stringify({ cfi: selCfi, text: selText, kind, color }),
   }).catch(() => null);
   if (!a) return;
   annos.set(a.id, a); annosByValue.set(a.cfi, a);
   view.addAnnotation({ value: a.cfi, color: a.color, note: a.note }).catch(() => {});
   hideSelPop(); getActiveSelection()?.removeAllRanges?.();
-};
-$("#sel-note").onclick = async () => {
+}
+
+document.querySelectorAll("[data-hl-color]").forEach((btn) => {
+  btn.onclick = () => saveHighlightWithColor(btn.dataset.hlColor, "highlight");
+});
+$("#sel-highlight").onclick = () => saveHighlightWithColor("under", "underline");
+$("#sel-note").onclick = () => {
   if (!selCfi) return;
-  const note = prompt("Note:");
-  if (note == null) return;
+  openNotePop({ anno: null, color: "yellow", kind: "highlight", note: "" });
+};
+$("#sel-define").onclick = async () => {
+  const word = (selText || "").trim().replace(/^[^A-Za-z-]+|[^A-Za-z-]+$/g, "").split(/\s+/)[0];
+  if (!word) return;
+  hideSelPop(); hideNotePop(); $("#ai-passage-pop").hidden = true;
+  $("#dict-word").textContent = word;
+  $("#dict-body").textContent = "Looking up…";
+  $("#dict-pop").hidden = false;
+  try {
+    const r = await fetch(`/api/define?word=${encodeURIComponent(word)}`, { credentials: "same-origin" });
+    if (!r.ok) { $("#dict-body").textContent = "No definition found."; return; }
+    const data = await r.json();
+    const lines = (data.meanings || []).map((m) => `${m.part ? m.part + ": " : ""}${m.definition}`);
+    $("#dict-body").textContent = lines.length ? lines.join("\n\n") : "No definition found.";
+  } catch { $("#dict-body").textContent = "Dictionary lookup unavailable (offline?)."; }
+};
+$("#dict-close").onclick = () => { $("#dict-pop").hidden = true; };
+
+if (book.ai_enabled) $("#sel-ai").hidden = false;
+$("#sel-ai").onclick = async () => {
+  const excerpt = (selText || "").trim().slice(0, 1200);
+  if (!excerpt) return;
+  hideSelPop(); hideNotePop(); $("#dict-pop").hidden = true;
+  $("#ai-passage-body").textContent = "Thinking…";
+  $("#ai-passage-pop").hidden = false;
+  try {
+    const r = await fetch("/api/ai/chat", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json", "X-Requested-With": "fetch" },
+      body: JSON.stringify({
+        messages: [{
+          role: "user",
+          content: `In "${book.title || "this book"}"${book.authors ? ` by ${book.authors}` : ""}, briefly explain or give context for this passage:\n\n"${excerpt}"`,
+        }],
+      }),
+    });
+    const out = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(out.detail || r.statusText);
+    $("#ai-passage-body").textContent = out.reply || "(empty reply)";
+  } catch (e) {
+    $("#ai-passage-body").textContent = `AI error: ${e.message}`;
+  }
+};
+$("#ai-passage-close").onclick = () => { $("#ai-passage-pop").hidden = true; };
+
+document.querySelectorAll("[data-note-color]").forEach((btn) => {
+  btn.onclick = () => { noteColor = btn.dataset.noteColor; noteKind = "highlight"; syncNoteKindUI(); };
+});
+$("#note-under").onclick = () => { noteColor = "under"; noteKind = "underline"; syncNoteKindUI(); };
+$("#note-cancel").onclick = hideNotePop;
+$("#note-del").onclick = async () => {
+  const a = noteTarget;
+  if (!a) return;
+  hideNotePop();
+  await annoApi(`/api/annotations/${a.id}`, { method: "DELETE" }).catch(() => {});
+  view.addAnnotation({ value: a.cfi }, true).catch(() => {});
+  annos.delete(a.id); annosByValue.delete(a.cfi);
+};
+$("#note-save").onclick = async () => {
+  const note = $("#note-text").value.trim();
+  if (noteTarget) {
+    const a = noteTarget;
+    const patch = { note, color: noteColor, kind: noteKind };
+    await annoApi(`/api/annotations/${a.id}`, { method: "PATCH", body: JSON.stringify(patch) }).catch(() => {});
+    a.note = note; a.color = noteColor; a.kind = noteKind;
+    redrawAnnotation(a);
+    hideNotePop();
+    return;
+  }
+  if (!selCfi) { hideNotePop(); return; }
   const a = await annoApi(`/api/books/${id}/annotations`, {
-    method: "POST", body: JSON.stringify({ cfi: selCfi, text: selText, note, kind: "highlight", color: "yellow" }),
+    method: "POST", body: JSON.stringify({ cfi: selCfi, text: selText, note, kind: noteKind, color: noteColor }),
   }).catch(() => null);
+  hideNotePop();
   if (!a) return;
   annos.set(a.id, a); annosByValue.set(a.cfi, a);
   view.addAnnotation({ value: a.cfi, color: a.color, note: a.note }).catch(() => {});
   hideSelPop(); getActiveSelection()?.removeAllRanges?.();
 };
 
-/* tap an existing highlight -> manage it */
+/* tap an existing highlight -> open inline note/color/delete popover */
 function onShowAnnotation(e) {
   const a = annosByValue.get(e.detail.value);
   if (!a) return;
-  const action = prompt(`Note: ${a.note || "(none)"}\n\nType a new note, "del" to delete, empty to close:`, a.note || "");
-  if (action == null) return;
-  if (action === "del") {
-    annoApi(`/api/annotations/${a.id}`, { method: "DELETE" }).catch(() => {});
-    view.addAnnotation({ value: a.cfi }, true).catch(() => {});
-    annos.delete(a.id); annosByValue.delete(a.cfi);
-  } else if (action !== a.note) {
-    annoApi(`/api/annotations/${a.id}`, { method: "PATCH", body: JSON.stringify({ note: action }) }).catch(() => {});
-    a.note = action; redrawAnnotation(a);
-  }
+  openNotePop({ anno: a, color: a.color || "yellow", kind: a.kind || "highlight", note: a.note || "" });
 }
 
 /* bookmarks: current position only — works for PDFs too if its fake CFI round-trips */
@@ -371,6 +499,8 @@ function renderAnnoList() {
   for (const a of items) {
     const row = document.createElement("div");
     row.className = "anno-row";
+    row.tabIndex = 0;
+    row.setAttribute("role", "button");
     row.textContent = a.kind === "bookmark" ? "🔖 Bookmark" : (a.text || a.note || "Highlight");
     if (a.note && a.text) row.textContent = `${a.text.slice(0, 60)} — ${a.note.slice(0, 60)}`;
     const del = document.createElement("button");
@@ -383,13 +513,36 @@ function renderAnnoList() {
       renderAnnoList(); syncBookmarkBtn();
     };
     row.append(del);
-    row.onclick = () => { view.goTo(a.cfi).catch(() => {}); $("#anno-panel").hidden = true; };
+    const goAnno = () => { view.goTo(a.cfi).catch(() => {}); $("#anno-panel").hidden = true; };
+    row.onclick = goAnno;
+    row.onkeydown = (e) => { if (!e.target.closest(".anno-del") && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); goAnno(); } };
     list.append(row);
   }
 }
-$("#btn-anno").onclick = () => { renderAnnoList(); $("#anno-panel").hidden = !$("#anno-panel").hidden; };
+function closePopovers(except) {
+  if (except !== "anno") $("#anno-panel").hidden = true;
+  if (except !== "type") $("#type-panel").hidden = true;
+  if (except !== "toc") $("#toc-panel").hidden = true;
+  if (except !== "search" && !$("#search-panel").hidden) closeSearch();
+  if (!except) {
+    hideNotePop();
+    $("#dict-pop").hidden = true;
+    $("#ai-passage-pop").hidden = true;
+  }
+}
+$("#btn-toc").onclick = () => {
+  const opening = $("#toc-panel").hidden;
+  if (opening) closePopovers("toc");
+  $("#toc-panel").hidden = !opening;
+};
+$("#toc-close").onclick = () => { $("#toc-panel").hidden = true; };
+$("#btn-anno").onclick = () => {
+  const opening = $("#anno-panel").hidden;
+  if (opening) { closePopovers("anno"); renderAnnoList(); }
+  $("#anno-panel").hidden = !opening;
+};
 $("#anno-close").onclick = () => { $("#anno-panel").hidden = true; };
-$("#anno-export").onclick = () => open(`/api/annotations/export.md?book_id=${id}`, "_blank");
+$("#anno-export").onclick = () => open(`/api/annotations/export.md?book_id=${encodeURIComponent(id)}`, "_blank", "noopener,noreferrer");
 
 /* ---- in-book search (foliate view.search; reflow formats) ---- */
 let searchIter = null;
@@ -428,10 +581,12 @@ async function runSearch() {
       if (result === "done") { $("#search-status").textContent = `${count} result${count === 1 ? "" : "s"}`; break; }
       if (result.progress != null) { $("#search-status").textContent = `Searching… ${Math.round(result.progress * 100)}%`; continue; }
       const sectionLabel = result.label || "";
+      let firstInSection = true;
       for (const sub of result.subitems) {
         count++;
-        const row = addResult(sectionLabel && count === 1 ? sectionLabel : "",
+        const row = addResult(sectionLabel && firstInSection ? sectionLabel : "",
           `${searchEsc(sub.excerpt.pre)}<mark>${searchEsc(sub.excerpt.match)}</mark>${searchEsc(sub.excerpt.post)}`);
+        firstInSection = false;
         row.onclick = () => { view.goTo(sub.cfi).catch(() => {}); };
         results.append(row);
       }
@@ -442,7 +597,7 @@ async function runSearch() {
 
 $("#btn-search").onclick = () => {
   const panel = $("#search-panel");
-  if (panel.hidden) { panel.hidden = false; $("#search-input").focus(); }
+  if (panel.hidden) { closePopovers("search"); panel.hidden = false; $("#search-input").focus(); }
   else closeSearch();
 };
 $("#search-close").onclick = closeSearch;
@@ -453,12 +608,32 @@ $("#search-input").onkeydown = (e) => {
 $("#search-go").onclick = runSearch;
 
 /* ---- read aloud (TTS, reflow formats; speak per sentence fragment) ---- */
-let tts = null, ttsOn = false, ttsVoice = null;
+let tts = null, ttsOn = false, ttsVoice = null, ttsGen = 0, ttsLastDoc = null;
+function populateVoices() {
+  if (typeof speechSynthesis === "undefined") return;
+  const sel = $("#tts-voice");
+  if (!sel) return;
+  const voices = speechSynthesis.getVoices();
+  const saved = lsGet("reader-tts-voice") || "";
+  sel.innerHTML = '<option value="">System default</option>';
+  for (const v of voices) {
+    const opt = document.createElement("option");
+    opt.value = v.voiceURI;
+    opt.textContent = `${v.name} (${v.lang})`;
+    if (v.voiceURI === saved) opt.selected = true;
+    sel.append(opt);
+  }
+  ttsVoice = voices.find((v) => v.voiceURI === saved) || voices.find((v) => v.default) || voices[0] || null;
+}
 // Chrome loads voices asynchronously — prime them on first user gesture
-speechSynthesis.onvoiceschanged = () => { ttsVoice = null; };
+if (typeof speechSynthesis !== "undefined") {
+  populateVoices();
+  speechSynthesis.onvoiceschanged = () => { ttsVoice = null; populateVoices(); };
+}
 
 function ttsStop() {
-  speechSynthesis.cancel();
+  ttsGen++; ttsLastDoc = null;
+  if (typeof speechSynthesis !== "undefined") speechSynthesis.cancel();
   tts = null; ttsOn = false;
   clearTimeout(speakSSML.watchdog);
   try {
@@ -479,18 +654,13 @@ function ttsHighlight(range) {  // sentence-level outline via the section overla
   } catch {}
 }
 
-function ttsSpeak() {  // speak from the current fragment; onend advances
-  if (!ttsOn) return;
-  speakSSML(tts.start());
-}
-
 function speakSSML(ssml) {
   if (!ttsOn || !ssml) return;  // section done — onend chain advances the book
   const text = new DOMParser().parseFromString(ssml, "application/xml")
     .documentElement.textContent.replace(/\s+/g, " ").trim();
   if (!text) { ttsUtterNext(); return; }
   const u = new SpeechSynthesisUtterance(text);
-  u.rate = +(localStorage.getItem("reader-tts-rate") || 1);
+  u.rate = +(lsGet("reader-tts-rate") || 1);
   // Chrome populates getVoices() async — speak voiceless (platform default)
   // rather than blocking on an empty list; only hard-fail if the engine
   // itself errors (see onerror).
@@ -531,36 +701,62 @@ function ttsUtterNext() {
   const paused = speechSynthesis.paused;
   const ssml = tts.next(paused);
   if (!ssml) {  // fragment list done — try the next section
-    if (view.renderer.scrolled || true) {  // paginated & scrolled both auto-advance
-      view.next().then(() => ttsReinit()).catch(() => ttsStop());
-    }
+    ttsLastDoc = view.renderer.getContents?.()[0]?.doc || null;
+    const gen = ttsGen;
+    view.next().then(() => ttsReinit(gen)).catch(() => ttsStop());
     return;
   }
   if (paused) speechSynthesis.resume();
   speakSSML(ssml);
 }
 
-async function ttsReinit() {  // rebuild for the section that just opened
-  if (!ttsOn || !view) return;
+async function ttsReinit(gen = ttsGen) {  // rebuild for the section that just opened
+  if (!ttsOn || !view || gen !== ttsGen) return;
   await new Promise(r => setTimeout(r, 300));  // let the renderer settle
+  if (!ttsOn || !view || gen !== ttsGen) return;
+  const curDoc = view.renderer.getContents?.()[0]?.doc || null;
+  if (ttsLastDoc !== null && curDoc === ttsLastDoc) { ttsStop(); return; }  // end of book
+  ttsLastDoc = null;
   await view.initTTS("sentence", ttsHighlight).catch(() => {});
-  if (tts) { const ssml = tts.start(); speakSSML(ssml); }
+  if (!ttsOn || !view || gen !== ttsGen) return;
+  tts = view.tts;
+  if (tts && ttsOn) {
+    const ssml = tts.start();
+    if (ssml) speakSSML(ssml);
+    else ttsUtterNext();
+  }
+  else if (ttsOn) ttsStop();
 }
 
 $("#btn-tts").onclick = async () => {
-  if (ttsOn) { speechSynthesis.pause(); ttsOn = false; return; }  // pause keeps the fragment position
-  if (speechSynthesis.paused && tts) { speechSynthesis.resume(); ttsOn = true; return; }
-  if (view.isFixedLayout) return;
+  if (typeof speechSynthesis === "undefined" || view.isFixedLayout) return;
+  if (ttsOn) {
+    ttsGen++;
+    speechSynthesis.pause();
+    ttsOn = false;
+    $("#btn-tts").textContent = "▶";
+    $("#btn-tts").setAttribute("aria-label", "Resume reading");
+    return;
+  }  // pause keeps the fragment position
+  if (speechSynthesis.paused && tts) {
+    speechSynthesis.resume();
+    ttsOn = true;
+    $("#btn-tts").textContent = "⏸";
+    $("#btn-tts").setAttribute("aria-label", "Pause reading");
+    return;
+  }
   speechSynthesis.cancel();  // flush any stale queue before speaking
   // speak a zero-length utterance inside the click's user-activation window:
   // iOS Safari requires activation for speechSynthesis, and our await chain
   // (initTTS import + settle) loses it before the first real speak()
+  const gen = ++ttsGen;
+  ttsLastDoc = null;
   ttsOn = true;
   $("#btn-tts").textContent = "⏸";
   $("#btn-tts").setAttribute("aria-label", "Pause reading");
   $("#btn-tts-stop").hidden = false;
   try { speechSynthesis.speak(new SpeechSynthesisUtterance(" ")); } catch {}
-  await ttsReinit();
+  await ttsReinit(gen);
 };
 
 $("#btn-tts-stop").onclick = ttsStop;
@@ -579,29 +775,48 @@ seek.addEventListener("input", () => {
 async function openFoliate(file) {
   // ?v=3 defeats any stale-cached foliate (Cloudflare pins static JS for 1y if
   // Browser Cache TTL misconfigures to override the origin's no-cache)
-  await import("/foliate-js/view.js?v=3");  // side-effect: defines <foliate-view>
-  ({ Overlayer } = await import("/foliate-js/overlayer.js?v=3"));
+  await import("/foliate-js/view.js?v=5");  // side-effect: defines <foliate-view>
+  ({ Overlayer } = await import("/foliate-js/overlayer.js?v=4"));
   view = document.createElement("foliate-view");
   $("#viewer").prepend(view);
   await view.open(file);
+  $("#fixed-controls").hidden = !view.isFixedLayout;
+  if (view.isFixedLayout) {
+    $("#fixed-zoom").value = lsGet("reader-fixed-zoom") || "";
+    $("#page-total").textContent = `/ ${view.book.sections.length}`;
+    $("#page-jump").max = String(view.book.sections.length);
+  }
   applyStyles();
   applyLayout();
   $("#zone-left").hidden = $("#zone-center").hidden = $("#zone-right").hidden = false;
   $("#type-wrap").hidden = view.isFixedLayout;  // typography controls are reflow-only
   $("#btn-search").hidden = view.isFixedLayout;  // search walks section docs — reflow only
-  $("#btn-tts").hidden = $("#btn-tts-stop").hidden = view.isFixedLayout;  // TTS reads text — reflow only
+  $("#btn-tts").hidden = view.isFixedLayout;  // TTS reads text — reflow only
+  $("#btn-tts-stop").hidden = true;  // shown only while TTS is active
 
-  // TOC (EPUB nav + PDF outline both land here)
+  // TOC (EPUB nav + PDF outline both land here; drawer + hidden synced select)
   const toc = view.book.toc || [];
   if (toc.length) {
     const sel = $("#toc");
-    sel.hidden = false;
+    $("#btn-toc").hidden = false;
+    const list = $("#toc-list");
+    list.innerHTML = "";
     const add = (items, depth = 0) => {
       for (const item of items) {
         const opt = document.createElement("option");
         opt.textContent = " ".repeat(depth * 2) + (item.label?.trim() || "—");
         opt.value = item.href;
         sel.append(opt);
+
+        const row = document.createElement("button");
+        row.type = "button";
+        row.className = "toc-item";
+        row.dataset.href = item.href;
+        row.style.paddingLeft = `${12 + depth * 14}px`;
+        row.textContent = item.label?.trim() || "—";
+        row.onclick = () => { view.goTo(item.href).catch(() => {}); $("#toc-panel").hidden = true; };
+        list.append(row);
+
         if (item.subitems) add(item.subitems, depth + 1);
       }
     };
@@ -622,9 +837,9 @@ async function openFoliate(file) {
   view.addEventListener("relocate", (e) => {
     const { cfi, fraction, location, section, tocItem, pageItem } = e.detail;
     const pct = Math.round((fraction ?? 0) * 100);
-    localStorage.setItem(progressKey, cfi);  // instant/offline resume cache
-    localStorage.setItem(`${progressKey}-pct`, String(pct));
-    localStorage.setItem(`${progressKey}-t`, String(Date.now()));
+    lsSet(progressKey, cfi);  // instant/offline resume cache
+    lsSet(`${progressKey}-pct`, String(pct));
+    lsSet(`${progressKey}-t`, String(Date.now()));
     pendingPos = { cfi, pct };
     clearTimeout(putTimer);
     putTimer = setTimeout(syncProgress, 2000);
@@ -639,6 +854,16 @@ async function openFoliate(file) {
         `${chap ? chap + " · " : ""}${pct}%${pageItem?.label ? ` · Page ${pageItem.label}` : ""}`;
     }
     $("#section-label").textContent = tocItem?.label?.trim() || "";
+    const sel = $("#toc");
+    if (tocItem?.href) {
+      if (!sel.hidden && [...sel.options].some(o => o.value === tocItem.href)) sel.value = tocItem.href;
+      $("#toc-list").querySelectorAll(".toc-item").forEach((el) =>
+        el.classList.toggle("active", el.dataset.href === tocItem.href));
+    }
+    if (view.isFixedLayout) {
+      $("#page-jump").value = String(section.current + 1);
+      $("#page-total").textContent = `/ ${section.total}`;
+    }
     if (!seeking) seek.value = Math.round((fraction ?? 0) * 1000);
     if ($("#loading")) {  // first relocate — book is readable: drop into Kindle-style immersion
       $("#loading").remove();
@@ -657,6 +882,9 @@ async function openFoliate(file) {
       if (a.kind !== "bookmark") view.addAnnotation({ value: a.cfi, color: a.color, note: a.note }).catch(() => {});
   });
   view.addEventListener("show-annotation", onShowAnnotation);
+  view.addEventListener("external-link", (e) => {
+    if (!/^https?:\/\//i.test(e.detail?.href_ || "")) e.preventDefault();
+  });
   view.addEventListener("load", ({ detail }) => {  // per-section selection watching
     detail.doc.addEventListener("selectionchange", onDocSelection);
   });
@@ -665,11 +893,12 @@ async function openFoliate(file) {
 
   // resume at the NEWER position (server syncs across devices, local wins when
   // the last sync failed); offset re-anchors the local clock to the server's
-  const off = +(localStorage.getItem(`${progressKey}-off`) || 0);
-  const localT = (+(localStorage.getItem(`${progressKey}-t`) || 0)) + off;
+  const off = +(lsGet(`${progressKey}-off`) || 0);
+  const localT = (+(lsGet(`${progressKey}-t`) || 0)) + off;
   const serverT = book.progress_at ? Date.parse(book.progress_at.replace(" ", "T") + "Z") : 0;
-  const cfi = serverT >= localT ? (book.progress_cfi || localStorage.getItem(progressKey))
-                                : localStorage.getItem(progressKey) || book.progress_cfi;
+  const localCfi = lsGet(progressKey);
+  const cfi = serverT >= localT ? (book.progress_cfi || localCfi)
+                                : localCfi || book.progress_cfi;
   await view.init({ lastLocation: cfi });
   if (!cfi) view.goToTextStart?.();  // brand-new book: no position anywhere
 }
@@ -762,11 +991,15 @@ $("#theme-cycle").onclick = (e) => {
   syncThemeColor();
 };
 
-$("#type-btn").onclick = () => { $("#type-panel").hidden = !$("#type-panel").hidden; };
+$("#type-btn").onclick = () => {
+  const opening = $("#type-panel").hidden;
+  if (opening) closePopovers("type");
+  $("#type-panel").hidden = !opening;
+};
 $("#font-family").value = settings["font-family"];
 $("#font-family").onchange = (e) => { put("font-family", e.target.value); applyStyles(); };
-$("#font-inc").onclick = () => { fontPx = Math.min(fontPx + 1, 28); localStorage.setItem("reader-font", fontPx); applyStyles(); };
-$("#font-dec").onclick = () => { fontPx = Math.max(fontPx - 1, 11); localStorage.setItem("reader-font", fontPx); applyStyles(); };
+$("#font-inc").onclick = () => { fontPx = Math.min(fontPx + 1, 28); lsSet("reader-font", fontPx); applyStyles(); };
+$("#font-dec").onclick = () => { fontPx = Math.max(fontPx - 1, 11); lsSet("reader-font", fontPx); applyStyles(); };
 $("#line-height").value = settings.lineheight;
 $("#line-height").onchange = (e) => { put("lineheight", e.target.value); applyStyles(); };
 $("#align").value = settings.align;
@@ -776,14 +1009,50 @@ $("#page-margin").onchange = (e) => { put("margin", e.target.value); applyLayout
 $("#flow").value = settings.flow;
 $("#flow").onchange = (e) => { put("flow", e.target.value); applyLayout(); };
 
+const savedRate = +(lsGet("reader-tts-rate") || 1);
+$("#tts-rate").value = String(savedRate);
+$("#tts-rate-val").textContent = `${savedRate}×`;
+$("#tts-rate").oninput = (e) => {
+  lsSet("reader-tts-rate", e.target.value);
+  $("#tts-rate-val").textContent = `${e.target.value}×`;
+};
+$("#tts-voice").onchange = (e) => {
+  lsSet("reader-tts-voice", e.target.value);
+  const voices = typeof speechSynthesis !== "undefined" ? speechSynthesis.getVoices() : [];
+  ttsVoice = voices.find((v) => v.voiceURI === e.target.value) || null;
+};
+$("#fixed-zoom").onchange = (e) => {
+  lsSet("reader-fixed-zoom", e.target.value);
+  applyZoom();
+};
+$("#page-jump").onchange = () => {
+  const n = parseInt($("#page-jump").value, 10);
+  if (view?.isFixedLayout && n >= 1) view.goTo(Math.min(n - 1, view.book.sections.length - 1)).catch(() => {});
+};
+
 $("#prev").onclick = () => view?.prev();
 $("#next").onclick = () => view?.next();
 $("#zone-left").onclick = () => view?.prev();
 $("#zone-right").onclick = () => view?.next();
 $("#zone-center").onclick = toggleChrome;
 document.onkeydown = (e) => {
-  if (e.key === "ArrowLeft") view?.prev();
-  if (e.key === "ArrowRight") view?.next();
+  if (e.key === "Escape") { closePopovers(); return; }
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  if (e.target.closest("input, textarea, select, [contenteditable]")) return;
+  if (e.key === "ArrowLeft" || e.key === "PageUp") { view?.prev(); return; }
+  if (e.key === "ArrowRight" || e.key === "PageDown") { view?.next(); return; }
+  if (e.key === " " && !e.target.closest("button, a")) { e.preventDefault(); e.shiftKey ? view?.prev() : view?.next(); return; }
+  if ((e.key === "f" || e.key === "/") && !view?.isFixedLayout) {
+    e.preventDefault(); closePopovers("search"); $("#search-panel").hidden = false; $("#search-input").focus(); return;
+  }
+  if (e.key === "b") { toggleBookmark(); return; }
+  if (e.key === "t" && !$("#btn-toc").hidden) { $("#btn-toc").click(); return; }
+  if ((e.key === "+" || e.key === "=") && !view?.isFixedLayout) {
+    fontPx = Math.min(fontPx + 1, 28); lsSet("reader-font", fontPx); applyStyles(); return;
+  }
+  if (e.key === "-" && !view?.isFixedLayout) {
+    fontPx = Math.max(fontPx - 1, 11); lsSet("reader-font", fontPx); applyStyles();
+  }
 };
 /* swipe */
 let touchX = null;

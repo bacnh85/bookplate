@@ -324,10 +324,10 @@ class TestPlatform(unittest.TestCase):
             self.assertIn(needle, src, f"reader.js lost platform handling: {needle}")
 
     def test_sw_version_bumped(self):
-        self.assertIn('const VERSION = "bookplate-v3";', (WEB / "sw.js").read_text())
+        self.assertIn('const VERSION = "bookplate-v7";', (WEB / "sw.js").read_text())
 
     def test_reader_js_stamp_bumped(self):
-        self.assertIn("/reader.js?v=21", self.READER_HTML)
+        self.assertIn("/reader.js?v=25", self.READER_HTML)
 
     def test_app_height_clamped_on_ios(self):
         # iOS 26 floating chrome sometimes reports the FULL screen height —

@@ -241,7 +241,7 @@ class CbzTests(TempFileMixin, unittest.TestCase):
     def test_image_only_archive(self):
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, "w") as z:
-            z.writestr("nested/001.png", b"not really a png but named so")
+            z.writestr("nested/001.png", b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR")
         meta = self.parse("e.cbz", buf.getvalue(), metadata.from_cbz)
         self.assertEqual(meta["cover_ext"], "png")
 

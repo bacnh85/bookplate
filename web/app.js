@@ -1,21 +1,31 @@
 /* Shelf frontend — vanilla JS, no build step. */
+import { lsGet, lsSet, fmtBytes, safeHttpUrl, toast } from "/js/utils.js?v=1";
+import { appendInlineMd, renderMarkdownDOM } from "/js/markdown.js?v=1";
+
 const $ = (s) => document.querySelector(s);
-const token = () => localStorage.getItem("token");
 
 async function api(path, opts = {}) {
-  const headers = opts.headers || {};
-  if (token()) headers.Authorization = `Bearer ${token()}`;
+  const headers = { ...(opts.headers || {}), "X-Requested-With": "fetch" };
   if (opts.json) { headers["Content-Type"] = "application/json"; opts.body = JSON.stringify(opts.json); }
-  const r = await fetch(path, { ...opts, headers });
-  if (r.status === 401 && !path.startsWith("/api/auth")) { logout(); throw new Error("signed out"); }
+  const r = await fetch(path, { credentials: "same-origin", ...opts, headers });
+  if (r.status === 401 && !path.startsWith("/api/auth") && !opts.noLogout) { logout(); throw new Error("signed out"); }
   const data = await r.json().catch(() => ({}));
   if (!r.ok) { const err = new Error(data.detail || r.statusText); err.status = r.status; throw err; }
   return data;
 }
 
 async function logout() {
-  try { await fetch("/api/auth/logout", { method: "POST" }); } catch { /* best-effort */ }
-  localStorage.removeItem("token");
+  try { await fetch("/api/auth/logout", { method: "POST", credentials: "same-origin", headers: { "X-Requested-With": "fetch" } }); } catch { /* best-effort */ }
+  try {
+    localStorage.removeItem("token");
+    localStorage.removeItem("logged_in");
+    localStorage.removeItem("ai-history");
+    for (const k of Object.keys(localStorage)) {
+      if (k.startsWith("progress-")) localStorage.removeItem(k);
+    }
+  } catch {}
+  try { await caches?.delete?.("bookplate-api-v1"); } catch {}
+  try { navigator.serviceWorker?.controller?.postMessage({ type: "CLEAR_API_CACHE" }); } catch {}
   location.reload();
 }
 
@@ -24,7 +34,8 @@ function xhr(method, path, { body, responseType, onProgress, uploadProgress } = 
   return new Promise((resolve, reject) => {
     const x = new XMLHttpRequest();
     x.open(method, path);
-    if (token()) x.setRequestHeader("Authorization", `Bearer ${token()}`);
+    x.withCredentials = true;
+    x.setRequestHeader("X-Requested-With", "fetch");
     if (responseType) x.responseType = responseType;
     if (onProgress) x.onprogress = (e) => onProgress(e.loaded, e.total);
     if (uploadProgress) x.upload.onprogress = (e) => uploadProgress(e.loaded, e.total);
@@ -44,9 +55,6 @@ function xhr(method, path, { body, responseType, onProgress, uploadProgress } = 
     x.send(body);
   });
 }
-
-const fmtBytes = (n) => n == null ? "" : n >= 1e9 ? `${(n / 1e9).toFixed(1)} GB`
-  : n >= 1e6 ? `${(n / 1e6).toFixed(1)} MB` : `${Math.round(n / 1e3)} kB`;
 
 /* ---------- theme (auto / day / sepia / night — tokens shared with the reader) ---------- */
 const THEME_CYCLE = ["auto", "day", "sepia", "night"];
@@ -73,6 +81,10 @@ matchMedia("(prefers-color-scheme: dark)").addEventListener("change", applyTheme
 applyTheme();
 
 let me_kindle = false;
+let me_id = null;
+let adminTab = "devices";
+let docsTab = "api", docsLoaded = false;
+let zhPage = 1, zhTotal = 1;
 let me_sources = { zlib: false, annas: false, zlib_domain: "", annas_base: "" };
 let me_devices = [], me_role = "";
 let me_has_password = true, me_oidc_linked = false, me_oidc_enabled = false, me_oidc_name = "Pocket ID";
@@ -129,14 +141,17 @@ $("#auth-form").onsubmit = async (e) => {
       $("#auth-submit").disabled = false;  // else the form locks until a reload
       return;
     }
-    localStorage.setItem("token", res.token);
+    try { localStorage.setItem("logged_in", "1"); } catch {}
     boot();
   } catch (err) { $("#auth-error").textContent = err.message; }
   $("#auth-submit").disabled = false;
 };
 
 /* ---------- shelf ---------- */
-const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+const esc = (s) => String(s ?? "").replace(/[&<>'"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "'": "&#39;", '"': "&quot;" }[c]));
+document.querySelectorAll("[data-close-dialog]").forEach((b) => {
+  b.onclick = () => b.closest("dialog")?.close(b.dataset.closeDialog || "cancel");
+});
 
 /* ---------- library views (All / format filter / collection) ---------- */
 let shelfFilter = null;  // null = All; "books" | "pdf" | "cbz"
@@ -147,12 +162,34 @@ let metaFilter = null;  // null = any; "want" | "reading" | "read" | "dnf" | "ra
 
 const adopted = new Set();  // legacy localStorage progress already offered to the server
 
+let selectMode = false;
+const selectedIds = new Set();
+function updateBulkBar() {
+  const eligible = currentView === "library" && metaFilter !== "series";
+  $("#bulk-toggle").hidden = !eligible;
+  if (!eligible && selectMode) { selectMode = false; selectedIds.clear(); }
+  const showBar = selectMode && eligible;
+  $("#bulk-bar").hidden = !showBar;
+  $("#bulk-toggle").classList.toggle("active", selectMode);
+  $("#bulk-toggle").textContent = selectMode ? "Cancel select" : "Select";
+  $("#bulk-count").textContent = `${selectedIds.size} selected`;
+  const none = selectedIds.size === 0;
+  $("#bulk-status").disabled = none;
+  $("#bulk-col").disabled = none;
+  $("#bulk-del").disabled = none;
+}
+
 function bookTile(b) {
   const el = document.createElement("article");
   el.className = "tile";
+  el.dataset.id = String(b.id);
+  el.tabIndex = 0;
+  el.setAttribute("role", "button");
+  el.setAttribute("aria-label", b.title || "Book");
+  if (selectMode && selectedIds.has(b.id)) el.classList.add("selected");
   let pct = b.progress_pct;
   if (pct == null) {  // pre-upgrade progress lived in this browser — show + adopt it
-    pct = parseInt(localStorage.getItem(`progress-${b.id}-pct`), 10) || null;
+    pct = parseInt(lsGet(`progress-${b.id}-pct`), 10) || null;
     if (pct != null && !adopted.has(b.id)) {
       adopted.add(b.id);
       api(`/api/books/${b.id}/progress`, { method: "PUT", json: { cfi: "", pct } }).catch(() => {});
@@ -168,17 +205,38 @@ function bookTile(b) {
   const glyph = b.status && STATUS_GLYPH[b.status] ? `<span class="tile-status" title="${esc(STATUS_NAMES[b.status])}">${STATUS_GLYPH[b.status]}</span>` : "";
   const stars = b.rating ? `<span class="tile-rating" title="${b.rating}/5">${"★".repeat(b.rating)}</span>` : "";
   const rowText = `<div class="tile-text" title="${esc(b.title)}"><span class="tile-title">${esc(b.title)}</span><span class="tile-author">${esc(b.authors || "")}</span></div>`;
+  const selCheck = selectMode
+    ? `<span class="tile-check" aria-hidden="true">${selectedIds.has(b.id) ? "✓" : ""}</span>`
+    : "";
   el.innerHTML = `
     <div class="cover" title="${esc(b.title)}">
+      ${selCheck}
       <div class="spine-title">${esc(b.title)}</div>
-      ${b.cover_ext ? `<img loading="lazy" src="/api/books/${b.id}/cover?v=${b.cover_v ?? 0}" alt="" onerror="this.remove()">` : ""}
+      ${b.cover_ext ? `<img loading="lazy" src="/api/books/${b.id}/cover?v=${b.cover_v ?? 0}" alt="">` : ""}
     </div>
     ${rowText}
     <div class="tile-meta">${glyph}${stars}${progress}
       <button class="tile-more" type="button" aria-haspopup="menu" aria-label="Actions — ${esc(b.title)}">⋯</button>
     </div>`;
-  el.querySelector(".cover").onclick = () => openReader(b.id);
-  el.querySelector(".tile-text").onclick = () => openReader(b.id);
+  el.querySelector(".cover img")?.addEventListener("error", (e) => e.currentTarget.remove());
+  const activate = () => {
+    if (selectMode) {
+      if (selectedIds.has(b.id)) selectedIds.delete(b.id);
+      else selectedIds.add(b.id);
+      el.classList.toggle("selected", selectedIds.has(b.id));
+      const chk = el.querySelector(".tile-check");
+      if (chk) chk.textContent = selectedIds.has(b.id) ? "✓" : "";
+      updateBulkBar();
+    } else {
+      openReader(b.id);
+    }
+  };
+  el.querySelector(".cover").onclick = activate;
+  el.querySelector(".tile-text").onclick = activate;
+  el.onkeydown = (e) => {
+    if (e.target.closest(".tile-more")) return;
+    if (e.key === "Enter" || e.key === " ") { e.preventDefault(); activate(); }
+  };
   if (b.cover_color) el.querySelector(".cover").style.setProperty("--cover-c", b.cover_color);
   el.querySelector(".tile-more").onclick = (e) => { e.stopPropagation(); openMenu(bookMenuItems(b), e.currentTarget); };
   return el;
@@ -189,22 +247,53 @@ function fillTiles(box, books) {
   for (const b of books) box.append(bookTile(b));
 }
 
-async function loadShelf(q = "") {
-  const books = await api(`/api/books?q=${encodeURIComponent(q)}`);
+const PAGE_LIMIT = 150;
+let shelfShownCount = PAGE_LIMIT;
+async function loadShelf(q = "", resetLimit = true) {
+  if (resetLimit) shelfShownCount = PAGE_LIMIT;
+  let books = [];
+  let totalHdr = null;
+  const serverPaged = !q.trim() && !shelfFilter && !metaFilter && shelfSort === "recent" && shelfSortDir === "desc";
+  if (serverPaged) {
+    const r = await fetch(`/api/books?limit=${shelfShownCount}&offset=0`, {
+      credentials: "same-origin", headers: { "X-Requested-With": "fetch" },
+    });
+    if (r.status === 401) { logout(); throw new Error("signed out"); }
+    if (!r.ok) throw new Error(r.statusText);
+    totalHdr = Number(r.headers.get("X-Total-Count") || "0") || null;
+    books = await r.json();
+  } else {
+    books = await api(`/api/books?q=${encodeURIComponent(q)}`);
+  }
   let filtered = shelfFilter ? books.filter((b) => EXT_GROUPS[shelfFilter].includes(b.ext)) : books;
   if (metaFilter) filtered = filtered.filter((b) =>
     metaFilter === "rated" ? b.rating > 0 : b.status === metaFilter);
   sortBooks(filtered);
+  const totalCount = serverPaged && totalHdr != null ? totalHdr : filtered.length;
+  const visible = serverPaged ? filtered : filtered.slice(0, shelfShownCount);
+  const visIds = new Set(visible.map((x) => x.id));
+  for (const id of [...selectedIds]) if (!visIds.has(id)) selectedIds.delete(id);
   $("#library-title").textContent = FILTER_NAMES[shelfFilter] || "All";
-  $("#library-count").textContent = filtered.length ? `${filtered.length} item${filtered.length > 1 ? "s" : ""}` : "";
+  $("#library-count").textContent = totalCount ? `${totalCount} item${totalCount > 1 ? "s" : ""}` : "";
   $("#shelf-empty").innerHTML = q ? `No results for “${esc(q)}”.`
     : `Nothing here yet.<small>Add books, or use the Book Store to pull them from Z-Library.</small>`;
-  $("#shelf-empty").hidden = !!filtered.length;
-  fillTiles($("#grid"), filtered);
+  $("#shelf-empty").hidden = !!visible.length;
+  fillTiles($("#grid"), visible);
+  const moreNeeded = serverPaged ? (totalHdr != null && visible.length < totalHdr) : (filtered.length > visible.length);
+  if (moreNeeded) {
+    const more = document.createElement("button");
+    more.type = "button";
+    more.className = "btn-ghost load-more-btn";
+    more.textContent = `Show more (${visible.length} of ${totalCount})`;
+    more.onclick = () => { shelfShownCount += PAGE_LIMIT; loadShelf(q, false); };
+    $("#grid").append(more);
+  }
+  updateBulkBar();
 }
 
 /* grid/list layout toggle — persisted, applies to the library grid only */
-let shelfView = localStorage.getItem("shelfView") === "list" ? "list" : "grid";
+let shelfView = "grid";
+try { shelfView = localStorage.getItem("shelfView") === "list" ? "list" : "grid"; } catch {}
 function applyShelfView() {
   const list = shelfView === "list";
   $("#grid").classList.toggle("as-list", list);
@@ -222,26 +311,98 @@ for (const id of ["view-grid", "view-list"])
 applyShelfView();
 
 /* sort menu — persisted, applied to the library grid (all + filters + collections) */
-const SORT_NAMES = { recent: "Recent", title: "Title", author: "Author" };
-let shelfSort = localStorage.getItem("shelfSort");
+const SORT_NAMES = {
+  recent: "Recent", title: "Title", author: "Author",
+  progress: "Progress", rating: "Rating", year: "Year", last_read: "Last read",
+};
+const DEFAULT_DIRS = { recent: "desc", title: "asc", author: "asc", progress: "desc", rating: "desc", year: "desc", last_read: "desc" };
+let shelfSort = "recent";
+try { shelfSort = localStorage.getItem("shelfSort"); } catch {}
 if (!SORT_NAMES[shelfSort]) shelfSort = "recent";
+let shelfSortDir = lsGet("shelfSortDir") || DEFAULT_DIRS[shelfSort] || "asc";
+function updateSortDirBtn() {
+  const btn = $("#sort-dir-btn");
+  if (!btn) return;
+  btn.textContent = shelfSortDir === "desc" ? "↓" : "↑";
+  btn.title = shelfSortDir === "desc" ? "Descending (click to flip)" : "Ascending (click to flip)";
+}
+updateSortDirBtn();
 function sortBooks(books) {
-  const by = {  // recent = no-op: keep the backend's own order (library: created_at
-                // desc; collections: added_at desc — re-sorting here would change it)
-    title: (a, b) => (a.norm_title || a.title).localeCompare(b.norm_title || b.title),
-    author: (a, b) => (a.authors || "").localeCompare(b.authors || ""),
+  const sign = shelfSortDir === "desc" ? -1 : 1;
+  const cmpStr = (a, b) => (a || "").localeCompare(b || "");
+  const by = {
+    recent: (a, b) => (a.created_at || "").localeCompare(b.created_at || "") || (a.id - b.id),
+    title: (a, b) => cmpStr(a.norm_title || a.title, b.norm_title || b.title),
+    author: (a, b) => cmpStr(a.authors, b.authors),
+    progress: (a, b) => (a.progress_pct ?? -1) - (b.progress_pct ?? -1),
+    rating: (a, b) => (a.rating ?? -1) - (b.rating ?? -1),
+    year: (a, b) => (a.year ?? 0) - (b.year ?? 0),
+    last_read: (a, b) => (a.progress_at || "").localeCompare(b.progress_at || ""),
   }[shelfSort];
-  if (by) books.sort(by);
+  if (shelfSort === "recent" && shelfSortDir === "desc") return;  // keep backend order
+  if (by) books.sort((a, b) => sign * by(a, b));
 }
 $("#sort-btn").onclick = (e) => openMenu(
   Object.keys(SORT_NAMES).map((key) => ({
     label: (shelfSort === key ? "✓ " : "") + SORT_NAMES[key],
     fn: () => {
       shelfSort = key;
+      shelfSortDir = DEFAULT_DIRS[key] || "asc";
       try { localStorage.setItem("shelfSort", shelfSort); } catch { /* blocked: session-only sort */ }
+      lsSet("shelfSortDir", shelfSortDir);
+      updateSortDirBtn();
       rerenderView();
     },
   })), e.currentTarget);
+$("#sort-dir-btn").onclick = () => {
+  shelfSortDir = shelfSortDir === "desc" ? "asc" : "desc";
+  lsSet("shelfSortDir", shelfSortDir);
+  updateSortDirBtn();
+  rerenderView();
+};
+$("#bulk-toggle").onclick = () => {
+  selectMode = !selectMode;
+  if (!selectMode) selectedIds.clear();
+  rerenderView();
+  updateBulkBar();
+};
+$("#bulk-done").onclick = () => {
+  selectMode = false;
+  selectedIds.clear();
+  rerenderView();
+  updateBulkBar();
+};
+$("#bulk-status").onchange = async (e) => {
+  const v = e.target.value;
+  e.target.value = "";
+  if (!v || !selectedIds.size) return;
+  try {
+    const out = await api("/api/books/bulk", {
+      method: "POST",
+      json: { book_ids: [...selectedIds], action: "status", status: v === "__clear__" ? null : v },
+    });
+    toast(`Updated ${out.affected} book${out.affected === 1 ? "" : "s"}`, "ok");
+    rerenderView();
+  } catch (err) { toast(err.message, "error"); }
+};
+$("#bulk-col").onclick = () => { if (selectedIds.size) openBulkCollectionDialog([...selectedIds]); };
+$("#bulk-del").onclick = async () => {
+  if (!selectedIds.size) return;
+  const n = selectedIds.size;
+  if (!(await confirmDialog("Remove selected books", `Remove ${n} selected book${n === 1 ? "" : "s"} from your shelf?`))) return;
+  try {
+    const out = await api("/api/books/bulk", {
+      method: "POST",
+      json: { book_ids: [...selectedIds], action: "delete" },
+    });
+    for (const bid of selectedIds) clearOfflineBook(bid);
+    selectedIds.clear();
+    selectMode = false;
+    toast(`Removed ${out.affected} book${out.affected === 1 ? "" : "s"}`, "ok");
+    rerenderView();
+    updateBulkBar();
+  } catch (err) { toast(err.message, "error"); }
+};
 
 /* status filter chips (client-side, same pattern as the format chips) */
 function renderMetaChips() {
@@ -270,9 +431,14 @@ function renderMetaChips() {
   }
 }
 
+let seriesSeq = 0;
 async function loadSeriesGroups() {
+  const seq = ++seriesSeq;
   let groups;
   try { groups = await api("/api/series"); } catch { return; }
+  if (seq !== seriesSeq || metaFilter !== "series" || currentView !== "library") return;
+  $("#library-title").textContent = "Series";
+  $("#library-count").textContent = groups.length ? `${groups.length} series` : "";
   const box = $("#series-groups");
   box.innerHTML = "";
   $("#shelf-empty").hidden = !!groups.length;
@@ -280,8 +446,6 @@ async function loadSeriesGroups() {
   for (const g of groups) {
     const sec = document.createElement("section");
     sec.className = "series-group";
-    const nums = g.books.map((b) => b.series_index).filter((n) => n != null);
-    const nextN = nums.length ? Math.floor(Math.max(...nums)) + 1 : 1;
     sec.innerHTML = `<h3>${esc(g.series)} <span class="result-sub">${g.count}</span></h3>`;
     const strip = document.createElement("div");
     strip.className = "strip";
@@ -292,15 +456,20 @@ async function loadSeriesGroups() {
 }
 
 async function setStatus(b, status) {  // status null = clear
-  await api(`/api/books/${b.id}/meta`, { method: "PUT", json: status ? { status } : { status: null, rating: null } });
+  await api(`/api/books/${b.id}/meta`, { method: "PUT", json: { status: status || null } });
   rerenderView();
 }
 
 async function rateBook(b) {
-  const input = prompt(`Rate "${b.title}" (1–5, or 0 to clear):`, b.rating || "");
+  const input = await promptDialog(`Rate "${b.title}" (1–5, or 0 to clear)`, b.rating ? String(b.rating) : "");
   if (input == null) return;
-  const n = Math.max(0, Math.min(5, parseInt(input, 10) || 0));
-  await api(`/api/books/${b.id}/meta`, { method: "PUT", json: { rating: n || null } });
+  const raw = input.trim();
+  const parsed = raw === "" ? 0 : Number(raw);
+  if (!Number.isInteger(parsed) || parsed < 0 || parsed > 5) {
+    toast("Enter a whole number from 1 to 5 (or 0 to clear).", "error");
+    return;
+  }
+  await api(`/api/books/${b.id}/meta`, { method: "PUT", json: { rating: parsed || null } });
   rerenderView();
 }
 
@@ -338,12 +507,84 @@ function closeMenu() {
   ctxAnchor = null;
 }
 document.addEventListener("click", (e) => { if (!ctxMenu.contains(e.target)) closeMenu(); });
-document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeMenu(); });
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") closeMenu();
+});
+ctxMenu.addEventListener("keydown", (e) => {
+  const items = [...ctxMenu.querySelectorAll('[role="menuitem"]')];
+  if (!items.length) return;
+  const i = items.indexOf(document.activeElement);
+  if (e.key === "ArrowDown") { e.preventDefault(); items[(i + 1) % items.length].focus(); }
+  else if (e.key === "ArrowUp") { e.preventDefault(); items[(i - 1 + items.length) % items.length].focus(); }
+  else if (e.key === "Home") { e.preventDefault(); items[0].focus(); }
+  else if (e.key === "End") { e.preventDefault(); items[items.length - 1].focus(); }
+});
+
+const offlineIds = new Set();
+const offlineFileUrl = (b) => b.ext === "pdf" ? `/api/books/${b.id}/file?reader=1` : `/api/books/${b.id}/file`;
+
+async function refreshOfflineIds() {
+  if (!("caches" in window)) return;
+  try {
+    const cache = await caches.open("bookplate-api-v1");
+    const keys = await cache.keys();
+    offlineIds.clear();
+    for (const req of keys) {
+      const m = /\/api\/books\/(\d+)\/file/.exec(new URL(req.url).pathname);
+      if (m) offlineIds.add(+m[1]);
+    }
+  } catch {}
+}
+
+async function clearOfflineBook(bookId) {
+  if (!("caches" in window)) return;
+  try {
+    const cache = await caches.open("bookplate-api-v1");
+    await cache.delete(`/api/books/${bookId}/file`);
+    await cache.delete(`/api/books/${bookId}/file?reader=1`);
+    await cache.delete(`/api/books/${bookId}`);
+    await cache.delete(`/api/books/${bookId}/annotations`);
+  } catch {}
+  offlineIds.delete(bookId);
+}
+
+async function toggleOfflineBook(b) {
+  if (!("caches" in window)) { toast("Offline caching is unavailable in this browser context.", "error"); return; }
+  if (offlineIds.has(b.id)) {
+    await clearOfflineBook(b.id);
+    toast("Removed offline copy");
+    return;
+  }
+  try {
+    const cache = await caches.open("bookplate-api-v1");
+    const fileUrl = offlineFileUrl(b);
+    const [fileRes, metaRes] = await Promise.all([
+      fetch(fileUrl, { credentials: "same-origin" }),
+      fetch(`/api/books/${b.id}`, { credentials: "same-origin" }),
+    ]);
+    if (!fileRes.ok || fileRes.status !== 200) throw new Error(`HTTP ${fileRes.status}`);
+    if (!metaRes.ok || metaRes.status !== 200) throw new Error(`HTTP ${metaRes.status}`);
+    await cache.put(fileUrl, fileRes);
+    await cache.put(`/api/books/${b.id}`, metaRes);
+    if (b.ext !== "pdf") {
+      try {
+        const annoRes = await fetch(`/api/books/${b.id}/annotations`, { credentials: "same-origin" });
+        if (annoRes.ok && annoRes.status === 200) await cache.put(`/api/books/${b.id}/annotations`, annoRes);
+      } catch {}
+    }
+    offlineIds.add(b.id);
+    toast(`Saved "${b.title}" for offline reading`, "ok");
+  } catch (err) {
+    toast(`Save for offline failed: ${err.message}`, "error");
+  }
+}
 
 function bookMenuItems(b) {
   const items = [
     { label: "Read", fn: () => openReader(b.id) },
+    { label: "Details & Edit…", fn: () => openShelfDetail(b) },
     { label: "Download", fn: () => downloadBook(null, b) },
+    { label: offlineIds.has(b.id) ? "Remove offline copy" : "Save for offline", fn: () => toggleOfflineBook(b) },
   ];
   if (me_kindle && ["epub", "pdf"].includes(b.ext))
     items.push({ label: "Send to Kindle…", fn: () => sendToKindle(null, b) });
@@ -354,11 +595,20 @@ function bookMenuItems(b) {
   items.push({ label: b.rating ? `Change rating (${b.rating}/5)…` : "Rate…", fn: () => rateBook(b) });
   items.push("sep", { label: "Export notes", fn: () => downloadNotes(b.id) });
   items.push("sep", { label: "Add to Collection…", fn: () => openCollectionDialog(b) });
-  if (b.own) items.push("sep", { label: "Remove from shelf", danger: true, fn: async () => {
-    if (!(await confirmDialog("Remove from shelf", `Remove "${b.title}" from your shelf?`))) return;
-    await api(`/api/books/${b.id}`, { method: "DELETE" });
-    rerenderView();
-  } });
+  if (b.own) items.push("sep",
+    { label: "Move to Trash", danger: true, fn: async () => {
+      await api(`/api/books/${b.id}?trash=1`, { method: "DELETE" });
+      await clearOfflineBook(b.id);
+      toast(`Moved "${b.title}" to Trash`);
+      rerenderView();
+    } },
+    { label: "Remove from shelf", danger: true, fn: async () => {
+      if (!(await confirmDialog("Remove from shelf", `Remove "${b.title}" permanently from your shelf?`))) return;
+      await api(`/api/books/${b.id}`, { method: "DELETE" });
+      await clearOfflineBook(b.id);
+      rerenderView();
+    } },
+  );
   return items;
 }
 
@@ -367,6 +617,7 @@ $("#search").oninput = (e) => {
   clearTimeout(searchTimer);
   searchTimer = setTimeout(() => {
     shelfFilter = null;  // search spans the whole library
+    if (metaFilter === "series") metaFilter = null;
     show("library", null, true);  // keepDrawer: don't yank the drawer out from under typing fingers
   }, 250);
 };
@@ -387,7 +638,7 @@ async function downloadBook(btn, b) {
     a.click();
     setTimeout(() => URL.revokeObjectURL(url), 10000);
   } catch (err) {
-    alert(`Download failed: ${err.message}`);
+    toast(`Download failed: ${err.message}`, "error");
   }
   if (btn) { btn.disabled = false; btn.textContent = "Download"; }
 }
@@ -475,6 +726,8 @@ $("#share-form").onsubmit = async (e) => {
   try {
     await api(`/api/books/${shareBookId}/share`, { method: "POST", json: { username: $("#share-user").value } });
     $("#share-dialog").close();
+    if (sdBook && sdBook.id === shareBookId && $("#shelf-detail-dialog").open) loadSdShares(shareBookId);
+    toast("Book shared", "ok");
   } catch (err) { $("#share-error").textContent = err.message; }
   finally { btn.disabled = false; }
 };
@@ -495,9 +748,9 @@ async function doKindleSend(b, device, fail) {
 async function sendToKindle(btn, b) {
   if (btn?.disabled) return;
   if (me_devices.length > 1) { renderKindleDialog(b); return; }
-  if (!me_devices.length) { alert("Add a Kindle device first (Settings → Kindle devices)."); return; }
+  if (!me_devices.length) { toast("Add a Kindle device first (Settings → Kindle devices).", "error"); return; }
   if (btn) { btn.disabled = true; btn.textContent = "Sending…"; }
-  if (await doKindleSend(b, me_devices[0], (m) => alert(`Send failed: ${m}`))) {
+  if (await doKindleSend(b, me_devices[0], (m) => toast(`Send failed: ${m}`, "error"))) {
     if (btn) {
       btn.textContent = "Sent ✓";
       setTimeout(() => { btn.disabled = false; btn.textContent = "Kindle"; }, 4000);
@@ -537,8 +790,22 @@ let currentView = "home";
 let currentCollectionId = null;
 const VIEW_ELS = { home: "#home-view", store: "#store-view", library: "#library-view", admin: "#admin-view", docs: "#docs-view" };
 
-function show(view, collectionId = null, keepDrawer = false) {
+function syncHash(view) {
+  let h = "#home";
+  if (view === "store") h = "#store";
+  else if (view === "docs") h = `#docs/${docsTab || "api"}`;
+  else if (view === "admin") h = `#settings/${adminTab || "devices"}`;
+  else if (view === "collection" && currentCollectionId != null) h = `#collection/${currentCollectionId}`;
+  else if (view === "library") h = shelfFilter ? `#library/${shelfFilter}` : "#library";
+  if (location.hash !== h) {
+    try { history.replaceState(null, "", h); } catch {}
+  }
+}
+
+function show(view, collectionId = null, keepDrawer = false, fromHash = false) {
   if (!keepDrawer) setDrawer(false);
+  if (view !== "library" && metaFilter === "series") metaFilter = null;
+  if (view !== "library" && selectMode) { selectMode = false; selectedIds.clear(); }
   currentView = view;
   if (collectionId != null) currentCollectionId = collectionId;
   const elKey = view === "collection" ? "library" : view;  // collection shares the library pane
@@ -549,26 +816,64 @@ function show(view, collectionId = null, keepDrawer = false) {
       && (view !== "collection" || +b.dataset.cid === currentCollectionId);
     b.classList.toggle("active", on);
   });
+  const isSeries = view === "library" && metaFilter === "series";
+  $("#grid").hidden = isSeries;
+  $("#series-groups").hidden = !isSeries;
   $("#collection-actions").hidden = view !== "collection";
   $("#meta-chips").hidden = view !== "library";
+  updateBulkBar();
+  if (!fromHash) syncHash(view);
   if (view === "library") renderMetaChips();
   if (view === "home") loadHome();
   else if (view === "store") showStore();
-  else if (view === "library") loadShelf($("#search").value);
+  else if (view === "library") (isSeries ? loadSeriesGroups() : loadShelf($("#search").value));
   else if (view === "collection") loadCollection();
-  else if (view === "admin") setAdminTab(adminTab);
+  else if (view === "admin") setAdminTab(adminTab, fromHash);
   else if (view === "docs") setDocsTab(docsTab);
 }
 
+function routeFromHash() {
+  const h = (location.hash || "").replace(/^#/, "");
+  if (!h || h === "home") { show("home", null, false, true); return true; }
+  if (h === "store") { show("store", null, false, true); return true; }
+  if (h === "library" || h.startsWith("library/")) {
+    const sub = h.split("/")[1] || "";
+    shelfFilter = EXT_GROUPS[sub] ? sub : null;
+    show("library", null, false, true);
+    return true;
+  }
+  if (h.startsWith("collection/")) {
+    const cid = parseInt(h.split("/")[1], 10);
+    if (cid > 0) { show("collection", cid, false, true); return true; }
+  }
+  if (h === "settings" || h.startsWith("settings/")) {
+    const tab = h.split("/")[1] || "devices";
+    adminTab = VALID_ADMIN_TABS.includes(tab) ? tab : "devices";
+    show("admin", null, false, true);
+    return true;
+  }
+  if (h === "docs" || h.startsWith("docs/")) {
+    const doc = h.split("/")[1] || "api";
+    docsTab = VALID_DOCS_TABS.includes(doc) ? doc : "api";
+    show("docs", null, false, true);
+    return true;
+  }
+  return false;
+}
+addEventListener("hashchange", () => { if (window.__booted) routeFromHash(); });
+
 function rerenderView() {
   if (currentView === "home") loadHome();
-  else if (currentView === "library") loadShelf($("#search").value);
+  else if (currentView === "library") (metaFilter === "series" ? loadSeriesGroups() : loadShelf($("#search").value));
   else if (currentView === "collection") loadCollection();
 }
 
 document.querySelectorAll(".side-link[data-view]").forEach((b) => {
   b.onclick = () => {
-    if (b.dataset.view === "library") shelfFilter = b.dataset.filter === "all" ? null : b.dataset.filter;
+    if (b.dataset.view === "library") {
+      shelfFilter = b.dataset.filter === "all" ? null : b.dataset.filter;
+      if (metaFilter === "series") metaFilter = null;
+    }
     show(b.dataset.view, b.dataset.cid ? +b.dataset.cid : null);
   };
 });
@@ -577,13 +882,29 @@ $("#tab-settings").onclick = () => show("admin");
 /* ---------- mobile drawer ---------- */
 const sidebar = $(".sidebar"), scrim = $("#scrim"), menuBtn = $("#menu-btn");
 function setDrawer(open) {
+  const wasOpen = sidebar.classList.contains("open");
   sidebar.classList.toggle("open", open);
   scrim.hidden = !open;
   menuBtn.setAttribute("aria-expanded", String(open));
+  if (open && !wasOpen) {
+    sidebar.querySelector(".side-link")?.focus();
+  } else if (!open && wasOpen && sidebar.contains(document.activeElement)) {
+    menuBtn.focus();
+  }
 }
 menuBtn.onclick = () => setDrawer(!sidebar.classList.contains("open"));
 scrim.onclick = () => setDrawer(false);
-document.addEventListener("keydown", (e) => { if (e.key === "Escape") setDrawer(false); });
+document.addEventListener("keydown", (e) => {
+  if (!sidebar.classList.contains("open")) return;
+  if (e.key === "Escape") { setDrawer(false); return; }
+  if (e.key === "Tab") {
+    const focusables = [...sidebar.querySelectorAll('button:not([hidden]):not(:disabled), a[href], input:not([hidden]):not(:disabled)')];
+    if (!focusables.length) return;
+    const first = focusables[0], last = focusables[focusables.length - 1];
+    if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+    else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+  }
+});
 
 /* ---------- collections ---------- */
 let collections = [];
@@ -623,6 +944,7 @@ async function loadCollection() {
 function promptDialog(title, initial = "") {
   return new Promise((resolve) => {
     const dlg = $("#prompt-dialog");
+    dlg.returnValue = "";
     $("#prompt-title").textContent = title;
     $("#prompt-input").value = initial;
     const onClose = () => { dlg.removeEventListener("close", onClose); resolve(dlg.returnValue === "ok" ? $("#prompt-input").value.trim() : null); };
@@ -635,6 +957,7 @@ function promptDialog(title, initial = "") {
 function confirmDialog(title, body = "", okLabel = "Remove") {
   return new Promise((resolve) => {
     const dlg = $("#confirm-dialog");
+    dlg.returnValue = "";
     $("#confirm-title").textContent = title;
     $("#confirm-body").textContent = body;
     $("#confirm-body").hidden = !body;
@@ -653,7 +976,7 @@ $("#nav-new-collection").onclick = async () => {
     const c = await api("/api/collections", { method: "POST", json: { name } });
     await loadCollections();
     show("collection", c.id);
-  } catch (e) { alert(e.message); }
+  } catch (e) { toast(e.message, "error"); }
 };
 
 $("#collection-rename").onclick = async () => {
@@ -665,7 +988,7 @@ $("#collection-rename").onclick = async () => {
     await api(`/api/collections/${c.id}`, { method: "PATCH", json: { name } });
     loadCollections();
     loadCollection();
-  } catch (e) { alert(e.message); }
+  } catch (e) { toast(e.message, "error"); }
 };
 
 $("#collection-delete").onclick = async () => {
@@ -676,12 +999,42 @@ $("#collection-delete").onclick = async () => {
     await api(`/api/collections/${c.id}`, { method: "DELETE" });
     loadCollections();
     show("library");
-  } catch (e) { alert(e.message); }
+  } catch (e) { toast(e.message, "error"); }
 };
 
 let collectBookId = null;
+let collectBulkIds = null;
+
+async function openBulkCollectionDialog(ids) {
+  collectBookId = null;
+  collectBulkIds = ids;
+  $("#collection-error").textContent = "";
+  try {
+    const cols = await api("/api/collections");
+    const box = $("#collection-list");
+    box.innerHTML = "";
+    if (!cols.length) box.innerHTML = `<p class="result-sub">No collections yet — create one below.</p>`;
+    for (const c of cols) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "kindle-device";
+      btn.innerHTML = `<strong>${esc(c.name)}</strong><span class="result-sub">Add ${ids.length} book${ids.length === 1 ? "" : "s"}</span>`;
+      btn.onclick = async () => {
+        try {
+          await api("/api/books/bulk", { method: "POST", json: { book_ids: ids, action: "collection_add", collection_id: c.id } });
+          $("#collection-dialog").close();
+          loadCollections();
+          toast(`Added ${ids.length} book${ids.length === 1 ? "" : "s"} to ${c.name}`, "ok");
+        } catch (e) { $("#collection-error").textContent = e.message; }
+      };
+      box.append(btn);
+    }
+    $("#collection-dialog").showModal();
+  } catch (e) { toast(e.message, "error"); }
+}
 
 async function openCollectionDialog(b) {
+  collectBulkIds = null;
   collectBookId = b.id;
   $("#collection-error").textContent = "";
   try {
@@ -711,7 +1064,7 @@ async function openCollectionDialog(b) {
       box.append(row);
     }
     $("#collection-dialog").showModal();
-  } catch (e) { alert(e.message); }
+  } catch (e) { toast(e.message, "error"); }
 }
 
 $("#collection-close").onclick = () => $("#collection-dialog").close();
@@ -722,13 +1075,197 @@ $("#collection-create-form").onsubmit = async (e) => {
   const btn = e.submitter || $("#collection-create-form [type=submit]");
   btn.disabled = true;
   try {
-    await api("/api/collections", { method: "POST", json: { name } });
+    const created = await api("/api/collections", { method: "POST", json: { name } });
     $("#collection-new-name").value = "";
     await loadCollections();
-    if (collectBookId) openCollectionDialog({ id: collectBookId });  // re-render with the new collection
+    if (collectBulkIds) {
+      await api("/api/books/bulk", { method: "POST", json: { book_ids: collectBulkIds, action: "collection_add", collection_id: created.id } });
+      $("#collection-dialog").close();
+      toast(`Added ${collectBulkIds.length} book(s) to ${created.name}`, "ok");
+    } else if (collectBookId) {
+      openCollectionDialog({ id: collectBookId });
+    }
   } catch (e) { $("#collection-error").textContent = e.message; }
   finally { btn.disabled = false; }
 };
+
+/* ---------- shelf book detail & metadata editor modal ---------- */
+let sdBook = null;
+$("#sd-close").onclick = () => $("#shelf-detail-dialog").close();
+$("#shelf-detail-dialog").addEventListener("click", (e) => {
+  if (e.target === e.currentTarget) e.currentTarget.close();
+});
+
+function renderSdStars(rating) {
+  const row = $("#sd-stars");
+  row.innerHTML = "";
+  for (let i = 1; i <= 5; i++) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "btn-ghost star-btn" + ((rating || 0) >= i ? " active" : "");
+    b.textContent = (rating || 0) >= i ? "★" : "☆";
+    b.setAttribute("aria-label", `Rate ${i} star${i > 1 ? "s" : ""}`);
+    b.onclick = async () => {
+      if (!sdBook) return;
+      const next = sdBook.rating === i ? null : i;
+      try {
+        const out = await api(`/api/books/${sdBook.id}/meta`, { method: "PUT", json: { rating: next } });
+        sdBook.rating = out.rating;
+        renderSdStars(sdBook.rating);
+        rerenderView();
+      } catch (err) { $("#sd-error").textContent = err.message; }
+    };
+    row.append(b);
+  }
+}
+
+async function loadSdShares(bookId) {
+  const box = $("#sd-shares-list");
+  box.innerHTML = "";
+  try {
+    const rows = await api(`/api/books/${bookId}/shares`);
+    if (!rows.length) { box.textContent = "Not shared with anyone yet."; return; }
+    for (const s of rows) {
+      const r = document.createElement("div");
+      r.className = "admin-row";
+      const nm = document.createElement("span");
+      nm.textContent = s.username;
+      const rev = document.createElement("button");
+      rev.type = "button"; rev.className = "btn-ghost"; rev.textContent = "Revoke";
+      rev.onclick = async () => {
+        try {
+          await api(`/api/books/${bookId}/shares/${s.user_id}`, { method: "DELETE" });
+          loadSdShares(bookId);
+          toast(`Revoked access for ${s.username}`);
+        } catch (err) { $("#sd-error").textContent = err.message; }
+      };
+      r.append(nm, rev);
+      box.append(r);
+    }
+  } catch { box.textContent = ""; }
+}
+
+function populateSd(b) {
+  sdBook = b;
+  $("#sd-error").textContent = "";
+  $("#sd-title").textContent = b.title || "Untitled";
+  $("#sd-authors").textContent = b.authors || "";
+  const bits = [(b.ext || "").toUpperCase(), b.size ? fmtBytes(b.size) : "", b.isbn ? `ISBN ${b.isbn}` : "", b.language || ""].filter(Boolean);
+  $("#sd-facts").textContent = bits.join(" · ");
+  const img = $("#sd-cover");
+  img.src = b.cover_ext ? `/api/books/${b.id}/cover?v=${b.cover_v ?? 0}` : "";
+  img.hidden = !b.cover_ext;
+  $("#sd-cover-box").style.setProperty("--cover-c", b.cover_color || "var(--line)");
+  $("#sd-status").value = b.status || "";
+  renderSdStars(b.rating);
+  $("#sd-desc-ro").textContent = b.description || "";
+  const canEdit = b.added_by === me_id || me_role === "admin";
+  $("#sd-edit-sec").hidden = !canEdit;
+  if (canEdit) {
+    $("#sd-in-title").value = b.title || "";
+    $("#sd-in-authors").value = b.authors || "";
+    $("#sd-in-series").value = b.series || "";
+    $("#sd-in-series-index").value = b.series_index ?? "";
+    $("#sd-in-categories").value = b.categories || "";
+    $("#sd-in-year").value = b.year ?? "";
+    $("#sd-in-language").value = b.language || "";
+    $("#sd-in-isbn").value = b.isbn || "";
+    $("#sd-in-desc").value = b.description || "";
+  }
+  const canShare = !!b.own;
+  $("#sd-shares-sec").hidden = !canShare;
+  if (canShare) loadSdShares(b.id);
+}
+
+let sdSeq = 0;
+async function openShelfDetail(b) {
+  const seq = ++sdSeq;
+  populateSd(b);
+  $("#shelf-detail-dialog").showModal();
+  try {
+    const fresh = await api(`/api/books/${b.id}`);
+    if (seq !== sdSeq || !$("#shelf-detail-dialog").open) return;
+    populateSd(fresh);
+  } catch {}
+}
+
+$("#sd-read").onclick = () => { if (sdBook) openReader(sdBook.id); };
+$("#sd-status").onchange = async (e) => {
+  if (!sdBook) return;
+  try {
+    const out = await api(`/api/books/${sdBook.id}/meta`, { method: "PUT", json: { status: e.target.value || null } });
+    sdBook.status = out.status;
+    rerenderView();
+  } catch (err) { $("#sd-error").textContent = err.message; }
+};
+$("#sd-form").onsubmit = async (e) => {
+  e.preventDefault();
+  if (!sdBook) return;
+  $("#sd-error").textContent = "";
+  const idxVal = $("#sd-in-series-index").value.trim();
+  const yrVal = $("#sd-in-year").value.trim();
+  const payload = {
+    title: $("#sd-in-title").value.trim() || sdBook.title,
+    authors: $("#sd-in-authors").value.trim(),
+    series: $("#sd-in-series").value.trim(),
+    series_index: idxVal === "" ? null : Number(idxVal),
+    categories: $("#sd-in-categories").value.trim(),
+    year: yrVal === "" ? null : parseInt(yrVal, 10),
+    language: $("#sd-in-language").value.trim(),
+    isbn: $("#sd-in-isbn").value.trim(),
+    description: $("#sd-in-desc").value.trim(),
+  };
+  try {
+    const updated = await api(`/api/books/${sdBook.id}`, { method: "PATCH", json: payload });
+    updated.own = sdBook.own; updated.status = sdBook.status; updated.rating = sdBook.rating; updated.cover_v = sdBook.cover_v;
+    populateSd(updated);
+    rerenderView();
+    toast("Metadata saved", "ok");
+  } catch (err) { $("#sd-error").textContent = err.message; }
+};
+$("#sd-remeta").onclick = async () => {
+  if (!sdBook) return;
+  $("#sd-remeta").disabled = true;
+  try {
+    await api(`/api/books/${sdBook.id}/remetadata`, { method: "POST", json: { query: $("#sd-in-title").value.trim() } });
+    await openShelfDetail(sdBook);
+    rerenderView();
+    toast("Metadata refreshed", "ok");
+  } catch (err) { $("#sd-error").textContent = err.message; }
+  finally { $("#sd-remeta").disabled = false; }
+};
+$("#sd-recover").onclick = async () => {
+  if (!sdBook) return;
+  $("#sd-recover").disabled = true;
+  try {
+    const res = await api(`/api/books/${sdBook.id}/cover`, { method: "POST" });
+    sdBook.cover_v = (sdBook.cover_v || 0) + 1;
+    await openShelfDetail(sdBook);
+    rerenderView();
+    toast(res.updated ? "Cover updated" : "No better cover found");
+  } catch (err) { $("#sd-error").textContent = err.message; }
+  finally { $("#sd-recover").disabled = false; }
+};
+$("#sd-cover-file").onchange = async (e) => {
+  const f = e.target.files[0];
+  e.target.value = "";
+  if (!f || !sdBook) return;
+  const fd = new FormData();
+  fd.append("file", f);
+  try {
+    const r = await fetch(`/api/books/${sdBook.id}/cover`, {
+      method: "PUT", credentials: "same-origin", headers: { "X-Requested-With": "fetch" }, body: fd,
+    });
+    const out = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(out.detail || r.statusText);
+    sdBook.cover_v = out.cover_v || ((sdBook.cover_v || 0) + 1);
+    sdBook.cover_ext = out.cover_ext;
+    await openShelfDetail(sdBook);
+    rerenderView();
+    toast("Cover uploaded", "ok");
+  } catch (err) { $("#sd-error").textContent = err.message; }
+};
+$("#sd-share-add").onclick = () => { if (sdBook) shareBook(sdBook); };
 
 /* rows carry `source: "annas"` from the annas search; absent = z-library.
    Quota lines are z-lib only — anna's archive has no quota endpoint. */
@@ -746,7 +1283,7 @@ function applySourceUI(s) {
 function setSource(s) {
   if (findSource === s) return;
   findSource = s;
-  localStorage.setItem("findSource", s);  // survive reloads: the toggle used to reset
+  lsSet("findSource", s);  // survive reloads: the toggle used to reset
   applySourceUI(s);
   $("#zlib-error").textContent = "";
   $("#zlib-results").innerHTML = "";
@@ -756,7 +1293,7 @@ function setSource(s) {
 }
 $("#src-zlib").onclick = () => setSource("zlib");
 $("#src-annas").onclick = () => setSource("annas");
-applySourceUI(findSource = localStorage.getItem("findSource") === "annas" ? "annas" : "zlib");
+applySourceUI(findSource = lsGet("findSource") === "annas" ? "annas" : "zlib");
 
 /* ---------- book store ---------- */
 function showStore() {
@@ -822,11 +1359,11 @@ const QUEUE_CHIP = {
 };
 function storeStatus(job) {  // chip label for a queue/shelf state, null = none
   if (!job) return null;
-  if (job.in_library || job.status === "done") return "On shelf ✓";
+  if (job.in_library) return "On shelf ✓";
   return QUEUE_CHIP[job.status] || null;
 }
 const STORE_EXTS = ["epub", "pdf", "mobi", "azw", "azw3", "prc", "fb2", "cbz"];
-let storeExt = localStorage.getItem("storeExt") || "";
+let storeExt = lsGet("storeExt") || "";
 function renderStoreChips() {
   const wrap = $("#store-chips");
   wrap.innerHTML = "";
@@ -843,7 +1380,7 @@ function renderStoreChips() {
 function setStoreExt(ext) {
   if (storeExt === ext) return;
   storeExt = ext;
-  localStorage.setItem("storeExt", storeExt);
+  lsSet("storeExt", storeExt);
   renderStoreChips();
   if ($("#zlib-search").value.trim()) zlibSearch($("#zlib-search").value);  // page 1
 }
@@ -902,9 +1439,10 @@ function resultRow(r, rank) {
   row.setAttribute("role", "button");
   row.dataset.zlibId = String(r.id);
   row.dataset.source = rowSource(r);
+  const coverSrc = safeHttpUrl(r.cover);
   row.innerHTML = `
     <span class="rank" aria-hidden="true">${rank}</span>
-    <img loading="lazy" src="${esc(r.cover)}" alt="" onerror="this.removeAttribute('src')">
+    <img loading="lazy" referrerpolicy="no-referrer" ${coverSrc ? `src="${esc(coverSrc)}"` : ""} alt="">
     <div class="result-main">
       <div class="result-title">${esc(r.name)}</div>
       <div class="result-authors">${esc(r.authors || "—")}</div>
@@ -918,6 +1456,7 @@ function resultRow(r, rank) {
       ${(r.rating || r.quality) ? `<span class="result-rating">${esc(ratingLine(r))}</span>` : ""}
     </div>`;
   const open = () => openDetail(r);
+  row.querySelector("img")?.addEventListener("error", (e) => e.currentTarget.removeAttribute("src"));
   row.onclick = open;
   row.onkeydown = (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); open(); } };
   const later = document.createElement("button");
@@ -940,7 +1479,7 @@ function resultRow(r, rank) {
 /* shelf/download state on result rows — the queue button doubles as the state
    marker (accent when on shelf), patched in place by the 3s poller */
 function paintStoreRow(row, r) {
-  const job = rowSource(r) === "annas" ? null : queueMap.get(String(r.id));
+  const job = queueMap.get(String(r.id));
   const status = storeStatus(job);
   const later = row.querySelector(".queue-add");
   if (later) {
@@ -966,8 +1505,9 @@ function openDetail(r) {
   $("#detail-quota").textContent = "";
   const img = $("#detail-cover");
   img.removeAttribute("src");
-  img.hidden = !r.cover;
-  if (r.cover) img.src = r.cover;
+  const coverSrc = safeHttpUrl(r.cover);
+  img.hidden = !coverSrc;
+  if (coverSrc) { img.referrerPolicy = "no-referrer"; img.src = coverSrc; }
   img.onerror = () => { img.hidden = true; };
   $("#detail-title").textContent = r.name;
   $("#detail-authors").textContent = r.authors || "—";
@@ -1037,9 +1577,11 @@ async function loadRelated(r) {
       item.type = "button";
       item.className = "related-item";
       item.title = b.name;
+      const coverSrc = safeHttpUrl(b.cover);
       item.innerHTML = `
-        <img loading="lazy" src="${esc(b.cover)}" alt="" onerror="this.remove()">
+        ${coverSrc ? `<img loading="lazy" referrerpolicy="no-referrer" src="${esc(coverSrc)}" alt="">` : ""}
         <span class="related-name">${esc(b.name)}</span>`;
+      item.querySelector("img")?.addEventListener("error", (e) => e.currentTarget.remove());
       item.onclick = () => openDetail(b);
       strip.append(item);
     }
@@ -1060,14 +1602,20 @@ async function enqueue(r) {
   return j;
 }
 
+let prevQueueStatuses = new Map();
 async function refreshQueue() {
   let jobs = [];
   try { ({ jobs } = await api("/api/zlib/queue")); } catch { /* signed out etc. */ }
+  const finishedNow = jobs.some((j) => {
+    const prev = prevQueueStatuses.get(j.id);
+    return prev && prev !== j.status && (j.status === "done" || j.status === "failed");
+  });
+  prevQueueStatuses = new Map(jobs.map((j) => [j.id, j.status]));
   queueMap = new Map(jobs.map((j) => [String(j.zlib_id), j]));
   renderQueue(jobs);
   mirrorDetail(jobs);
   updateStoreRowStates();
-  refreshQuota();  // downloads burn quota — keep detail/dialog lines live while the poller runs
+  if (finishedNow || $("#downloads-dialog").open) refreshQuota();  // avoid polling CLI limits every 3s while idle/downloading
   const need = jobs.some((j) => !QUEUE_TERMINAL.includes(j.status)) || $("#downloads-dialog").open;
   if (need && !queueTimer) queueTimer = setInterval(refreshQueue, 3000);
   if (!need && queueTimer) { clearInterval(queueTimer); queueTimer = null; }
@@ -1101,9 +1649,10 @@ function renderQueue(jobs) {
     const el = document.createElement("div");
     el.className = "queue-row";
     const initial = esc(((j.title || "?").trim()[0] || "?").toUpperCase());
+    const coverSrc = safeHttpUrl(j.cover_url);
     el.innerHTML = `
-      ${j.cover_url
-        ? `<img class="queue-cover" loading="lazy" src="${esc(j.cover_url)}" alt="" onerror="this.remove()">`
+      ${coverSrc
+        ? `<img class="queue-cover" loading="lazy" referrerpolicy="no-referrer" src="${esc(coverSrc)}" alt="">`
         : `<div class="queue-cover generated" aria-hidden="true">${initial}</div>`}
       <div class="queue-main">
         <div class="queue-title">${j.source === "annas" ? '<span class="badge">AA</span> ' : ""}${esc(j.title || j.zlib_id)}</div>
@@ -1113,6 +1662,7 @@ function renderQueue(jobs) {
       </div>
       <div class="queue-actions"></div>`;
     const actions = el.querySelector(".queue-actions");
+    el.querySelector("img.queue-cover")?.addEventListener("error", (e) => e.currentTarget.remove());
     if (j.status === "failed") {
       const retry = document.createElement("button");
       retry.className = "btn-ghost"; retry.type = "button"; retry.textContent = "Retry";
@@ -1168,17 +1718,61 @@ $("#downloads-dialog").addEventListener("click", (e) => {
 $("#downloads-dialog").addEventListener("close", () => refreshQueue());  // re-evaluate polling
 
 /* ---------- AI assistant chat ---------- */
-let aiHistory = [];   // {role, content} — client-held; the server keeps nothing
+let aiHistory = [];   // {role, content} — persisted in localStorage; server stores nothing
+try {
+  const saved = JSON.parse(lsGet("ai-history") || "[]");
+  if (Array.isArray(saved)) aiHistory = saved.filter((m) => m && (m.role === "user" || m.role === "assistant") && typeof m.content === "string").slice(-20);
+} catch {}
 let aiPending = false;
 let aiTyping = null;
+let aiCtrl = null;
+let aiStreamGen = 0;
+
+function saveAiHistory() { lsSet("ai-history", JSON.stringify(aiHistory.slice(-20))); }
+function appendAiMessageEl(role, text, actions = null) {
+  const wrap = document.createElement("div");
+  wrap.className = `ai-msg ${role === "user" ? "ai-user" : "ai-ai"}`;
+  if (role === "user") {
+    wrap.textContent = text;
+  } else {
+    const body = document.createElement("div");
+    body.className = "ai-text";
+    body.append(renderMarkdownDOM(text));
+    wrap.append(body);
+    if (actions && actions.length) {
+      const cards = document.createElement("div");
+      cards.className = "ai-actions";
+      actions.forEach((a) => cards.append(aiActionCard(a)));
+      wrap.append(cards);
+    }
+  }
+  $("#ai-messages").append(wrap);
+  return wrap;
+}
+function hydrateAiMessages() {
+  const box = $("#ai-messages");
+  if (box.childElementCount || !aiHistory.length) return;
+  for (const m of aiHistory) appendAiMessageEl(m.role, m.content);
+}
 
 $("#ai-btn").onclick = () => {
+  hydrateAiMessages();
   $("#ai-dialog").showModal();
   $("#ai-starters").hidden = aiHistory.length > 0 || aiPending;
   scrollAi();
   $("#ai-input").focus();
 };
 $("#ai-close").onclick = () => $("#ai-dialog").close();
+$("#ai-clear").onclick = () => {
+  aiStreamGen++;
+  aiCtrl?.abort();
+  aiHistory = [];
+  saveAiHistory();
+  $("#ai-messages").innerHTML = "";
+  $("#ai-error").textContent = "";
+  $("#ai-starters").hidden = false;
+};
+$("#ai-stop").onclick = () => { aiCtrl?.abort(); };
 $("#ai-dialog").addEventListener("click", (e) => {
   if (e.target === e.currentTarget) e.currentTarget.close();  // backdrop click
 });
@@ -1198,6 +1792,7 @@ function scrollAi() {
 function setAiPending() {
   $("#ai-send").disabled = aiPending;
   $("#ai-input").disabled = aiPending;
+  $("#ai-stop").hidden = !aiPending;
   if (aiPending && !aiTyping) {
     aiTyping = document.createElement("div");
     aiTyping.className = "ai-msg ai-ai ai-typing";
@@ -1211,34 +1806,114 @@ function setAiPending() {
 
 async function aiSend(text) {
   if (aiPending || !text) return;
+  const gen = ++aiStreamGen;
   $("#ai-error").textContent = "";
   $("#ai-starters").hidden = true;
-  const userMsg = document.createElement("div");
-  userMsg.className = "ai-msg ai-user";
-  userMsg.textContent = text;
-  $("#ai-messages").append(userMsg);
+  appendAiMessageEl("user", text);
   aiHistory.push({ role: "user", content: text });
+  saveAiHistory();
   aiPending = true;
   setAiPending();
+  aiCtrl = new AbortController();
+  let streamWrap = null, streamBody = null, accText = "";
   try {
-    const out = await api("/api/ai/chat", { method: "POST", json: { messages: aiHistory.slice(-16) } });
-    aiHistory.push({ role: "assistant", content: out.reply });
-    const wrap = document.createElement("div");
-    wrap.className = "ai-msg ai-ai";
-    const body = document.createElement("div");
-    body.className = "ai-text";
-    body.textContent = out.reply;
-    wrap.append(body);
-    if (out.actions && out.actions.length) {
-      const cards = document.createElement("div");
-      cards.className = "ai-actions";
-      out.actions.forEach((a) => cards.append(aiActionCard(a)));
-      wrap.append(cards);
+    const r = await fetch("/api/ai/chat/stream", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json", "X-Requested-With": "fetch" },
+      body: JSON.stringify({ messages: aiHistory.slice(-16) }),
+      signal: aiCtrl.signal,
+    });
+    if (gen !== aiStreamGen) return;
+    if (r.status === 401) { logout(); throw new Error("signed out"); }
+    if (!r.ok) {
+      const errData = await r.json().catch(() => ({}));
+      throw new Error(errData.detail || r.statusText);
     }
-    $("#ai-messages").append(wrap);
+    const ctype = (r.headers.get("content-type") || "").toLowerCase();
+    if (!ctype.includes("text/event-stream") || !r.body) {
+      const out = await r.json();
+      if (gen !== aiStreamGen) return;
+      aiHistory.push({ role: "assistant", content: out.reply });
+      saveAiHistory();
+      appendAiMessageEl("assistant", out.reply, out.actions);
+    } else {
+      const reader = r.body.getReader();
+      const dec = new TextDecoder();
+      let buf = "", finalDone = null;
+      const processLine = (line) => {
+        if (gen !== aiStreamGen || !line.startsWith("data:")) return;
+        const payload = line.slice(5).trim();
+        if (!payload) return;
+        let ev;
+        try { ev = JSON.parse(payload); } catch { return; }
+        if (ev.error) throw new Error(ev.error);
+        if (ev.delta) {
+          if (aiTyping) { aiTyping.remove(); aiTyping = null; }
+          if (!streamWrap) {
+            streamWrap = document.createElement("div");
+            streamWrap.className = "ai-msg ai-ai";
+            streamBody = document.createElement("div");
+            streamBody.className = "ai-text";
+            streamWrap.append(streamBody);
+            $("#ai-messages").append(streamWrap);
+          }
+          accText += ev.delta;
+          streamBody.textContent = accText;
+          scrollAi();
+        }
+        if (ev.done) finalDone = ev;
+      };
+      while (true) {
+        const { done, value } = await reader.read();
+        if (gen !== aiStreamGen) return;
+        if (done) {
+          buf += dec.decode();
+          for (const tail of buf.split("\n")) processLine(tail);
+          break;
+        }
+        buf += dec.decode(value, { stream: true });
+        const lines = buf.split("\n");
+        buf = lines.pop() || "";
+        for (const line of lines) processLine(line);
+      }
+      if (gen !== aiStreamGen) return;
+      const reply = finalDone?.reply || accText || "(empty reply)";
+      const actions = finalDone?.actions || [];
+      aiHistory.push({ role: "assistant", content: reply });
+      saveAiHistory();
+      if (streamWrap) {
+        streamBody.innerHTML = "";
+        streamBody.append(renderMarkdownDOM(reply));
+        if (actions.length) {
+          const cards = document.createElement("div");
+          cards.className = "ai-actions";
+          actions.forEach((a) => cards.append(aiActionCard(a)));
+          streamWrap.append(cards);
+        }
+      } else {
+        appendAiMessageEl("assistant", reply, actions);
+      }
+      scrollAi();
+    }
   } catch (e) {
-    $("#ai-error").textContent = e.message;
+    if (gen !== aiStreamGen) return;
+    if (e.name === "AbortError") {
+      if (accText) {
+        const stoppedReply = accText + " (stopped)";
+        aiHistory.push({ role: "assistant", content: stoppedReply });
+        saveAiHistory();
+        if (streamBody) {
+          streamBody.innerHTML = "";
+          streamBody.append(renderMarkdownDOM(stoppedReply));
+        }
+      }
+    } else {
+      if (streamWrap) streamWrap.remove();
+      $("#ai-error").textContent = e.message;
+    }
   } finally {
+    aiCtrl = null;
     aiPending = false;
     setAiPending();
   }
@@ -1423,6 +2098,7 @@ async function loadHome() {
   $("#home-stats").innerHTML = stats.map(([label, num]) =>
     `<div class="stat"><div class="stat-num">${esc(num)}</div><div class="stat-label">${esc(label)}</div></div>`).join("");
   loadReadingStats();
+  loadGoals();
   $("#home-empty").hidden = !!total;
   const reading = books.filter((b) => (b.progress_pct ?? 0) > 0 && b.progress_pct < 100);
   $("#home-reading-sec").hidden = !reading.length;
@@ -1465,8 +2141,36 @@ async function loadReadingStats() {
   box.innerHTML = `<div class="stats">${nums}</div><div class="stat-bars" role="img" aria-label="Reading minutes, last 30 days">${bars}</div>${top}`;
 }
 
+function applyMe(me) {
+  $("#user-name").textContent = me.username;
+  $("#tab-settings").hidden = false;
+  me_role = me.role;
+  me_has_password = me.has_password !== false;
+  me_oidc_linked = !!me.oidc_linked;
+  me_oidc_enabled = !!me.oidc_enabled;
+  me_oidc_name = me.oidc_name || "Pocket ID";
+  document.querySelector('.admin-tab[data-tab="sso"]').hidden = !(me_oidc_enabled || me_oidc_linked);
+  document.querySelectorAll('.admin-tab[data-tab="users"],.admin-tab[data-tab="settings"],.admin-tab[data-tab="zlib"]')
+    .forEach((b) => { b.hidden = me_role !== "admin"; });
+  me_kindle = !!me.kindle;
+  me_devices = me.devices || [];
+  // devices but no send button => admin SMTP missing; say why instead of a dead-end
+  $("#smtp-hint").hidden = !(me_devices.length && !me_kindle);
+  me_id = me.id;
+  me_sources = me.sources || me_sources;
+  $("#ai-btn").hidden = !me_sources.ai;
+}
+
+async function refreshMe() {
+  try {
+    const me = await api("/api/me");
+    applyMe(me);
+  } catch {}
+}
+
 /* ---------- boot ---------- */
 async function boot() {
+  try { localStorage.removeItem("token"); } catch {}
   const qs = new URLSearchParams(location.search);
   const sso = qs.get("sso");
   const ssoError = qs.get("sso_error");
@@ -1475,75 +2179,61 @@ async function boot() {
   if (sso || ssoError || ssoOk || ssoTab) {
     history.replaceState(null, "", location.pathname);
   }
-  if (sso === "1") {
-    try {
-      const res = await api("/api/auth/session", { method: "POST" });
-      if (res.token) localStorage.setItem("token", res.token);
-    } catch { /* handled by !token() below */ }
-  }
-  if (!token()) {
-    $("#auth-view").hidden = false;
-    $("#app-view").hidden = true;
-    await loadAuthConfig();
-    if (ssoError) $("#auth-error").textContent = ssoError;
-    if (ssoOk) {
-      $("#auth-ok").textContent = ssoOk;
-      $("#auth-ok").hidden = false;
-    }
-    window.__booted = true;  // boot-fail watchdog stands down
-    return;
-  }
-  $("#auth-view").hidden = true;
-  $("#app-view").hidden = false;
   try {
-    const me = await api("/api/me");
-    $("#user-name").textContent = me.username;
-    $("#tab-settings").hidden = false;
-    me_role = me.role;
-    me_has_password = me.has_password !== false;
-    me_oidc_linked = !!me.oidc_linked;
-    me_oidc_enabled = !!me.oidc_enabled;
-    me_oidc_name = me.oidc_name || "Pocket ID";
-    document.querySelector('.admin-tab[data-tab="sso"]').hidden = !(me_oidc_enabled || me_oidc_linked);
-    document.querySelectorAll('.admin-tab[data-tab="users"],.admin-tab[data-tab="settings"],.admin-tab[data-tab="zlib"]')
-      .forEach((b) => { b.hidden = me_role !== "admin"; });
-    me_kindle = !!me.kindle;
-    me_devices = me.devices || [];
-    // devices but no send button => admin SMTP missing; say why instead of a dead-end
-    $("#smtp-hint").hidden = !(me_devices.length && !me_kindle);
-    me_id = me.id;
-    me_sources = me.sources || me_sources;
-    $("#ai-btn").hidden = !me_sources.ai;
+    const me = await api("/api/me", { noLogout: true });
+    try { localStorage.setItem("logged_in", "1"); } catch {}
+    $("#auth-view").hidden = true;
+    $("#app-view").hidden = false;
+    applyMe(me);
+    refreshOfflineIds();
     loadCollections();
     if (sso === "linked" || ssoTab === "sso") {
-      show("admin");
-      setAdminTab("sso");
+      show("admin", null, false, true);
+      setAdminTab("sso", true);
       if (ssoError) adminError(ssoError);
-    } else {
+    } else if (!routeFromHash()) {
       show("home");
     }
     refreshQueue();  // badge + resume polling if jobs are active
     window.__booted = true;
   } catch (e) {
-    // offline: token present → show the cached shelf anyway; shell + books +
-    // covers come from the SW cache. 401 is handled in api() (logout+reload).
-    if (e.status !== 401) {
-      show("home");
-      // show() re-enters loadHome which may throw again — don't let the shelf
-      // render die silently and pass for a boot success
-      window.__booted = true;
-      loadHome().catch((err) => {
-        $("#home-stats").innerHTML = `<div class="empty">Couldn’t load your library — ${esc(err.message || "network error")}.</div>`;
-      });
+    let wasLoggedIn = false;
+    try { wasLoggedIn = localStorage.getItem("logged_in") === "1"; } catch {}
+    if (e.status === 401 || !wasLoggedIn) {
+      try { localStorage.removeItem("logged_in"); } catch {}
+      if (e.status === 401) {
+        try { await caches?.delete?.("bookplate-api-v1"); } catch {}
+        try { navigator.serviceWorker?.controller?.postMessage({ type: "CLEAR_API_CACHE" }); } catch {}
+      }
+      $("#auth-view").hidden = false;
+      $("#app-view").hidden = true;
+      await loadAuthConfig();
+      if (ssoError) $("#auth-error").textContent = ssoError;
+      if (ssoOk) {
+        $("#auth-ok").textContent = ssoOk;
+        $("#auth-ok").hidden = false;
+      }
+      window.__booted = true;  // boot-fail watchdog stands down
+      return;
     }
+    // offline: previously logged in → show the cached shelf anyway; shell + books +
+    // covers come from the SW cache.
+    $("#auth-view").hidden = true;
+    $("#app-view").hidden = false;
+    refreshOfflineIds();
+    show("home");
+    window.__booted = true;
+    loadHome().catch((err) => {
+      $("#home-stats").innerHTML = `<div class="empty">Couldn’t load your library — ${esc(err.message || "network error")}.</div>`;
+    });
   }
 }
 $("#logout-btn").onclick = logout;
 boot();
 
 /* ---------- settings (all users; admin-only sub-tabs gated in boot) ---------- */
-let adminTab = "devices";
-let zhPage = 1, zhTotal = 1;
+const VALID_ADMIN_TABS = ["devices", "account", "api", "sso", "users", "settings", "zlib"];
+const VALID_DOCS_TABS = ["api", "mcp", "opds", "kindle", "selfhost", "admin", "faq"];
 
 /* ----- API tokens (all users) ----- */
 async function loadTokens() {
@@ -1584,23 +2274,53 @@ $("#token-form").onsubmit = async (e) => {
   } catch (err) { adminFail(err); }
 };
 
-document.querySelectorAll(".admin-tab").forEach((b) => {
+document.querySelectorAll("#admin-view .admin-tab[data-tab]").forEach((b) => {
   b.onclick = () => setAdminTab(b.dataset.tab);
 });
-function setAdminTab(tab) {
-  if (me_role !== "admin" && !["devices", "api", "sso"].includes(tab)) tab = "devices";
+function setAdminTab(tab, fromHash = false) {
+  let clamped = false;
+  if (!VALID_ADMIN_TABS.includes(tab)) { tab = "devices"; clamped = true; }
+  if (me_role !== "admin" && !["devices", "account", "api", "sso"].includes(tab)) { tab = "devices"; clamped = true; }
   adminTab = tab;
-  document.querySelectorAll(".admin-tab").forEach((b) =>
-    b.classList.toggle("active", b.dataset.tab === tab));
-  ["devices", "users", "settings", "zlib", "api", "sso"].forEach((t) => { $(`#admin-${t}`).hidden = t !== tab; });
+  document.querySelectorAll("#admin-view .admin-tab[data-tab]").forEach((b) => {
+    const active = b.dataset.tab === tab;
+    b.classList.toggle("active", active);
+    b.setAttribute("aria-selected", String(active));
+  });
+  ["devices", "account", "users", "settings", "zlib", "api", "sso"].forEach((t) => { $(`#admin-${t}`).hidden = t !== tab; });
   $("#admin-error").textContent = "";
+  if (currentView === "admin" && (!fromHash || clamped)) syncHash("admin");
   if (tab === "devices") loadDevices();
+  if (tab === "account") {
+    $("#pw-current-wrap").hidden = !me_has_password;
+    $("#pw-current").required = me_has_password;
+  }
   if (tab === "users") loadAdminUsers();
   if (tab === "settings") loadAdminSettings();
   if (tab === "zlib") loadAdminZlib();
   if (tab === "api") loadTokens();
   if (tab === "sso") loadUserSso();
 }
+$("#password-form").onsubmit = async (e) => {
+  e.preventDefault();
+  const np = $("#pw-new").value, cp = $("#pw-confirm").value;
+  if (np !== cp) { adminError("New passwords do not match"); return; }
+  try {
+    await api("/api/auth/password", { method: "POST", json: { current_password: $("#pw-current").value, new_password: np } });
+    $("#pw-current").value = ""; $("#pw-new").value = ""; $("#pw-confirm").value = "";
+    me_has_password = true;
+    $("#pw-current-wrap").hidden = false;
+    adminError("");
+    toast("Password updated", "ok");
+  } catch (err) { adminFail(err); }
+};
+$("#logout-all-btn").onclick = async () => {
+  if (!(await confirmDialog("Sign out everywhere?", "Revoke sessions on every browser and device (including this one)?", "Sign out everywhere"))) return;
+  try {
+    await api("/api/auth/logout-all", { method: "POST" });
+    await logout();
+  } catch (err) { adminFail(err); }
+};
 const adminFail = (e) => { $("#admin-error").textContent = e.message; };
 const adminError = (msg) => { $("#admin-error").textContent = msg || ""; };
 
@@ -1619,7 +2339,9 @@ function loadUserSso() {
 $("#sso-link-btn").onclick = async () => {
   try {
     const out = await api("/api/auth/oidc/link", { method: "POST" });
-    location.assign(out.url);
+    const target = safeHttpUrl(out.url);
+    if (!target) throw new Error("invalid SSO redirect URL");
+    location.assign(target);
   } catch (e) { adminFail(e); }
 };
 $("#sso-unlink-btn").onclick = async () => {
@@ -1632,24 +2354,26 @@ $("#sso-unlink-btn").onclick = async () => {
 };
 
 /* ---------- docs ---------- */
-let docsTab = "api", docsLoaded = false;
 async function loadDocs() {
   try {
     const r = await fetch("/docs.html");
     if (!r.ok) throw new Error(`HTTP ${r.status}`);
     $("#docs-body").innerHTML = await r.text();
     docsLoaded = true;
-    setDocsTab(docsTab);
+    setDocsTab(docsTab, true);
   } catch (e) {
     $("#docs-error").textContent = `Couldn't load the documentation (${e.message}). Reload to retry.`;
   }
 }
-function setDocsTab(tab) {
+function setDocsTab(tab, fromHash = false) {
+  const clamped = !VALID_DOCS_TABS.includes(tab);
+  if (clamped) tab = "api";
   docsTab = tab;
   document.querySelectorAll("#docs-view .admin-tab").forEach((b) =>
     b.classList.toggle("active", b.dataset.doc === tab));
   document.querySelectorAll("#docs-body > section").forEach((s) => { s.hidden = s.dataset.doc !== tab; });
   $("#docs-error").textContent = "";
+  if (currentView === "docs" && (!fromHash || clamped)) syncHash("docs");
   if (!docsLoaded) loadDocs();
 }
 document.querySelectorAll("#docs-view .admin-tab").forEach((b) => {
@@ -1673,7 +2397,7 @@ async function loadDevices() {
     del.className = "btn-ghost";
     del.textContent = "Delete";
     del.onclick = async () => {
-      try { await api(`/api/kindle/devices/${d.id}`, { method: "DELETE" }); loadDevices(); boot(); }
+      try { await api(`/api/kindle/devices/${d.id}`, { method: "DELETE" }); loadDevices(); refreshMe(); }
       catch (e) { adminFail(e); }
     };
     row.appendChild(del);
@@ -1686,7 +2410,7 @@ $("#device-form").onsubmit = async (e) => {
     await api("/api/kindle/devices", { method: "POST", json: {
       label: $("#nd-label").value.trim(), email: $("#nd-email").value.trim() } });
     $("#nd-label").value = ""; $("#nd-email").value = "";
-    loadDevices(); boot();  // boot re-gates the shelf's Kindle buttons
+    loadDevices(); refreshMe();  // refreshMe re-gates the shelf's Kindle buttons
   } catch (err) { adminFail(err); }
 };
 
@@ -1742,7 +2466,7 @@ async function loadAdminUsers() {
     box.appendChild(row);
   }
 }
-let me_id = null;  // set in boot(); self-demotion is hidden, backend still guards
+// me_id declared near top of state variables so TDZ ordering is safe
 
 $("#admin-user-form").onsubmit = async (e) => {
   e.preventDefault();
@@ -1822,8 +2546,10 @@ async function loadAdminSettings() {
   $("#set-oidc-allowed-group").value = s["oidc.allowed_group"] || "";
   $("#set-oidc-admin-group").value = s["oidc.admin_group"] || "";
   $("#set-oidc-disable-local").checked = s["oidc.disable_local_login"] === "1";
+  $("#set-ingest-enabled").checked = s["ingest.enabled"] === "1";
   $("#oidc-test-result").textContent = "";
   updateOidcCallbackUrl();
+  loadAdminAudit();
   for (const [key, sel] of Object.entries(SECRET_FIELDS)) {
     const v = s[key];
     $(sel).placeholder = v?.set ? `saved (…${v.hint.slice(-4)}) — type to replace` : sel.includes("annas") ? "secret key"
@@ -1859,6 +2585,7 @@ $("#admin-settings-form").onsubmit = async (e) => {
     "oidc.allowed_group": $("#set-oidc-allowed-group").value.trim(),
     "oidc.admin_group": $("#set-oidc-admin-group").value.trim(),
     "oidc.disable_local_login": $("#set-oidc-disable-local").checked ? "1" : "0",
+    "ingest.enabled": $("#set-ingest-enabled").checked ? "1" : "0",
     registration: $("#set-registration").value,
   };
   for (const [key, sel] of Object.entries(SECRET_FIELDS)) {
@@ -1867,7 +2594,17 @@ $("#admin-settings-form").onsubmit = async (e) => {
     else if (clearFlags.has(key)) values[key] = "";  // explicit clear -> empty value
     // else: leave untouched
   }
-  try { await api("/api/admin/settings", { method: "PUT", json: { values } }); loadAdminSettings(); boot(); }  // boot re-gates Kindle buttons (smtp_ready changed)
+  try {
+    await api("/api/admin/settings", { method: "PUT", json: { values } });
+    loadAdminSettings();
+    refreshMe();  // refreshMe re-gates Kindle buttons (smtp_ready changed) without leaving Settings
+    const btn = $("#settings-save");
+    if (btn) {
+      btn.textContent = "Saved ✓";
+      clearTimeout(btn._savedTimer);
+      btn._savedTimer = setTimeout(() => { btn.textContent = "Save settings"; }, 1500);
+    }
+  }
   catch (err) { adminFail(err); }
 };
 
@@ -1914,7 +2651,7 @@ async function loadZlibAccounts() {
     btn(a.enabled ? "Pause" : "Resume", () =>
       api(`/api/admin/zlib/accounts/${a.id}`, { method: "PATCH", json: { enabled: !a.enabled } }));
     btn("Delete", async () => {
-      if (!confirm(`Remove ${a.label || a.email_masked} from the pool?`)) return;
+      if (!(await confirmDialog("Remove Z-Library account", `Remove ${a.label || a.email_masked} from the pool?`))) return;
       await api(`/api/admin/zlib/accounts/${a.id}`, { method: "DELETE" });
     });
     box.appendChild(row);
@@ -2007,4 +2744,187 @@ async function loadZlibBooklists() {
   try { bl = await api("/api/admin/zlib/booklists"); } catch (e) { box.textContent = e.message; return; }
   if (!bl.available) { box.textContent = "Not available via API — tracked upstream (heartleo/zlib)."; return; }
   for (const b of bl.items) box.appendChild(bookRow(b, ""));
+}
+
+/* ---------- Phase 4: Reading goals, Trash, Admin Maintenance & Audit ---------- */
+let lastGoals = { yearly_books: 0, daily_minutes: 0 };
+
+async function loadGoals() {
+  const sec = $("#home-goals"), bars = $("#goals-bars");
+  if (!sec || !bars) return;
+  let g;
+  try { g = await api("/api/goals"); } catch { sec.hidden = true; return; }
+  lastGoals = g;
+  sec.hidden = false;
+  bars.textContent = "";
+  const items = [];
+  if (g.yearly_books > 0) {
+    items.push({ label: "Books this year", done: g.finished_year || 0, target: g.yearly_books, pct: g.yearly_pct, unit: "" });
+  }
+  if (g.daily_minutes > 0) {
+    items.push({ label: "Minutes today", done: g.minutes_today || 0, target: g.daily_minutes, pct: g.daily_pct, unit: " min" });
+  }
+  if (!items.length) {
+    const p = document.createElement("div");
+    p.className = "result-sub";
+    p.textContent = "No targets set yet — click Edit goals to track yearly books or daily minutes.";
+    bars.append(p);
+    return;
+  }
+  for (const it of items) {
+    const pct = it.pct ?? Math.min(100, Math.round((it.done / Math.max(1, it.target)) * 100));
+    const row = document.createElement("div");
+    row.className = "goal-row";
+    const lbl = document.createElement("div");
+    lbl.className = "goal-label";
+    const left = document.createElement("span");
+    left.textContent = it.label;
+    const right = document.createElement("span");
+    right.textContent = `${it.done} / ${it.target}${it.unit} (${pct}%)`;
+    lbl.append(left, right);
+    const track = document.createElement("div");
+    track.className = "goal-track";
+    const fill = document.createElement("div");
+    fill.className = "goal-fill";
+    fill.style.width = `${pct}%`;
+    track.append(fill);
+    row.append(lbl, track);
+    bars.append(row);
+  }
+}
+
+$("#goals-edit-btn")?.addEventListener("click", () => {
+  $("#goal-books-year").value = String(lastGoals.yearly_books || 0);
+  $("#goal-daily-minutes").value = String(lastGoals.daily_minutes || 0);
+  $("#goals-error").textContent = "";
+  $("#goals-dialog").showModal();
+});
+
+$("#goals-form")?.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  $("#goals-error").textContent = "";
+  try {
+    await api("/api/goals", {
+      method: "PUT",
+      json: {
+        yearly_books: parseInt($("#goal-books-year").value || "0", 10) || 0,
+        daily_minutes: parseInt($("#goal-daily-minutes").value || "0", 10) || 0,
+      },
+    });
+    $("#goals-dialog").close();
+    toast("Reading goals saved", "ok");
+    loadGoals();
+  } catch (err) {
+    $("#goals-error").textContent = err.message;
+  }
+});
+
+async function refreshTrashList() {
+  const box = $("#trash-list"), empty = $("#trash-empty-state"), emptyBtn = $("#trash-empty-btn");
+  if (!box) return;
+  box.textContent = "";
+  let rows = [];
+  try { rows = await api("/api/trash"); } catch (e) { box.textContent = e.message; return; }
+  empty.hidden = rows.length > 0;
+  emptyBtn.hidden = rows.length === 0;
+  for (const b of rows) {
+    const row = document.createElement("div");
+    row.className = "admin-row";
+    const info = document.createElement("div");
+    info.className = "au-email";
+    const title = document.createElement("div");
+    title.className = "au-title";
+    title.textContent = b.title || "(untitled)";
+    const sub = document.createElement("div");
+    sub.className = "result-sub";
+    sub.textContent = [b.authors, (b.ext || "").toUpperCase(), b.deleted_at ? `Deleted ${b.deleted_at}` : ""].filter(Boolean).join(" · ");
+    info.append(title, sub);
+    const acts = document.createElement("div");
+    acts.className = "au-actions";
+    const restoreBtn = document.createElement("button");
+    restoreBtn.type = "button"; restoreBtn.className = "btn-ghost"; restoreBtn.textContent = "Restore";
+    restoreBtn.onclick = async () => {
+      try {
+        await api(`/api/trash/${b.id}/restore`, { method: "POST" });
+        toast(`Restored "${b.title}"`, "ok");
+        await refreshTrashList();
+        rerenderView();
+      } catch (e) { toast(e.message, "error"); }
+    };
+    const purgeBtn = document.createElement("button");
+    purgeBtn.type = "button"; purgeBtn.className = "btn-danger"; purgeBtn.textContent = "Delete forever";
+    purgeBtn.onclick = async () => {
+      if (!(await confirmDialog("Delete permanently", `Permanently delete "${b.title}"?`))) return;
+      try {
+        await api(`/api/trash/${b.id}`, { method: "DELETE" });
+        await refreshTrashList();
+        rerenderView();
+      } catch (e) { toast(e.message, "error"); }
+    };
+    acts.append(restoreBtn, purgeBtn);
+    row.append(info, acts);
+    box.append(row);
+  }
+}
+
+$("#nav-trash")?.addEventListener("click", async () => {
+  setDrawer(false);
+  $("#trash-dialog").showModal();
+  await refreshTrashList();
+});
+$("#trash-close")?.addEventListener("click", () => $("#trash-dialog").close());
+$("#trash-empty-btn")?.addEventListener("click", async () => {
+  if (!(await confirmDialog("Empty trash", "Permanently remove all trashed books?", "Empty trash"))) return;
+  try {
+    const out = await api("/api/trash/empty", { method: "POST" });
+    toast(`Removed ${out.purged} book${out.purged === 1 ? "" : "s"}`, "ok");
+    await refreshTrashList();
+    rerenderView();
+  } catch (e) { toast(e.message, "error"); }
+});
+
+async function runAdminGc(dryRun) {
+  const outEl = $("#admin-gc-result");
+  try {
+    const r = await api(`/api/admin/gc?dry_run=${dryRun ? "true" : "false"}`, { method: "POST" });
+    if (outEl) {
+      outEl.textContent = r.dry_run
+        ? `Scan: ${r.orphan_count} orphan file(s) (${fmtBytes(r.reclaimed_bytes) || "0 kB"}).`
+        : `Cleaned ${r.orphan_count} orphan file(s), freed ${fmtBytes(r.reclaimed_bytes) || "0 kB"}.`;
+    }
+    if (!dryRun) loadAdminAudit();
+  } catch (e) { adminFail(e); }
+}
+
+$("#admin-gc-scan")?.addEventListener("click", () => runAdminGc(true));
+$("#admin-gc-run")?.addEventListener("click", async () => {
+  if (!(await confirmDialog("Clean orphan files", "Delete unreferenced files from storage?", "Clean"))) return;
+  runAdminGc(false);
+});
+
+async function loadAdminAudit() {
+  const box = $("#admin-audit-list");
+  if (!box) return;
+  box.textContent = "";
+  let rows = [];
+  try { rows = await api("/api/admin/audit?limit=30"); } catch { return; }
+  if (!rows.length) {
+    box.textContent = "No audit events recorded yet.";
+    return;
+  }
+  for (const r of rows) {
+    const row = document.createElement("div");
+    row.className = "admin-row";
+    const main = document.createElement("div");
+    main.className = "au-email";
+    const line = document.createElement("div");
+    line.className = "au-title";
+    line.textContent = [r.action, r.target].filter(Boolean).join(" · ");
+    const sub = document.createElement("div");
+    sub.className = "result-sub";
+    sub.textContent = [r.actor_name || "system", r.ts, r.detail].filter(Boolean).join(" · ");
+    main.append(line, sub);
+    row.append(main);
+    box.append(row);
+  }
 }

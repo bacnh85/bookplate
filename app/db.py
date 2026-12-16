@@ -14,6 +14,7 @@ CREATE TABLE IF NOT EXISTS users(
   password_hash TEXT NOT NULL,
   role TEXT NOT NULL DEFAULT 'user',
   status TEXT NOT NULL DEFAULT 'active',
+  token_version INTEGER NOT NULL DEFAULT 1,
   created_at TEXT DEFAULT (datetime('now'))
 );
 CREATE TABLE IF NOT EXISTS oidc_identities(
@@ -49,6 +50,8 @@ CREATE TABLE IF NOT EXISTS books(
   zlib_id TEXT,
   cover_ext TEXT,
   cover_color TEXT,
+  cover_mtime INTEGER,
+  md5 TEXT,
   source TEXT NOT NULL DEFAULT 'upload',
   added_by INTEGER REFERENCES users(id),
   created_at TEXT DEFAULT (datetime('now'))
@@ -57,6 +60,7 @@ CREATE TABLE IF NOT EXISTS user_books(
   user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
   added_at TEXT DEFAULT (datetime('now')),
+  deleted_at TEXT,
   PRIMARY KEY (user_id, book_id)
 );
 CREATE TABLE IF NOT EXISTS download_jobs(
@@ -183,23 +187,67 @@ CREATE TABLE IF NOT EXISTS zlib_usage(
   daily_remaining INTEGER,
   detail TEXT NOT NULL DEFAULT ''
 );
+CREATE TABLE IF NOT EXISTS audit_log(
+  id INTEGER PRIMARY KEY,
+  ts TEXT DEFAULT (datetime('now')),
+  actor_id INTEGER,
+  actor_name TEXT NOT NULL DEFAULT '',
+  action TEXT NOT NULL,
+  target TEXT NOT NULL DEFAULT '',
+  detail TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS koreader_progress(
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  document TEXT NOT NULL,
+  progress TEXT NOT NULL DEFAULT '',
+  percentage REAL NOT NULL DEFAULT 0,
+  device TEXT NOT NULL DEFAULT '',
+  device_id TEXT NOT NULL DEFAULT '',
+  updated_at TEXT DEFAULT (datetime('now')),
+  PRIMARY KEY (user_id, document)
+);
+CREATE TABLE IF NOT EXISTS reading_goals(
+  user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+  yearly_books INTEGER NOT NULL DEFAULT 0,
+  daily_minutes INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT DEFAULT (datetime('now'))
+);
 CREATE VIRTUAL TABLE IF NOT EXISTS books_fts USING fts5(
-  title, authors, categories, isbn, content='books', content_rowid='id'
+  title, authors, categories, isbn, series, description, content='books', content_rowid='id'
 );
 CREATE TRIGGER IF NOT EXISTS books_fts_ai AFTER INSERT ON books BEGIN
-  INSERT INTO books_fts(rowid, title, authors, categories, isbn)
-  VALUES (new.id, new.title, new.authors, new.categories, new.isbn);
+  INSERT INTO books_fts(rowid, title, authors, categories, isbn, series, description)
+  VALUES (new.id, new.title, new.authors, new.categories, new.isbn, COALESCE(new.series, ''), new.description);
 END;
 CREATE TRIGGER IF NOT EXISTS books_fts_ad AFTER DELETE ON books BEGIN
-  INSERT INTO books_fts(books_fts, rowid, title, authors, categories, isbn)
-  VALUES('delete', old.id, old.title, old.authors, old.categories, old.isbn);
+  INSERT INTO books_fts(books_fts, rowid, title, authors, categories, isbn, series, description)
+  VALUES('delete', old.id, old.title, old.authors, old.categories, old.isbn, COALESCE(old.series, ''), old.description);
 END;
 CREATE TRIGGER IF NOT EXISTS books_fts_au AFTER UPDATE ON books BEGIN
-  INSERT INTO books_fts(books_fts, rowid, title, authors, categories, isbn)
-  VALUES('delete', old.id, old.title, old.authors, old.categories, old.isbn);
-  INSERT INTO books_fts(rowid, title, authors, categories, isbn)
-  VALUES (new.id, new.title, new.authors, new.categories, new.isbn);
+  INSERT INTO books_fts(books_fts, rowid, title, authors, categories, isbn, series, description)
+  VALUES('delete', old.id, old.title, old.authors, old.categories, old.isbn, COALESCE(old.series, ''), old.description);
+  INSERT INTO books_fts(rowid, title, authors, categories, isbn, series, description)
+  VALUES (new.id, new.title, new.authors, new.categories, new.isbn, COALESCE(new.series, ''), new.description);
 END;
+"""
+
+INDEXES = """
+CREATE INDEX IF NOT EXISTS idx_books_created ON books(created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_books_norm_title ON books(norm_title);
+CREATE INDEX IF NOT EXISTS idx_books_series ON books(series COLLATE NOCASE, series_index);
+CREATE INDEX IF NOT EXISTS idx_books_zlib_id ON books(zlib_id);
+CREATE INDEX IF NOT EXISTS idx_user_books_book ON user_books(book_id);
+CREATE INDEX IF NOT EXISTS idx_shares_to_user ON shares(to_user, book_id);
+CREATE INDEX IF NOT EXISTS idx_shares_book ON shares(book_id);
+CREATE INDEX IF NOT EXISTS idx_collection_books_book ON collection_books(book_id);
+CREATE INDEX IF NOT EXISTS idx_annotations_user_book ON annotations(user_id, book_id, id);
+CREATE INDEX IF NOT EXISTS idx_annotations_book_user ON annotations(book_id, user_id);
+CREATE INDEX IF NOT EXISTS idx_reading_sessions_user_ts ON reading_sessions(user_id, ts);
+CREATE INDEX IF NOT EXISTS idx_reading_progress_user_updated ON reading_progress(user_id, updated_at);
+CREATE INDEX IF NOT EXISTS idx_download_jobs_status_next ON download_jobs(status, next_attempt_at, updated_at);
+CREATE INDEX IF NOT EXISTS idx_audit_log_ts ON audit_log(ts DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_books_md5 ON books(md5);
+CREATE INDEX IF NOT EXISTS idx_user_books_deleted ON user_books(user_id, deleted_at);
 """
 
 
@@ -224,12 +272,14 @@ def conn() -> sqlite3.Connection:
     c = sqlite3.connect(DB_PATH, timeout=10, factory=_Conn)
     c.row_factory = sqlite3.Row
     c.execute("PRAGMA foreign_keys=ON")
-    c.execute("PRAGMA journal_mode=WAL")
+    c.execute("PRAGMA synchronous=NORMAL")
+    c.execute("PRAGMA busy_timeout=10000")
     return c
 
 
 def init() -> None:
     with conn() as c:
+        c.execute("PRAGMA journal_mode=WAL")
         c.executescript(SCHEMA)
         # pre-existing DBs: CREATE TABLE IF NOT EXISTS won't add new columns
         cols = {r["name"] for r in c.execute("PRAGMA table_info(download_jobs)")}
@@ -243,6 +293,8 @@ def init() -> None:
             c.execute("ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'user'")
         if "status" not in ucols:
             c.execute("ALTER TABLE users ADD COLUMN status TEXT NOT NULL DEFAULT 'active'")
+        if "token_version" not in ucols:
+            c.execute("ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 1")
         bcols = {r["name"] for r in c.execute("PRAGMA table_info(books)")}
         if "cover_color" not in bcols:
             c.execute("ALTER TABLE books ADD COLUMN cover_color TEXT")
@@ -254,6 +306,42 @@ def init() -> None:
         # store search results so the UI can show "On shelf ✓"
         if "zlib_id" not in bcols:
             c.execute("ALTER TABLE books ADD COLUMN zlib_id TEXT")
+        if "cover_mtime" not in bcols:
+            c.execute("ALTER TABLE books ADD COLUMN cover_mtime INTEGER")
+        if "md5" not in bcols:
+            c.execute("ALTER TABLE books ADD COLUMN md5 TEXT")
+        ubcols = {r["name"] for r in c.execute("PRAGMA table_info(user_books)")}
+        if ubcols and "deleted_at" not in ubcols:
+            c.execute("ALTER TABLE user_books ADD COLUMN deleted_at TEXT")
+        fts_cols = {r["name"] for r in c.execute("PRAGMA table_info(books_fts)")}
+        if not {"series", "description"}.issubset(fts_cols):
+            for stmt in (
+                "DROP TRIGGER IF EXISTS books_fts_ai",
+                "DROP TRIGGER IF EXISTS books_fts_ad",
+                "DROP TRIGGER IF EXISTS books_fts_au",
+                "DROP TABLE IF EXISTS books_fts",
+                """CREATE VIRTUAL TABLE books_fts USING fts5(
+                   title, authors, categories, isbn, series, description,
+                   content='books', content_rowid='id')""",
+                """CREATE TRIGGER books_fts_ai AFTER INSERT ON books BEGIN
+                   INSERT INTO books_fts(rowid, title, authors, categories, isbn, series, description)
+                   VALUES (new.id, new.title, new.authors, new.categories, new.isbn,
+                           COALESCE(new.series, ''), new.description); END""",
+                """CREATE TRIGGER books_fts_ad AFTER DELETE ON books BEGIN
+                   INSERT INTO books_fts(books_fts, rowid, title, authors, categories, isbn, series, description)
+                   VALUES('delete', old.id, old.title, old.authors, old.categories, old.isbn,
+                           COALESCE(old.series, ''), old.description); END""",
+                """CREATE TRIGGER books_fts_au AFTER UPDATE ON books BEGIN
+                   INSERT INTO books_fts(books_fts, rowid, title, authors, categories, isbn, series, description)
+                   VALUES('delete', old.id, old.title, old.authors, old.categories, old.isbn,
+                           COALESCE(old.series, ''), old.description);
+                   INSERT INTO books_fts(rowid, title, authors, categories, isbn, series, description)
+                   VALUES (new.id, new.title, new.authors, new.categories, new.isbn,
+                           COALESCE(new.series, ''), new.description); END""",
+                "INSERT INTO books_fts(books_fts) VALUES('rebuild')",
+            ):
+                c.execute(stmt)
+        c.executescript(INDEXES)
         # at-least-one-admin invariant: an upgraded DB (everyone role='user') with
         # registration defaulting to 'approval' would deadlock — nobody could approve
         # or reach /api/admin/*. Promote the earliest ACTIVE account. (Debris
@@ -266,6 +354,8 @@ def init() -> None:
         from . import settings as _settings  # lazy: settings imports db.conn
         _settings.seed_legacy_env(c)
         _seed_zlib_accounts(c)
+    if DB_PATH.exists():
+        os.chmod(DB_PATH, 0o600)
 
 
 def _seed_zlib_accounts(c: sqlite3.Connection) -> None:

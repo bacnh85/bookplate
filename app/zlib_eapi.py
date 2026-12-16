@@ -117,16 +117,18 @@ async def _call(endpoint: str, page: int, account_id: int | None = None) -> dict
             return {"available": False}  # endpoint answered but rejected the call
         if attempt == 1:
             try:
+                from . import zlib_accounts
                 if account_id is not None:
-                    from . import zlib_accounts
                     acc = zlib_accounts.get(account_id)
                     if not acc:
                         return {"available": False}
                     ctx = {"id": account_id, "dir": str(zlib_accounts.account_dir(account_id)),
                            "domain": acc["domain"], "creds": (acc["email"], acc["password"])}
-                    await with_account(ctx, zlib._login)
+                    async with zlib_accounts.POOL_LOCK:
+                        await with_account(ctx, zlib._login)
                 else:
-                    await zlib._login()  # fresh session, then re-read session.json
+                    async with zlib_accounts.POOL_LOCK:
+                        await zlib._login()  # fresh session, then re-read session.json
             except ZlibUnavailable:
                 return {"available": False}
     return {"available": False}
@@ -154,9 +156,12 @@ async def _fetch(kind: str, candidates: list[str], page: int = 1,
                     return {"available": False}
                 ctx = {"id": account_id, "dir": str(zlib_accounts.account_dir(account_id)),
                        "domain": acc["domain"], "creds": (acc["email"], acc["password"])}
-                await with_account(ctx, zlib._ensure_session)
+                async with zlib_accounts.POOL_LOCK:
+                    await with_account(ctx, zlib._ensure_session)
             else:
-                await zlib._ensure_session()  # creds from settings/env -> fresh session.json
+                from . import zlib_accounts
+                async with zlib_accounts.POOL_LOCK:
+                    await zlib._ensure_session()  # creds from settings/env -> fresh session.json
             s = _session(account_id)
         except ZlibUnavailable:
             return {"available": False}  # no CLI/creds: report unavailable, don't cache
@@ -194,9 +199,12 @@ async def _fetch(kind: str, candidates: list[str], page: int = 1,
                         break
                     ctx = {"id": account_id, "dir": str(zlib_accounts.account_dir(account_id)),
                            "domain": acc["domain"], "creds": (acc["email"], acc["password"])}
-                    await with_account(ctx, zlib._login)
+                    async with zlib_accounts.POOL_LOCK:
+                        await with_account(ctx, zlib._login)
                 else:
-                    await zlib._login()
+                    from . import zlib_accounts
+                    async with zlib_accounts.POOL_LOCK:
+                        await zlib._login()
                 continue
             except ZlibUnavailable:
                 break

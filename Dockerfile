@@ -33,5 +33,5 @@ RUN mkdir -p /app/data && chown app:app /app/data
 USER app
 EXPOSE 8480
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s \
-  CMD ["python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8480/', timeout=5)"]
+  CMD ["python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8480/api/health', timeout=5)"]
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8480"]

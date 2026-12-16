@@ -7,6 +7,7 @@ destination addresses are per-user kindle_devices rows.
 """
 import re
 import smtplib
+import ssl
 import unicodedata
 from datetime import datetime, timezone
 from email.message import EmailMessage
@@ -40,7 +41,8 @@ def _ascii_name(title: str, authors: str, ext: str) -> str:
 def send(path: Path, title: str, authors: str, to: str) -> None:
     # guard here (not just at device-add) so devices saved before the
     # @kindle.com rule can't relay through the admin's SMTP either
-    if not to.lower().endswith("@kindle.com"):
+    to = to.strip()
+    if not re.fullmatch(r"[^@\s,;<>]+@kindle\.com", to, re.I):
         raise KindleError("device address must end in @kindle.com — re-add it under Settings → Kindle devices")
     host = settings.get("kindle.smtp_host")
     if not host:
@@ -73,10 +75,11 @@ def send(path: Path, title: str, authors: str, to: str) -> None:
     try:
         # ponytail: synchronous SMTP send; promote to a download_jobs-style
         # queue only if real-world sends get slow.
-        with (smtplib.SMTP_SSL(host, port, timeout=20) if sec == "ssl"
+        ctx = ssl.create_default_context()
+        with (smtplib.SMTP_SSL(host, port, timeout=20, context=ctx) if sec == "ssl"
               else smtplib.SMTP(host, port, timeout=20)) as s:
             if sec == "starttls":
-                s.starttls()
+                s.starttls(context=ctx)
             if user and pw:
                 s.login(user, pw)
             s.send_message(msg)

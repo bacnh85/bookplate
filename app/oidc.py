@@ -1,6 +1,7 @@
 """OpenID Connect 1.0 (Authorization Code + PKCE S256) Relying Party for Pocket ID."""
 import base64
 import hashlib
+import ipaddress
 import os
 import secrets
 import sqlite3
@@ -65,7 +66,21 @@ def public_config() -> dict:
     }
 
 
+def _is_trusted_proxy(request: Request) -> bool:
+    if os.getenv("BOOKPLATE_TRUST_PROXY") == "1":
+        return True
+    host = request.client.host if request.client else ""
+    if not host:
+        return False
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 def _forwarded_proto(request: Request) -> str:
+    if not _is_trusted_proxy(request):
+        return ""
     raw = request.headers.get("x-forwarded-proto", "")
     proto = raw.split(",")[0].strip().lower()
     return proto if proto in ("http", "https") else ""
@@ -82,10 +97,11 @@ def build_redirect_uri(request: Request) -> str:
     public_url = settings.get("oidc.public_url").strip()
     if public_url:
         return f"{public_url.rstrip('/')}/api/auth/oidc/callback"
-    xf_host = request.headers.get("x-forwarded-host", "").split(",")[0].strip()
-    if xf_host:
-        proto = _forwarded_proto(request) or request.url.scheme
-        return f"{proto}://{xf_host}/api/auth/oidc/callback"
+    if _is_trusted_proxy(request):
+        xf_host = request.headers.get("x-forwarded-host", "").split(",")[0].strip()
+        if xf_host:
+            proto = _forwarded_proto(request) or request.url.scheme
+            return f"{proto}://{xf_host}/api/auth/oidc/callback"
     return f"{str(request.base_url).rstrip('/')}/api/auth/oidc/callback"
 
 
@@ -119,6 +135,8 @@ async def fetch_discovery(issuer: str, force: bool = False) -> dict:
     for req_key in ("issuer", "authorization_endpoint", "token_endpoint", "jwks_uri"):
         if not isinstance(doc.get(req_key), str) or not doc[req_key]:
             raise OidcError(f"OIDC discovery missing '{req_key}'")
+    if doc["issuer"].rstrip("/") != base.rstrip("/"):
+        raise OidcError("OIDC discovery issuer mismatch")
     _discovery_cache[base] = (now + _CACHE_TTL, doc)
     return doc
 
@@ -430,12 +448,7 @@ def resolve_user(
         ).fetchone()
         if existing:
             if existing["user_id"] != link_user_id:
-                other = con.execute("SELECT username FROM users WHERE id=?", (existing["user_id"],)).fetchone()
-                if other:
-                    raise OidcError(
-                        f"this SSO account is already linked to '{other['username']}' — unlink it in Admin → Users first"
-                    )
-                raise OidcError("this SSO account is already linked to another Bookplate user")
+                raise OidcError("this SSO account is already linked to another Bookplate user — ask an admin to unlink it in Admin → Users")
             if email and existing["email"] != email:
                 con.execute("UPDATE oidc_identities SET email=? WHERE id=?", (email, existing["id"]))
             return target
@@ -465,7 +478,7 @@ def resolve_user(
     if auto_link == "email" and email and email_verified:
         matched = con.execute("SELECT * FROM users WHERE username=?", (email,)).fetchone()
     elif auto_link == "username":
-        lookup = preferred_username or email
+        lookup = preferred_username or (email if email_verified else "")
         if lookup:
             matched = con.execute("SELECT * FROM users WHERE username=?", (lookup,)).fetchone()
 

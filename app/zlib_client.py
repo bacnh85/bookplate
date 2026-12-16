@@ -16,6 +16,7 @@ and retries once. NOTE: the CLI has no stdin/env password input, so the password
 transits argv for the duration of a login (ps-visible on multi-user hosts).
 """
 import asyncio
+import contextvars
 import html
 import json
 import os
@@ -31,12 +32,18 @@ from . import metadata, settings
 # held). Empty = legacy mode: the plain host ~/.config/zlib session and the
 # zlib.* settings keys — search/limits still work that way when no pool exists.
 _active: dict | None = None
+_ACTIVE_CTX: contextvars.ContextVar[dict | None] = contextvars.ContextVar("zlib_active", default=None)
+
+
+def _current_active() -> dict | None:
+    return _ACTIVE_CTX.get() or _active
 
 
 def _cfg_dir() -> Path:
     """The CLI session dir for the active account (or the host default)."""
-    if _active:
-        return Path(_active["dir"]) / ".config" / "zlib"
+    act = _current_active()
+    if act:
+        return Path(act["dir"]) / ".config" / "zlib"
     return Path.home() / ".config" / "zlib"
 
 
@@ -77,11 +84,12 @@ class Zlib:
         ZLIB_DOMAIN pins the mirror from DB truth (host env/workdir .env would
         otherwise override everything, per the CLI's domain-resolution order)."""
         env = None
-        if _active:
-            d = Path(_active["dir"])
+        act = _current_active()
+        if act:
+            d = Path(act["dir"])
             env = {**os.environ,
                    "HOME": str(d), "XDG_CONFIG_HOME": str(d / ".config"),
-                   "ZLIB_DOMAIN": _active.get("domain") or ""}
+                   "ZLIB_DOMAIN": act.get("domain") or ""}
             if not env["ZLIB_DOMAIN"]:
                 del env["ZLIB_DOMAIN"]
         return await asyncio.create_subprocess_exec(
@@ -96,6 +104,10 @@ class Zlib:
             proc.kill()
             await proc.wait()  # reap the killed process (else it lingers as a zombie)
             raise ZlibUnavailable(f"zlib {args[0]} timed out after {int(timeout)}s")
+        except asyncio.CancelledError:
+            proc.kill()
+            await proc.wait()
+            raise
         return (proc.returncode or 0,
                 out.decode(errors="replace"),
                 err.decode(errors="replace"))
@@ -111,15 +123,17 @@ class Zlib:
         return shutil.which("zlib") is not None
 
     def _creds(self) -> tuple[str, str] | None:
-        if _active:
-            c = _active["creds"]
+        act = _current_active()
+        if act:
+            c = act["creds"]
             return (c[0], c[1]) if c[0] and c[1] else None
         email, password = settings.get("zlib.email"), settings.get("zlib.password")
         return (email, password) if email and password else None
 
     def _domain(self) -> str:
-        if _active:
-            return _active.get("domain") or "https://z-lib.gd"
+        act = _current_active()
+        if act:
+            return act.get("domain") or "https://z-lib.gd"
         return settings.get("zlib.domain", "https://z-lib.gd")
 
     async def _healthy_domain(self, exclude: str) -> str | None:
@@ -156,10 +170,11 @@ class Zlib:
                     "login", "--eapi", "--email", creds[0], "--password", creds[1],
                     "--domain", alt, timeout=120)
                 if rc == 0:
-                    if _active:
+                    act = _current_active()
+                    if act:
                         from . import zlib_accounts
-                        zlib_accounts.update(_active["id"], domain=alt)
-                        _active["domain"] = alt
+                        zlib_accounts.update(act["id"], domain=alt)
+                        act["domain"] = alt
                     else:
                         settings.set("zlib.domain", alt)
                     return
@@ -212,8 +227,8 @@ class Zlib:
         results server-side via the CLI's --ext flag."""
         await self._ensure_session()
         rc, out, err = await self._run_authed(
-            "search", q, "--json", "-n", str(count), "-p", str(max(1, page)),
-            *(("--ext", ext) if ext else ()), timeout=90)
+            "search", "--json", "-n", str(count), "-p", str(max(1, page)),
+            *(("--ext", ext) if ext else ()), "--", q, timeout=90)
         if rc != 0:
             raise ZlibUnavailable(f"Z-Library search failed: {(err or out).strip()[:200]}")
         try:
@@ -284,28 +299,40 @@ class Zlib:
         growing in the download dir each second (total is the approximate size
         parsed from the search row, may be None). Auth failures re-login and
         retry once, same contract as _run_authed."""
+        bid = str(book_id or "").strip()
+        if not bid or bid.startswith("-") or re.search(r"[\s\x00-\x1f]", bid):
+            raise ZlibUnavailable("invalid z-lib book id")
         await self._ensure_session()
         tmp = DATA_DIR / "tmp"
         tmp.mkdir(exist_ok=True)
         out_dir = Path(tempfile.mkdtemp(dir=tmp))
 
         async def once() -> tuple[int, str, str]:
-            proc = await self._spawn("download", str(book_id), "--dir", str(out_dir))
+            proc = await self._spawn("download", "--dir", str(out_dir), "--", bid)
             comm = asyncio.ensure_future(proc.communicate())
             loop = asyncio.get_event_loop()
             deadline = loop.time() + 600
-            while not comm.done():
-                if loop.time() > deadline:
+            try:
+                while not comm.done():
+                    if loop.time() > deadline:
+                        raise ZlibUnavailable("zlib download timed out after 600s")
+                    await asyncio.wait({comm}, timeout=1.0)
+                    if on_progress:
+                        done = sum(f.stat().st_size for f in out_dir.iterdir() if f.is_file())
+                        on_progress(done, expected_size)
+                out, err = comm.result()
+                return (proc.returncode or 0,
+                        out.decode(errors="replace"), err.decode(errors="replace"))
+            finally:
+                if proc.returncode is None:
                     proc.kill()
                     await proc.wait()
-                    raise ZlibUnavailable("zlib download timed out after 600s")
-                await asyncio.wait({comm}, timeout=1.0)
-                if on_progress:
-                    done = sum(f.stat().st_size for f in out_dir.iterdir() if f.is_file())
-                    on_progress(done, expected_size)
-            out, err = comm.result()
-            return (proc.returncode or 0,
-                    out.decode(errors="replace"), err.decode(errors="replace"))
+                if not comm.done():
+                    comm.cancel()
+                    try:
+                        await comm
+                    except BaseException:
+                        pass
 
         try:
             rc, out, err = await once()
@@ -332,13 +359,11 @@ class Zlib:
 async def with_account(account: dict, coro_fn, *args, **kwargs):
     """Run coro_fn(*args, **kwargs) with `account` as the active account ctx.
     account: {id, dir, domain, creds:(email,password)}."""
-    global _active
-    prev = _active
-    _active = account
+    tok = _ACTIVE_CTX.set(account)
     try:
         return await coro_fn(*args, **kwargs)
     finally:
-        _active = prev
+        _ACTIVE_CTX.reset(tok)
 
 
 zlib = Zlib()

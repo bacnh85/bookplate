@@ -255,3 +255,135 @@ async def ai_chat(system: str, messages: list[dict], search_store) -> dict:
         raise AIUnavailable(f"AI endpoint unreachable: {e}") from e
     reply, actions = split_actions(str(msg.get("content") or ""))
     return {"reply": reply or "(empty reply)", "actions": actions}
+
+
+_ACTIONS_TAG = "```actions"
+
+
+def _holdback_len(s: str) -> int:
+    """Return length of trailing partial prefix of _ACTIONS_TAG so tokens like '```'
+    followed by 'actions' do not flicker in the UI before the block is detected."""
+    max_k = min(len(s), len(_ACTIONS_TAG) - 1)
+    for k in range(max_k, 0, -1):
+        if s.endswith(_ACTIONS_TAG[:k]):
+            return k
+    return 0
+
+
+async def ai_chat_stream(system: str, messages: list[dict], search_store):
+    """Streaming variant of ai_chat(): yields event dicts:
+      - {"delta": str} for incremental prose tokens (suppressing trailing ```actions JSON)
+      - {"done": True, "reply": str, "actions": list[dict]} on completion
+      - {"error": str} on upstream failure
+    Supports OpenAI-compatible SSE streams and non-streaming JSON fallbacks."""
+    if not ai_enabled():
+        yield {"error": "AI assist is not configured (Admin → Settings)"}
+        return
+    key, base, model = _cfg()
+    headers = {"Authorization": f"Bearer {key}"}
+    url = f"{base}/chat/completions"
+    msgs = [{"role": "system", "content": system}, *messages]
+
+    async def stream_once(cx: httpx.AsyncClient, use_tools: bool):
+        body = {"model": model, "messages": msgs, "temperature": 0.4, "stream": True}
+        if use_tools:
+            body["tools"] = TOOLS
+        acc = ""
+        sent = 0
+        tool_calls: dict[int, dict] = {}
+        async with cx.stream("POST", url, headers=headers, json=body) as r:
+            if r.status_code != 200:
+                raw_err = (await r.aread()).decode(errors="replace")[:300]
+                raise AIUnavailable(f"AI endpoint HTTP {r.status_code}: {raw_err}",
+                                    status=r.status_code)
+            ctype = (r.headers.get("content-type") or "").lower()
+            if "text/event-stream" not in ctype:
+                raw = await r.aread()
+                try:
+                    data = json.loads(raw)
+                    m = data["choices"][0]["message"]
+                except (ValueError, KeyError, IndexError, TypeError) as e:
+                    raise AIUnavailable(f"AI endpoint returned junk: {raw[:200]!r}") from e
+                tcs = m.get("tool_calls") or []
+                text = str(m.get("content") or "")
+                yield ("_result", text, sent, tcs)
+                return
+            async for line in r.aiter_lines():
+                if not line or not line.startswith("data:"):
+                    continue
+                payload = line[5:].strip()
+                if payload == "[DONE]":
+                    break
+                try:
+                    chunk = json.loads(payload)
+                except ValueError:
+                    continue
+                choice = ((chunk.get("choices") or [{}])[0] or {})
+                delta = choice.get("delta") or {}
+                if delta.get("content"):
+                    piece = str(delta["content"])
+                    acc += piece
+                    # Hold back text once ```actions (or any prefix of it) starts
+                    cut = acc.find(_ACTIONS_TAG)
+                    safe_end = cut if cut != -1 else len(acc) - _holdback_len(acc)
+                    if safe_end > sent:
+                        chunk_out = acc[sent:safe_end]
+                        sent = safe_end
+                        yield ("delta", chunk_out)
+                for tc in delta.get("tool_calls") or []:
+                    idx = int(tc.get("index") or 0)
+                    slot = tool_calls.setdefault(idx, {"id": "", "type": "function",
+                                                      "function": {"name": "", "arguments": ""}})
+                    if tc.get("id"):
+                        slot["id"] = tc["id"]
+                    fn = tc.get("function") or {}
+                    if fn.get("name"):
+                        slot["function"]["name"] += fn["name"]
+                    if fn.get("arguments"):
+                        slot["function"]["arguments"] += fn["arguments"]
+        tcs_list = [tool_calls[i] for i in sorted(tool_calls)] if tool_calls else []
+        yield ("_result", acc, sent, tcs_list)
+
+    try:
+        async with httpx.AsyncClient(timeout=90) as cx:
+            use_tools = True
+            streamed_prefix = ""
+            for round_idx in range(4):
+                allow_tools = use_tools and round_idx < 3
+                final_text = ""
+                sent_len = 0
+                final_tcs: list[dict] = []
+                try:
+                    async for ev in stream_once(cx, allow_tools):
+                        if ev[0] == "delta":
+                            yield {"delta": ev[1]}
+                        elif ev[0] == "_result":
+                            _, final_text, sent_len, final_tcs = ev
+                except AIUnavailable as e:
+                    if round_idx == 0 and allow_tools and e.status in (400, 404, 422, 501):
+                        use_tools = False
+                        async for ev in stream_once(cx, False):
+                            if ev[0] == "delta":
+                                yield {"delta": ev[1]}
+                            elif ev[0] == "_result":
+                                _, final_text, sent_len, final_tcs = ev
+                    else:
+                        raise
+                if not final_tcs or round_idx >= 3:
+                    combined = streamed_prefix + final_text
+                    reply, actions = split_actions(combined)
+                    yield {"done": True, "reply": reply or "(empty reply)", "actions": actions}
+                    return
+                if sent_len:
+                    streamed_prefix += final_text[:sent_len] + "\n\n"
+                    yield {"delta": "\n\n"}
+                msgs.append({"role": "assistant", "content": final_text or None, "tool_calls": final_tcs})
+                for tc in final_tcs:
+                    try:
+                        args = json.loads((tc.get("function") or {}).get("arguments") or "{}")
+                    except ValueError:
+                        args = {}
+                    out = await _run_tool(search_store, args if isinstance(args, dict) else {})
+                    msgs.append({"role": "tool", "tool_call_id": tc.get("id", ""), "content": out})
+    except (AIUnavailable, httpx.HTTPError) as e:
+        yield {"error": str(e)}

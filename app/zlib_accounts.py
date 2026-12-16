@@ -13,7 +13,7 @@ import json
 import re
 import shutil
 import sqlite3
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from .db import DATA_DIR, conn
@@ -124,13 +124,7 @@ def _next_utc_midnight() -> str:
     daily_reset field — once the ledger accumulates real reset evidence, this
     can learn the true offset."""
     now = datetime.now(timezone.utc)
-    nxt = now.replace(hour=0, minute=0, second=0, microsecond=0)
-    try:
-        nxt = nxt.replace(day=nxt.day + 1)
-    except ValueError:  # month end: last second of month, next snapshot rolls over
-        import calendar
-        last = calendar.monthrange(now.year, now.month)[1]
-        nxt = now.replace(day=last, hour=23, minute=59, second=59)
+    nxt = now.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
     return nxt.strftime("%Y-%m-%d %H:%M:%S")
 
 
@@ -142,13 +136,11 @@ def reset_at(parsed: str, day: str | None = None) -> str:
         if m:
             now = datetime.now(timezone.utc)
             hh, mm = int(m.group(1)), int(m.group(2))
-            try:
+            if 0 <= hh < 24 and 0 <= mm < 60:
                 nxt = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
                 if nxt <= now:
-                    nxt = nxt.replace(day=nxt.day + 1)
+                    nxt += timedelta(days=1)
                 return nxt.strftime("%Y-%m-%d %H:%M:%S")
-            except ValueError:
-                pass  # month-end overflow — fall through to the UTC-midnight fallback
     return _next_utc_midnight()
 
 

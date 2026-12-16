@@ -1,4 +1,5 @@
 import * as CFI from './epubcfi.js'
+import { sanitizeDocument } from './sanitize.js?v=4'
 
 const NS = {
     CONTAINER: 'urn:oasis:names:tc:opendocument:xmlns:container',
@@ -765,6 +766,7 @@ class Loader {
         const { href, mediaType } = item
 
         const isScript = MIME.JS.test(item.mediaType)
+        if (isScript) return null
         const detail = { type: mediaType, isScript, allow: true}
         const event = new CustomEvent('load', { detail })
         this.eventTarget.dispatchEvent(event)
@@ -774,8 +776,9 @@ class Loader {
         const parent = parents.at(-1)
         if (this.#cache.has(href)) return this.ref(href, parent)
 
+        const isXmlLike = /^(?:application|text)\/xml$/i.test(mediaType) || /\+xml$/i.test(mediaType)
         const shouldReplace =
-            (isScript || [MIME.XHTML, MIME.HTML, MIME.CSS, MIME.SVG].includes(mediaType))
+            (isScript || isXmlLike || [MIME.XHTML, MIME.HTML, MIME.CSS, MIME.SVG].includes(mediaType))
             // prevent circular references
             && parents.every(p => p !== href)
         if (shouldReplace) return this.loadReplaced(item, parents)
@@ -810,8 +813,9 @@ class Loader {
         // break things like iframes (because you don't want to replace links)
         // or text that just happen to be paths
 
-        // parse and replace in HTML
-        if ([MIME.XHTML, MIME.HTML, MIME.SVG].includes(mediaType)) {
+        // parse and replace in HTML / XML / SVG
+        const isXmlLike = /^(?:application|text)\/xml$/i.test(mediaType) || /\+xml$/i.test(mediaType)
+        if (isXmlLike || [MIME.XHTML, MIME.HTML, MIME.SVG].includes(mediaType)) {
             let doc = new DOMParser().parseFromString(str, mediaType)
             // change to HTML if it's not valid XHTML
             if (mediaType === MIME.XHTML && (doc.querySelector('parsererror')
@@ -858,7 +862,7 @@ class Loader {
             for (const el of doc.querySelectorAll('[style]'))
                 el.setAttribute('style',
                     await this.replaceCSS(el.getAttribute('style'), href, parents))
-            // TODO: replace inline scripts? probably not worth the trouble
+            sanitizeDocument(doc, item.mediaType)
             const result = new XMLSerializer().serializeToString(doc)
             return this.createURL(href, result, item.mediaType, parent)
         }

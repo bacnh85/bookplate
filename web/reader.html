@@ -7,7 +7,7 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <title>Reader — Bookplate</title>
 <link rel="manifest" href="/manifest.webmanifest">
-<link rel="stylesheet" href="/app.css?v=13">
+<link rel="stylesheet" href="/app.css?v=16">
 <link rel="preload" href="/fonts/Literata-VF.woff2" as="font" type="font/woff2" crossorigin>
 <style>
   @font-face {
@@ -135,8 +135,50 @@ body:not(.chrome-hidden) #peek { visibility: hidden; }
   /* selection pill + annotation panel */
   #sel-pop {
     position: absolute; left: 50%; transform: translateX(-50%); bottom: 64px; z-index: 15;
-    display: flex; gap: 4px; padding: 4px;
+    display: flex; flex-wrap: wrap; align-items: center; gap: 4px; padding: 4px 6px;
+    background: var(--card); border-radius: var(--r-md); box-shadow: var(--e-md); max-width: calc(100vw - 24px);
+  }
+  .swatch { width: 22px; height: 22px; padding: 0 !important; border-radius: 50% !important; border: 1px solid var(--line) !important; }
+  .swatch[data-color="yellow"] { background: #fde68a !important; }
+  .swatch[data-color="green"] { background: #bbf7d0 !important; }
+  .swatch[data-color="blue"] { background: #bfdbfe !important; }
+  .swatch[data-color="red"] { background: #fecaca !important; }
+  .swatch.active, #note-under.active { outline: 2px solid var(--accent); outline-offset: 2px; }
+  #note-pop, #dict-pop, #ai-passage-pop {
+    position: absolute; left: 50%; transform: translateX(-50%); bottom: 112px; z-index: 18;
+    width: min(340px, calc(100vw - 24px)); padding: 12px;
     background: var(--card); border-radius: var(--r-md); box-shadow: var(--e-md);
+    display: flex; flex-direction: column; gap: 8px;
+  }
+  #note-text {
+    width: 100%; box-sizing: border-box; font: inherit; color: var(--ink); background: var(--paper);
+    border: 1px solid var(--line); border-radius: var(--r-sm); padding: 8px; resize: vertical;
+  }
+  .pop-row { display: flex; align-items: center; gap: 6px; justify-content: flex-end; flex-wrap: wrap; }
+  .pop-head { display: flex; align-items: center; justify-content: space-between; font-size: var(--fs-sm); font-weight: 600; }
+  .pop-body { font-size: var(--fs-sm); max-height: 36vh; overflow-y: auto; white-space: pre-wrap; }
+  #toc-panel {
+    position: absolute; left: 12px; top: calc(52px + var(--safe-top)); z-index: 18;
+    width: min(320px, calc(100vw - 24px)); max-height: 65vh; display: flex; flex-direction: column;
+    background: var(--card); border-radius: var(--r-md); box-shadow: var(--e-md); overflow: hidden;
+  }
+  #toc-head { display: flex; align-items: center; justify-content: space-between;
+    padding: 10px 12px; border-bottom: 1px solid var(--line); font-family: var(--font-display); }
+  #toc-list { overflow-y: auto; padding: 4px 0; }
+  .toc-item { display: block; width: 100%; text-align: left; border: 0; background: none;
+    color: var(--ink); font: inherit; font-size: var(--fs-sm); padding: 7px 12px; cursor: pointer; }
+  .toc-item:hover { background: var(--paper); }
+  .toc-item.active { color: var(--accent); font-weight: 600; }
+  #fixed-controls { display: flex; align-items: center; gap: 4px; font-size: var(--fs-sm); flex-shrink: 0; }
+  #page-jump { width: 52px; font: inherit; color: var(--ink); background: var(--paper);
+    border: 1px solid var(--line); border-radius: var(--r-sm); padding: 2px 4px; text-align: center; }
+  @media (max-width: 520px) {
+    #top-bar { flex-wrap: wrap; }
+  }
+  @media (pointer: coarse) {
+    #top-bar button, #top-bar a, #bottom-bar button, #sel-pop button,
+    #toc-close, #anno-close, #dict-close, #ai-passage-close,
+    #note-cancel, #note-save, #note-del, #note-pop .swatch { min-height: 44px; min-width: 44px; }
   }
   #sel-pop button, #anno-panel button { border: 0; background: none; color: var(--ink); font: inherit;
     cursor: pointer; padding: 6px 10px; border-radius: var(--r-sm); }
@@ -195,8 +237,42 @@ body:not(.chrome-hidden) #peek { visibility: hidden; }
   <div class="zone" id="zone-center" hidden></div>
   <div class="zone" id="zone-right" hidden></div>
   <div id="sel-pop" hidden>
-    <button id="sel-highlight" type="button">Highlight</button>
-    <button id="sel-note" type="button">Note…</button>
+    <button class="swatch" type="button" data-hl-color="yellow" data-color="yellow" aria-label="Yellow highlight"></button>
+    <button class="swatch" type="button" data-hl-color="green" data-color="green" aria-label="Green highlight"></button>
+    <button class="swatch" type="button" data-hl-color="blue" data-color="blue" aria-label="Blue highlight"></button>
+    <button class="swatch" type="button" data-hl-color="red" data-color="red" aria-label="Red highlight"></button>
+    <button id="sel-highlight" type="button">Underline</button>
+    <button id="sel-note" type="button">Note</button>
+    <button id="sel-define" type="button">Define</button>
+    <button id="sel-ai" type="button" hidden>Ask AI</button>
+  </div>
+  <div id="note-pop" hidden>
+    <div class="pop-row" style="justify-content:flex-start">
+      <button class="swatch" type="button" data-note-color="yellow" data-color="yellow" aria-label="Yellow"></button>
+      <button class="swatch" type="button" data-note-color="green" data-color="green" aria-label="Green"></button>
+      <button class="swatch" type="button" data-note-color="blue" data-color="blue" aria-label="Blue"></button>
+      <button class="swatch" type="button" data-note-color="red" data-color="red" aria-label="Red"></button>
+      <button id="note-under" type="button">Underline</button>
+    </div>
+    <textarea id="note-text" rows="3" placeholder="Add a note…"></textarea>
+    <div class="pop-row">
+      <button id="note-del" type="button" hidden>Delete</button>
+      <button id="note-cancel" type="button">Cancel</button>
+      <button id="note-save" type="button">Save</button>
+    </div>
+  </div>
+  <div id="dict-pop" hidden>
+    <div class="pop-head"><span id="dict-word"></span><button id="dict-close" type="button" aria-label="Close">×</button></div>
+    <div class="pop-body" id="dict-body"></div>
+  </div>
+  <div id="ai-passage-pop" hidden>
+    <div class="pop-head"><span>Ask AI</span><button id="ai-passage-close" type="button" aria-label="Close">×</button></div>
+    <div class="pop-body" id="ai-passage-body"></div>
+  </div>
+  <div id="toc-panel" hidden>
+    <div id="toc-head"><span>Contents</span>
+      <button id="toc-close" type="button" aria-label="Close">×</button></div>
+    <div id="toc-list"></div>
   </div>
   <div id="anno-panel" hidden>
     <div id="anno-head"><span>Highlights &amp; bookmarks</span>
@@ -252,9 +328,27 @@ body:not(.chrome-hidden) #peek { visibility: hidden; }
         <option value="paginated">Pages</option>
         <option value="scrolled">Scroll</option>
       </select></label>
+      <label>Speech rate <span class="row">
+        <input id="tts-rate" type="range" min="0.75" max="2" step="0.05" value="1" aria-label="Speech rate">
+        <span id="tts-rate-val">1×</span>
+      </span></label>
+      <label>Voice <select id="tts-voice" aria-label="Speech voice"><option value="">System default</option></select></label>
     </div>
   </span>
-  <select id="toc" hidden><option value="">Contents…</option></select>
+  <span id="fixed-controls" hidden>
+    <select id="fixed-zoom" aria-label="Zoom">
+      <option value="">Auto</option>
+      <option value="fit-page">Fit page</option>
+      <option value="fit-width">Fit width</option>
+      <option value="1.25">125%</option>
+      <option value="1.5">150%</option>
+      <option value="2">200%</option>
+    </select>
+    <input id="page-jump" type="number" min="1" aria-label="Jump to page">
+    <span id="page-total"></span>
+  </span>
+  <button id="btn-toc" type="button" aria-label="Table of contents" hidden>☰</button>
+  <select id="toc" hidden aria-label="Table of contents (legacy)"><option value="">Contents…</option></select>
 </div>
 <div id="bottom-bar">
   <div id="section-row">
@@ -276,10 +370,6 @@ body:not(.chrome-hidden) #peek { visibility: hidden; }
   </div>
 </div>
 <div id="peek"><span id="reading-now"></span></div>
-<script type="module" src="/reader.js?v=21"></script>
-<script>
-if ("serviceWorker" in navigator) addEventListener("load", () =>
-  navigator.serviceWorker.register("/sw.js").catch(() => {}));
-</script>
+<script type="module" src="/reader.js?v=25"></script>
 </body>
 </html>

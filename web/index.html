@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <link rel="manifest" href="/manifest.webmanifest">
 <title>Bookplate — your ebook library</title>
-<link rel="stylesheet" href="/app.css?v=13">
+<link rel="stylesheet" href="/app.css?v=16">
 </head>
 <body>
 <script>
@@ -101,6 +101,9 @@ addEventListener("load", () => setTimeout(() => {
       <button class="side-link" id="nav-new-collection" type="button">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
         New Collection</button>
+      <button class="side-link" id="nav-trash" type="button">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></svg>
+        Trash</button>
 
       <button class="side-link" data-view="docs" type="button">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20V3H6.5A2.5 2.5 0 0 0 4 5.5v14zM4 19.5A2.5 2.5 0 0 0 6.5 22H20v-5M9 7h6"/></svg>
@@ -132,6 +135,13 @@ addEventListener("load", () => setTimeout(() => {
           <div class="view-head"><h2>Home</h2></div>
           <div class="stats" id="home-stats"></div>
           <div id="home-reading-stats" hidden></div>
+          <section id="home-goals" class="goals-card" hidden>
+            <div class="goals-head">
+              <h3>Reading goals</h3>
+              <button class="btn-ghost" id="goals-edit-btn" type="button">Edit goals</button>
+            </div>
+            <div id="goals-bars" class="goals-bars"></div>
+          </section>
           <p class="result-sub" id="home-queue-line" hidden></p>
           <section class="home-section" id="home-reading-sec" hidden>
             <h3>Continue reading</h3>
@@ -169,7 +179,9 @@ addEventListener("load", () => setTimeout(() => {
             <h2 id="library-title">All</h2>
             <span class="result-sub" id="library-count"></span>
             <div class="view-actions">
+              <button class="btn-ghost" id="bulk-toggle" type="button">Select</button>
               <button class="btn-ghost" id="sort-btn" type="button">Sort</button>
+              <button class="btn-ghost" id="sort-dir-btn" type="button" aria-label="Toggle sort direction" title="Sort direction">↓</button>
               <div class="source-toggle view-toggle" role="group" aria-label="Layout">
                 <button type="button" id="view-grid" class="btn-ghost active" aria-pressed="true" title="Grid view" aria-label="Grid view">
                   <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4.5 4.5h6v6h-6zM13.5 4.5h6v6h-6zM4.5 13.5h6v6h-6zM13.5 13.5h6v6h-6z"/></svg>
@@ -185,6 +197,20 @@ addEventListener("load", () => setTimeout(() => {
             </span>
           </div>
           <div class="chips" id="meta-chips"></div>
+          <div id="bulk-bar" hidden>
+            <span id="bulk-count">0 selected</span>
+            <select id="bulk-status" aria-label="Bulk reading status">
+              <option value="">Set status…</option>
+              <option value="want">Want to read</option>
+              <option value="reading">Reading</option>
+              <option value="read">Read</option>
+              <option value="dnf">Did not finish</option>
+              <option value="__clear__">Clear status</option>
+            </select>
+            <button class="btn-ghost" id="bulk-col" type="button">Add to collection…</button>
+            <button class="btn-danger" id="bulk-del" type="button">Remove</button>
+            <button class="btn-ghost" id="bulk-done" type="button">Done</button>
+          </div>
           <div class="grid" id="grid"></div>
           <div id="series-groups" hidden></div>
           <div class="empty" id="shelf-empty" hidden></div>
@@ -192,12 +218,13 @@ addEventListener("load", () => setTimeout(() => {
 
         <div id="admin-view" hidden>
           <div class="admin-tabs" role="tablist">
-            <button class="btn-ghost admin-tab active" data-tab="devices" type="button">Kindle devices</button>
-            <button class="btn-ghost admin-tab" data-tab="api" type="button">API</button>
-            <button class="btn-ghost admin-tab" data-tab="sso" type="button" hidden>Single Sign-On</button>
-            <button class="btn-ghost admin-tab" data-tab="users" type="button" hidden>Users</button>
-            <button class="btn-ghost admin-tab" data-tab="settings" type="button" hidden>App settings</button>
-            <button class="btn-ghost admin-tab" data-tab="zlib" type="button" hidden>Z-Library</button>
+            <button class="btn-ghost admin-tab active" data-tab="devices" role="tab" aria-selected="true" type="button">Kindle devices</button>
+            <button class="btn-ghost admin-tab" data-tab="account" role="tab" aria-selected="false" type="button">Account</button>
+            <button class="btn-ghost admin-tab" data-tab="api" role="tab" aria-selected="false" type="button">API</button>
+            <button class="btn-ghost admin-tab" data-tab="sso" role="tab" aria-selected="false" type="button" hidden>Single Sign-On</button>
+            <button class="btn-ghost admin-tab" data-tab="users" role="tab" aria-selected="false" type="button" hidden>Users</button>
+            <button class="btn-ghost admin-tab" data-tab="settings" role="tab" aria-selected="false" type="button" hidden>App settings</button>
+            <button class="btn-ghost admin-tab" data-tab="zlib" role="tab" aria-selected="false" type="button" hidden>Z-Library</button>
           </div>
           <div class="error-line" id="admin-error" role="alert"></div>
 
@@ -210,6 +237,20 @@ addEventListener("load", () => setTimeout(() => {
             <div id="device-list" class="admin-table"></div>
             <p class="result-sub" id="smtp-hint" hidden>Sending is disabled until the admin configures the SMTP gateway (App settings → Send to Kindle).</p>
             <p class="result-sub">Devices are yours alone. Add the server's sender email to your Amazon account's "Approved Personal Document E-mail List" — find it in App settings if you're an admin, or ask the admin for it.</p>
+          </section>
+
+          <section id="admin-account" hidden>
+            <h3>Password</h3>
+            <p class="result-sub">Changing your password signs out all other sessions while keeping this browser active.</p>
+            <form id="password-form" class="admin-stack">
+              <label id="pw-current-wrap">Current password <input type="password" id="pw-current" autocomplete="current-password"></label>
+              <label>New password <input type="password" id="pw-new" minlength="6" autocomplete="new-password" required></label>
+              <label>Confirm new password <input type="password" id="pw-confirm" minlength="6" autocomplete="new-password" required></label>
+              <div class="admin-row">
+                <button class="btn-primary" type="submit">Update password</button>
+                <button class="btn-ghost" id="logout-all-btn" type="button">Sign out everywhere</button>
+              </div>
+            </form>
           </section>
 
           <section id="admin-users">
@@ -278,6 +319,7 @@ addEventListener("load", () => setTimeout(() => {
               <input type="text" id="set-oidc-allowed-group" placeholder="allowed group(s), comma-separated (optional)">
               <input type="text" id="set-oidc-admin-group" placeholder="admin group name (optional)">
               <label class="check-row"><input type="checkbox" id="set-oidc-disable-local"> disable local password login</label>
+              <label class="check-row"><input type="checkbox" id="set-ingest-enabled"> watch data/ingest folder for automatic imports</label>
               <div class="secret-row">
                 <button type="button" class="btn-ghost" id="oidc-test-btn">Test connection</button>
                 <span class="result-sub" id="oidc-test-result"></span>
@@ -285,6 +327,18 @@ addEventListener("load", () => setTimeout(() => {
               <p class="result-sub">To use SSO with an existing local account (such as <code>admin</code>), link it under <em>Settings → Single Sign-On</em> before signing in via SSO.</p>
               <button class="btn-primary" id="settings-save" type="submit">Save settings</button>
             </form>
+            <div class="admin-maintenance">
+              <h3>Maintenance &amp; Audit</h3>
+              <p class="result-sub">Download a consistent SQLite snapshot (<code>VACUUM INTO</code>), scan or clean orphaned files, and inspect recent administrative actions.</p>
+              <div class="au-actions">
+                <a class="btn-ghost" id="admin-backup-btn" href="/api/admin/backup" download>Download DB backup</a>
+                <button class="btn-ghost" id="admin-gc-scan" type="button">Scan orphans</button>
+                <button class="btn-danger" id="admin-gc-run" type="button">Clean orphans</button>
+              </div>
+              <div class="result-sub" id="admin-gc-result" aria-live="polite"></div>
+              <h4>Recent audit log</h4>
+              <div id="admin-audit-list" class="admin-table"></div>
+            </div>
           </section>
 
           <section id="admin-sso" hidden>
@@ -375,7 +429,7 @@ addEventListener("load", () => setTimeout(() => {
     <input type="text" id="share-user" placeholder="username" required>
     <div class="error-line" id="share-error"></div>
     <div style="display:flex; gap:8px; justify-content:flex-end">
-      <button class="btn-ghost" type="button" onclick="this.closest('dialog').close('cancel')">Cancel</button>
+      <button class="btn-ghost" type="button" data-close-dialog="cancel">Cancel</button>
       <button class="btn-primary" type="submit">Share</button>
     </div>
   </form>
@@ -398,7 +452,7 @@ addEventListener("load", () => setTimeout(() => {
     <input type="text" id="prompt-input" autocomplete="off">
     <div class="error-line" id="prompt-error" role="alert"></div>
     <div style="display:flex; gap:8px; justify-content:flex-end">
-      <button class="btn-ghost" type="button" onclick="this.closest('dialog').close('cancel')">Cancel</button>
+      <button class="btn-ghost" type="button" data-close-dialog="cancel">Cancel</button>
       <button class="btn-primary" value="ok" id="prompt-ok" type="submit">OK</button>
     </div>
   </form>
@@ -446,9 +500,60 @@ addEventListener("load", () => setTimeout(() => {
   <div class="empty" id="downloads-empty" hidden>Nothing queued.<small>Use the Book Store, then "Get later" on a result.</small></div>
 </dialog>
 
+<dialog id="shelf-detail-dialog">
+  <button class="btn-ghost detail-close" id="sd-close" type="button" aria-label="Close">✕</button>
+  <div class="detail-head">
+    <div class="detail-cover" id="sd-cover-box"><img id="sd-cover" alt=""></div>
+    <div class="detail-info">
+      <h2 id="sd-title" class="detail-title"></h2>
+      <div id="sd-authors" class="detail-authors"></div>
+      <div id="sd-facts" class="result-sub"></div>
+      <div class="sd-controls">
+        <button class="btn-primary" id="sd-read" type="button">Read</button>
+        <select id="sd-status" aria-label="Reading status">
+          <option value="">No status</option>
+          <option value="want">Want to read</option>
+          <option value="reading">Reading</option>
+          <option value="read">Read</option>
+          <option value="dnf">Did not finish</option>
+        </select>
+        <div class="star-row" id="sd-stars" role="group" aria-label="Rating"></div>
+      </div>
+      <div class="error-line" id="sd-error" role="alert"></div>
+    </div>
+  </div>
+  <p id="sd-desc-ro" class="detail-desc"></p>
+  <section id="sd-edit-sec" hidden>
+    <div class="sd-tools">
+      <button class="btn-ghost" id="sd-remeta" type="button">Re-fetch metadata</button>
+      <button class="btn-ghost" id="sd-recover" type="button">Re-fetch cover</button>
+      <label class="btn-ghost sd-upload-label">Upload cover<input type="file" id="sd-cover-file" class="visually-hidden" accept="image/jpeg,image/png,image/webp,image/gif"></label>
+    </div>
+    <form id="sd-form" class="sd-form">
+      <label>Title <input type="text" id="sd-in-title" required></label>
+      <label>Authors <input type="text" id="sd-in-authors"></label>
+      <div class="sd-grid2">
+        <label>Series <input type="text" id="sd-in-series"></label>
+        <label>Series # <input type="number" step="0.1" id="sd-in-series-index"></label>
+        <label>Categories <input type="text" id="sd-in-categories"></label>
+        <label>Year <input type="number" id="sd-in-year"></label>
+        <label>Language <input type="text" id="sd-in-language"></label>
+        <label>ISBN <input type="text" id="sd-in-isbn"></label>
+      </div>
+      <label>Description <textarea id="sd-in-desc" rows="3"></textarea></label>
+      <div class="sd-form-foot"><button class="btn-primary" type="submit" id="sd-save">Save metadata</button></div>
+    </form>
+  </section>
+  <section id="sd-shares-sec" hidden>
+    <h3>Shared with</h3>
+    <div id="sd-shares-list"></div>
+    <button class="btn-ghost" id="sd-share-add" type="button">Share with user…</button>
+  </section>
+</dialog>
+
 <dialog id="ai-dialog">
   <button class="btn-ghost detail-close" id="ai-close" type="button" aria-label="Close">✕</button>
-  <h2>Ask AI</h2>
+  <div class="ai-head"><h2>Ask AI</h2><button class="btn-ghost" id="ai-clear" type="button">Clear chat</button></div>
   <div id="ai-messages" aria-live="polite"></div>
   <div id="ai-starters" hidden>
     <button class="btn-ghost ai-starter" type="button">Find me recent space operas</button>
@@ -458,6 +563,7 @@ addEventListener("load", () => setTimeout(() => {
   <div class="error-line" id="ai-error" role="alert"></div>
   <form id="ai-form">
     <input type="text" id="ai-input" placeholder="Ask about your library, or find books to queue…" autocomplete="off">
+    <button class="btn-ghost" id="ai-stop" type="button" hidden>Stop</button>
     <button class="btn-primary" id="ai-send" type="submit">Send</button>
   </form>
 </dialog>
@@ -472,8 +578,37 @@ addEventListener("load", () => setTimeout(() => {
   <p class="result-sub">Uploads run one by one; progress shows bottom-right and stays visible after this closes.</p>
 </dialog>
 
-<div id="transfers" aria-live="polite"></div>
+<dialog id="goals-dialog">
+  <form id="goals-form">
+    <button class="btn-ghost detail-close" type="button" data-close-dialog="cancel" aria-label="Close">✕</button>
+    <h2>Reading goals</h2>
+    <p class="result-sub">Set yearly finished-book and daily reading-minute targets (0 disables a goal).</p>
+    <div class="admin-stack">
+      <label>Books this year <input type="number" id="goal-books-year" min="0" max="1000" required></label>
+      <label>Minutes per day <input type="number" id="goal-daily-minutes" min="0" max="1440" required></label>
+    </div>
+    <div class="error-line" id="goals-error" role="alert"></div>
+    <div class="au-actions" style="justify-content:flex-end; margin-top:12px">
+      <button class="btn-ghost" type="button" data-close-dialog="cancel">Cancel</button>
+      <button class="btn-primary" type="submit">Save goals</button>
+    </div>
+  </form>
+</dialog>
 
-<script type="module" src="/app.js?v=32"></script>
+<dialog id="trash-dialog">
+  <button class="btn-ghost detail-close" id="trash-close" type="button" aria-label="Close">✕</button>
+  <div class="ai-head">
+    <h2>Trash</h2>
+    <button class="btn-danger" id="trash-empty-btn" type="button" hidden>Empty trash</button>
+  </div>
+  <p class="result-sub">Books moved to trash are hidden from your shelf and can be restored or deleted permanently.</p>
+  <div id="trash-list" class="admin-table"></div>
+  <div class="empty" id="trash-empty-state" hidden>Trash is empty.</div>
+</dialog>
+
+<div id="transfers" aria-live="polite"></div>
+<div id="toast-region" popover="manual" aria-live="polite" aria-atomic="true"></div>
+
+<script type="module" src="/app.js?v=36"></script>
 </body>
 </html>
