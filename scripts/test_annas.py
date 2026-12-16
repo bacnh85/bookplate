@@ -544,8 +544,9 @@ class MainWiringTests(unittest.TestCase):
         methods = {}
         for r in self.main.app.routes:
             ms = tuple(sorted(getattr(r, "methods", []) or []))
-            if r.path in ("/api/annas/queue", "/api/annas/queue/{job_id}"):
-                methods.setdefault(r.path, set()).update(ms)
+            path = getattr(r, "path", "")
+            if path in ("/api/annas/queue", "/api/annas/queue/{job_id}"):
+                methods.setdefault(path, set()).update(ms)
         self.assertIn("GET", methods["/api/annas/queue"])
         self.assertIn("DELETE", methods["/api/annas/queue/{job_id}"])
 
