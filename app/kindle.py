@@ -1,10 +1,11 @@
-"""Send to Kindle: email the book file to a Kindle address via SMTP.
+"""Email / Send to Kindle: email book files via the admin-configured SMTP gateway.
 
 Amazon's email gateway converts/delivers EPUB+PDF attachments sent from an
 approved sender to the account's @kindle.com address — the same mechanism
 Calibre uses. SMTP transport (host/port/from) is admin-configured; the
-destination addresses are per-user kindle_devices rows.
+destination addresses are per-user kindle_devices rows or user profile emails.
 """
+from contextlib import contextmanager
 import re
 import smtplib
 import ssl
@@ -19,6 +20,17 @@ from . import settings
 MAX_SIZE = 50 * 1024 * 1024  # Amazon's send-to-kindle attachment cap
 SENDEXTS = {"epub", "pdf"}
 _PORTS = {"starttls": 587, "ssl": 465, "none": 25}
+EMAIL_RE = re.compile(r"^[^@\s,;<>]+@[^@\s,;<>]+\.[^@\s,;<>]+$")
+MIME_TYPES: dict[str, tuple[str, str]] = {
+    "epub": ("application", "epub+zip"),
+    "pdf": ("application", "pdf"),
+    "mobi": ("application", "x-mobipocket-ebook"),
+    "azw": ("application", "vnd.amazon.ebook"),
+    "azw3": ("application", "vnd.amazon.ebook"),
+    "prc": ("application", "vnd.amazon.ebook"),
+    "fb2": ("application", "x-fictionbook+xml"),
+    "cbz": ("application", "vnd.comicbook+zip"),
+}
 
 
 class KindleError(Exception):
@@ -27,6 +39,16 @@ class KindleError(Exception):
 
 def smtp_ready() -> bool:
     return bool(settings.get("kindle.smtp_host"))
+
+
+def normalize_email(raw: str) -> str:
+    """Validate and normalize an optional email address; empty string clears."""
+    s = (raw or "").strip()
+    if not s:
+        return ""
+    if len(s) > 254 or "\r" in s or "\n" in s or not EMAIL_RE.match(s):
+        raise ValueError("enter a valid email address")
+    return s.lower()
 
 
 def _ascii_name(title: str, authors: str, ext: str) -> str:
@@ -38,21 +60,11 @@ def _ascii_name(title: str, authors: str, ext: str) -> str:
     return (re.sub(r"\s+", " ", s).strip().strip("-") or "book") + f".{ext}"
 
 
-def send(path: Path, title: str, authors: str, to: str) -> None:
-    # guard here (not just at device-add) so devices saved before the
-    # @kindle.com rule can't relay through the admin's SMTP either
-    to = to.strip()
-    if not re.fullmatch(r"[^@\s,;<>]+@kindle\.com", to, re.I):
-        raise KindleError("device address must end in @kindle.com — re-add it under Settings → Kindle devices")
+def _smtp_config() -> tuple[str, int, str, str, str, str]:
+    """Load and validate server SMTP settings."""
     host = settings.get("kindle.smtp_host")
     if not host:
         raise KindleError("Kindle delivery is not configured (ask the admin to set up SMTP)")
-    ext = path.suffix.lstrip(".").lower()
-    if ext not in SENDEXTS:
-        raise KindleError(f"Kindle accepts only EPUB and PDF (got {ext.upper()}) — "
-                          "download the EPUB version instead")
-    if path.stat().st_size > MAX_SIZE:
-        raise KindleError("file exceeds Amazon's 50 MB email attachment limit")
     sec = settings.get("kindle.smtp_security") or "starttls"
     port_raw = settings.get("kindle.smtp_port")
     try:
@@ -60,28 +72,89 @@ def send(path: Path, title: str, authors: str, to: str) -> None:
     except (ValueError, KeyError):
         raise KindleError(f"bad SMTP port/security: {port_raw!r}/{sec!r}")
     frm = settings.get("kindle.from") or settings.get("kindle.smtp_user") or "bookplate@localhost"
-    # header values must not carry newlines (email.policy raises ValueError ->
-    # unhandled 500); titles come verbatim from EPUB metadata / filenames
-    title, frm, to = (re.sub(r"[\r\n]+", " ", v) for v in (title, frm, to))
-
-    msg = EmailMessage()
-    msg["From"], msg["To"], msg["Subject"] = frm, to, title
-    msg["Date"] = format_datetime(datetime.now(timezone.utc))
-    msg.set_content("Sent from Bookplate.")
-    msg.add_attachment(path.read_bytes(), maintype="application",
-                       subtype="epub+zip" if ext == "epub" else "pdf",
-                       filename=_ascii_name(title, authors, ext))
     user, pw = settings.get("kindle.smtp_user"), settings.get("kindle.smtp_password")
+    return host, port, sec, frm, user, pw
+
+
+@contextmanager
+def open_smtp(cfg: tuple[str, int, str, str, str, str] | None = None):
+    """Open and authenticate a reusable SMTP connection."""
+    import sys
+
+    host, port, sec, _frm, user, pw = cfg or _smtp_config()
     try:
-        # ponytail: synchronous SMTP send; promote to a download_jobs-style
-        # queue only if real-world sends get slow.
         ctx = ssl.create_default_context()
-        with (smtplib.SMTP_SSL(host, port, timeout=20, context=ctx) if sec == "ssl"
-              else smtplib.SMTP(host, port, timeout=20)) as s:
+        cm = (smtplib.SMTP_SSL(host, port, timeout=20, context=ctx) if sec == "ssl"
+              else smtplib.SMTP(host, port, timeout=20))
+        s = cm.__enter__()
+    except (smtplib.SMTPException, OSError) as e:
+        raise KindleError(f"SMTP: {e}")
+    exc_info = (None, None, None)
+    try:
+        try:
             if sec == "starttls":
                 s.starttls(context=ctx)
             if user and pw:
                 s.login(user, pw)
+        except (smtplib.SMTPException, OSError) as e:
+            raise KindleError(f"SMTP: {e}")
+        try:
+            yield s
+        except BaseException:
+            exc_info = sys.exc_info()
+            raise
+    finally:
+        try:
+            cm.__exit__(*exc_info)
+        except (smtplib.SMTPException, OSError):
+            pass
+
+
+def build_book_message(
+    data: bytes,
+    filename: str,
+    ext: str,
+    frm: str,
+    to: str,
+    subject: str,
+    body: str = "Sent from Bookplate.",
+) -> EmailMessage:
+    """Construct a single-recipient EmailMessage with a book attachment."""
+    # header values must not carry newlines (email.policy raises ValueError ->
+    # unhandled 500); titles come verbatim from EPUB metadata / filenames
+    clean_frm, clean_to, clean_subj = (re.sub(r"[\r\n]+", " ", v) for v in (frm, to, subject))
+    maintype, subtype = MIME_TYPES.get(ext.lower().lstrip("."), ("application", "octet-stream"))
+    msg = EmailMessage()
+    msg["From"], msg["To"], msg["Subject"] = clean_frm, clean_to, clean_subj or "Bookplate"
+    msg["Date"] = format_datetime(datetime.now(timezone.utc))
+    msg.set_content(body or "Sent from Bookplate.")
+    msg.add_attachment(data, maintype=maintype, subtype=subtype, filename=filename)
+    return msg
+
+
+def send(path: Path, title: str, authors: str, to: str) -> None:
+    # guard here (not just at device-add) so devices saved before the
+    # @kindle.com rule can't relay through the admin's SMTP either
+    to = to.strip()
+    if not re.fullmatch(r"[^@\s,;<>]+@kindle\.com", to, re.I):
+        raise KindleError("device address must end in @kindle.com — re-add it under Settings → Kindle devices")
+    cfg = _smtp_config()
+    ext = path.suffix.lstrip(".").lower()
+    if ext not in SENDEXTS:
+        raise KindleError(f"Kindle accepts only EPUB and PDF (got {ext.upper()}) — "
+                          "download the EPUB version instead")
+    if path.stat().st_size > MAX_SIZE:
+        raise KindleError("file exceeds Amazon's 50 MB email attachment limit")
+    msg = build_book_message(
+        path.read_bytes(),
+        _ascii_name(title, authors, ext),
+        ext,
+        cfg[3],
+        to,
+        title,
+    )
+    with open_smtp(cfg) as s:
+        try:
             s.send_message(msg)
-    except (smtplib.SMTPException, OSError) as e:
-        raise KindleError(f"SMTP: {e}")
+        except (smtplib.SMTPException, OSError) as e:
+            raise KindleError(f"SMTP: {e}")

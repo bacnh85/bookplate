@@ -11,6 +11,7 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS users(
   id INTEGER PRIMARY KEY,
   username TEXT UNIQUE NOT NULL COLLATE NOCASE,
+  email TEXT NOT NULL DEFAULT '',
   password_hash TEXT NOT NULL,
   role TEXT NOT NULL DEFAULT 'user',
   status TEXT NOT NULL DEFAULT 'active',
@@ -212,6 +213,36 @@ CREATE TABLE IF NOT EXISTS reading_goals(
   daily_minutes INTEGER NOT NULL DEFAULT 0,
   updated_at TEXT DEFAULT (datetime('now'))
 );
+CREATE TABLE IF NOT EXISTS email_broadcasts(
+  id INTEGER PRIMARY KEY,
+  book_id INTEGER REFERENCES books(id) ON DELETE SET NULL,
+  book_title TEXT NOT NULL DEFAULT '',
+  book_ext TEXT NOT NULL DEFAULT '',
+  actor_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  actor_name TEXT NOT NULL DEFAULT '',
+  target TEXT NOT NULL DEFAULT 'email',
+  subject TEXT NOT NULL DEFAULT '',
+  message TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'queued',
+  total_count INTEGER NOT NULL DEFAULT 0,
+  sent_count INTEGER NOT NULL DEFAULT 0,
+  failed_count INTEGER NOT NULL DEFAULT 0,
+  skipped_users INTEGER NOT NULL DEFAULT 0,
+  error TEXT NOT NULL DEFAULT '',
+  created_at TEXT DEFAULT (datetime('now')),
+  finished_at TEXT
+);
+CREATE TABLE IF NOT EXISTS email_broadcast_recipients(
+  id INTEGER PRIMARY KEY,
+  broadcast_id INTEGER NOT NULL REFERENCES email_broadcasts(id) ON DELETE CASCADE,
+  user_id INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  username TEXT NOT NULL DEFAULT '',
+  email TEXT NOT NULL,
+  channel TEXT NOT NULL DEFAULT 'email',
+  status TEXT NOT NULL DEFAULT 'pending',
+  error TEXT NOT NULL DEFAULT '',
+  sent_at TEXT
+);
 CREATE VIRTUAL TABLE IF NOT EXISTS books_fts USING fts5(
   title, authors, categories, isbn, series, description, content='books', content_rowid='id'
 );
@@ -248,6 +279,8 @@ CREATE INDEX IF NOT EXISTS idx_download_jobs_status_next ON download_jobs(status
 CREATE INDEX IF NOT EXISTS idx_audit_log_ts ON audit_log(ts DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_books_md5 ON books(md5);
 CREATE INDEX IF NOT EXISTS idx_user_books_deleted ON user_books(user_id, deleted_at);
+CREATE INDEX IF NOT EXISTS idx_email_broadcasts_created ON email_broadcasts(created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_email_broadcast_recipients_bid ON email_broadcast_recipients(broadcast_id, id);
 """
 
 
@@ -289,6 +322,8 @@ def init() -> None:
         if "email" in ucols and "username" not in ucols:
             c.execute("ALTER TABLE users RENAME COLUMN email TO username")
             ucols = {r["name"] for r in c.execute("PRAGMA table_info(users)")}
+        if "email" not in ucols:
+            c.execute("ALTER TABLE users ADD COLUMN email TEXT NOT NULL DEFAULT ''")
         if "role" not in ucols:
             c.execute("ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'user'")
         if "status" not in ucols:

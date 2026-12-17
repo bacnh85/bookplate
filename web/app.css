@@ -789,3 +789,20 @@ body[data-theme="night"] {
 .admin-maintenance { margin-top: 24px; padding-top: 16px; border-top: 1px solid var(--line); }
 .admin-maintenance h3 { margin: 0 0 6px; font-size: var(--fs-base); }
 .admin-maintenance h4 { margin: 14px 0 8px; font-size: var(--fs-sm); color: var(--ink-soft); }
+
+#broadcast-dialog { width: min(600px, 95vw); max-height: 88vh; overflow-y: auto; }
+#broadcast-dialog h2 { font-family: var(--font-display); padding-right: 40px; }
+#bc-form textarea {
+  font: inherit; color: var(--ink); background: var(--card);
+  border: 1px solid var(--line); border-radius: var(--r-sm); padding: 8px 10px; resize: vertical;
+}
+#bc-preview-details { font-size: var(--fs-sm); color: var(--ink-soft); }
+#bc-preview-details summary { cursor: pointer; padding: 2px 0; }
+.bc-list {
+  max-height: 180px; overflow-y: auto; margin-top: 6px;
+  border: 1px solid var(--line); border-radius: var(--r-sm); padding: 6px 10px;
+  background: var(--paper); display: flex; flex-direction: column; gap: 4px;
+}
+.bc-track { margin: 8px 0 12px; }
+#bc-results { max-height: 240px; overflow-y: auto; }
+.badge-ok { border-color: var(--ink); color: var(--ink); }

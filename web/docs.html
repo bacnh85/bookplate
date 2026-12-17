@@ -44,9 +44,10 @@ curl -H "Authorization: Bearer bp_YOUR_TOKEN" \
   <table>
     <thead><tr><th>Method</th><th>Path</th><th>Purpose</th></tr></thead>
     <tbody>
-      <tr><td><code>POST</code></td><td><code>/api/auth/register</code></td><td><code>{username, password}</code> — lands as <em>pending</em> until an admin approves</td></tr>
+      <tr><td><code>POST</code></td><td><code>/api/auth/register</code></td><td><code>{username, password, email?}</code> — lands as <em>pending</em> until an admin approves</td></tr>
       <tr><td><code>POST</code></td><td><code>/api/auth/login</code></td><td><code>{username, password}</code> → <code>{token}</code> + session cookie</td></tr>
-      <tr><td><code>GET</code></td><td><code>/api/me</code></td><td>your profile, Kindle devices, which sources are configured</td></tr>
+      <tr><td><code>GET</code></td><td><code>/api/me</code></td><td>your profile (including email), Kindle devices, which sources are configured</td></tr>
+      <tr><td><code>PUT</code></td><td><code>/api/me/email</code></td><td><code>{email}</code> — set, update, or clear your optional email address</td></tr>
       <tr><td><code>GET</code></td><td><code>/api/tokens</code></td><td>list your API tokens (no secrets)</td></tr>
       <tr><td><code>POST</code></td><td><code>/api/tokens</code></td><td><code>{label}</code> → <code>{token}</code> — shown once, store it now</td></tr>
       <tr><td><code>DELETE</code></td><td><code>/api/tokens/{id}</code></td><td>revoke a token</td></tr>
@@ -129,8 +130,12 @@ curl -H "Authorization: Bearer bp_YOUR_TOKEN" \
   <table>
     <thead><tr><th>Method</th><th>Path</th><th>Purpose</th></tr></thead>
     <tbody>
-      <tr><td><code>GET</code></td><td><code>/api/admin/users</code></td><td>all accounts</td></tr>
-      <tr><td><code>POST</code></td><td><code>/api/admin/users</code></td><td><code>{username, password, role}</code></td></tr>
+      <tr><td><code>GET</code></td><td><code>/api/admin/users</code></td><td>all accounts (with email and Kindle device count)</td></tr>
+      <tr><td><code>POST</code></td><td><code>/api/admin/users</code></td><td><code>{username, password, role, email?}</code></td></tr>
+      <tr><td><code>PUT</code></td><td><code>/api/admin/users/{uid}/email</code></td><td><code>{email}</code> — set or clear a user's email address</td></tr>
+      <tr><td><code>GET</code></td><td><code>/api/admin/books/{id}/broadcast/preview?target=</code></td><td>preview eligible recipients (<code>email</code>, <code>kindle</code>, or <code>both</code>) and skipped active users</td></tr>
+      <tr><td><code>POST</code></td><td><code>/api/admin/books/{id}/broadcast</code></td><td><code>{target, subject?, message?}</code> — queue background email broadcast to all active recipients</td></tr>
+      <tr><td><code>GET</code></td><td><code>/api/admin/broadcasts</code> · <code>/{bid}</code></td><td>list recent email broadcasts and inspect per-recipient delivery results</td></tr>
       <tr><td><code>POST</code></td><td><code>/api/admin/users/{uid}/approve</code> · <code>/enable</code> · <code>/disable</code></td><td>account state</td></tr>
       <tr><td><code>POST</code></td><td><code>/api/admin/users/{uid}/set-role</code></td><td><code>{role}</code> — last active admin is protected (409)</td></tr>
       <tr><td><code>POST</code></td><td><code>/api/admin/users/{uid}/reset-password</code></td><td><code>{password}</code></td></tr>
@@ -350,9 +355,17 @@ docker compose up -d
   <h4>Users &amp; registration</h4>
   <p>Registration defaults to <strong>approval required</strong>: new signups land as
   <em>pending</em>, can't sign in, and wait in <em>Admin → Users</em>. There you can
-  approve, enable/disable, change roles, and reset passwords. The last active admin can't
+  approve, enable/disable, change roles, edit emails, and reset passwords. The last active admin can't
   be demoted or disabled. In <em>App settings</em> you can switch registration to
   <strong>closed</strong>.</p>
+
+  <h4>Email broadcast</h4>
+  <p>Once the server-wide SMTP gateway is configured under <em>Admin → App settings</em>,
+  admins can send any library book to all active users at once via the book's
+  <code>⋯</code> menu (<em>Email to all users…</em>) or details modal. Choose between
+  <strong>Registered user emails</strong>, <strong>Kindle devices</strong> (EPUB/PDF only),
+  or <strong>Both</strong>; users without a matching address are skipped, and delivery runs
+  in the background with a per-recipient report.</p>
 
   <h4>App settings</h4>
   <ul>

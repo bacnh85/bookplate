@@ -18,7 +18,7 @@ from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Resp
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import db, ingest_watch, metadata, oidc, opds, services, settings, ai
+from . import ai, broadcast, db, ingest_watch, metadata, oidc, opds, services, settings
 from .annas_client import AnnasConfigError, AnnasUnavailable, annas
 from .auth import (
     AdminDep,
@@ -35,8 +35,9 @@ from .auth import (
     session_user,
     verify_password,
 )
-from .kindle import KindleError, smtp_ready, send as kindle_send
+from .kindle import EMAIL_RE, KindleError, normalize_email, smtp_ready, send as kindle_send
 from .storage import book_path, cover_path, ensure_linearized, file_hashes, linearized_path, sha256_file, store_file, write_bytes_atomic
+from .routers import broadcast as broadcast_router
 from .routers import goals as goals_router
 from .routers import koreader as koreader_router
 from .routers import opds as opds_router
@@ -65,16 +66,21 @@ async def lifespan(_app: FastAPI):
     with db.conn() as con:  # resume jobs a previous process left mid-flight
         con.execute("UPDATE download_jobs SET status='queued', next_attempt_at=NULL "
                     "WHERE status IN ('downloading','processing')")
+    broadcast.recover_interrupted_broadcasts()
     worker = asyncio.create_task(download_worker())
     poller = asyncio.create_task(_quota_poller())
     watcher = asyncio.create_task(ingest_watch.ingest_watcher(_ingest))
+    bc_worker = asyncio.create_task(broadcast.broadcast_worker())
     # the mounted MCP app's session manager needs its lifespan run explicitly —
     # FastAPI only runs the root app's lifespan, not mounted sub-apps'
     async with mcp.session_manager.run():
         yield
+    bc_worker.cancel()
     watcher.cancel()
     poller.cancel()
     worker.cancel()
+    with suppress(asyncio.CancelledError):
+        await bc_worker
     with suppress(asyncio.CancelledError):
         await watcher
     with suppress(asyncio.CancelledError):
@@ -111,6 +117,14 @@ app.router.routes.append(Route("/mcp", _McpExact(), methods=["GET", "POST", "DEL
 class Credentials(BaseModel):
     username: str
     password: str
+    email: str = ""
+
+
+def _parse_optional_email(raw: str) -> str:
+    try:
+        return normalize_email(raw)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
 
 
 def _index_script_hashes() -> str:
@@ -197,11 +211,12 @@ def register(c: Credentials, request: Request = None):
         raise HTTPException(400, "username and password (>=6 chars) required")
     if settings.get("registration", "approval") == "closed":
         raise HTTPException(403, "registration is closed")
+    email = _parse_optional_email(c.email)
     with db.conn() as con:
         try:
             con.execute(
-                "INSERT INTO users(username, password_hash, role, status) VALUES(?,?,?,?)",
-                (u, hash_password(c.password), "user", "pending"))
+                "INSERT INTO users(username, email, password_hash, role, status) VALUES(?,?,?,?,?)",
+                (u, email, hash_password(c.password), "user", "pending"))
         except sqlite3.IntegrityError:
             raise HTTPException(409, "username already registered")
     return {"status": "pending"}  # an admin approves before first login
@@ -420,11 +435,13 @@ def me(user=UserDep):
             con.execute("SELECT 1 FROM oidc_identities WHERE user_id=? LIMIT 1", (user["id"],)).fetchone()
         )
     return {"id": user["id"], "username": user["username"],
+            "email": user["email"] if "email" in user.keys() else "",
             "role": user["role"], "status": user["status"],
             "has_password": has_password(user),
             "oidc_linked": oidc_linked,
             "oidc_enabled": oidc.configured(),
             "oidc_name": oidc.display_name(),
+            "smtp_ready": smtp_ready(),
             "kindle": bool(smtp_ready() and devices), "devices": devices,
             "sources": {"zlib": zlib_accounts.configured(),
                         "annas": bool(settings.get("annas.secret_key")),
@@ -433,9 +450,20 @@ def me(user=UserDep):
                         "ai": ai.ai_enabled()}}
 
 
-# ---------- kindle devices (per-user) ----------
+class EmailReq(BaseModel):
+    email: str = ""
 
-EMAIL_RE = re.compile(r"^[^@\s,;<>]+@[^@\s,;<>]+\.[^@\s,;<>]+$")
+
+@app.put("/api/me/email")
+def update_my_email(req: EmailReq, user=UserDep):
+    email = _parse_optional_email(req.email)
+    with db.conn() as con:
+        con.execute("UPDATE users SET email=? WHERE id=?", (email, user["id"]))
+    services.log_audit(user, "user.email.update", f"user:{user['id']}", "set" if email else "cleared")
+    return {"ok": True, "email": email}
+
+
+# ---------- kindle devices (per-user) ----------
 
 
 def _devices(user_id: int) -> list[dict]:
@@ -1894,6 +1922,7 @@ class AdminUserReq(BaseModel):
     username: str
     password: str
     role: str = "user"
+    email: str = ""
 
 
 class SetRoleReq(BaseModel):
@@ -1914,13 +1943,15 @@ def _active_admin_others(con, uid: int) -> int:
 def admin_users(admin=AdminDep):
     with db.conn() as con:
         rows = con.execute(
-            """SELECT u.id, u.username, u.password_hash, u.role, u.status, u.created_at,
+            """SELECT u.id, u.username, u.email, u.password_hash, u.role, u.status, u.created_at,
                (SELECT COUNT(*) FROM user_books ub WHERE ub.user_id=u.id AND ub.deleted_at IS NULL) AS books,
+               (SELECT COUNT(*) FROM kindle_devices kd WHERE kd.user_id=u.id) AS kindle_count,
                EXISTS(SELECT 1 FROM oidc_identities oi WHERE oi.user_id=u.id) AS sso_linked
                FROM users u ORDER BY u.id""").fetchall()
     out = []
     for r in rows:
         d = dict(r)
+        d["email"] = d.get("email") or ""
         d["has_password"] = has_password(r)
         d["sso_linked"] = bool(d["sso_linked"])
         d.pop("password_hash", None)
@@ -1935,17 +1966,29 @@ def admin_create_user(req: AdminUserReq, admin=AdminDep):
         raise HTTPException(400, "username and password (>=6 chars) required")
     if req.role not in ("user", "admin"):
         raise HTTPException(400, "role must be user or admin")
+    email = _parse_optional_email(req.email)
     with db.conn() as con:
         try:
             cur = con.execute(
-                "INSERT INTO users(username, password_hash, role, status) VALUES(?,?,?,'active')",
-                (u, hash_password(req.password), req.role))
+                "INSERT INTO users(username, email, password_hash, role, status) VALUES(?,?,?,?,'active')",
+                (u, email, hash_password(req.password), req.role))
         except sqlite3.IntegrityError:
             raise HTTPException(409, "username already registered")
-        row = con.execute("SELECT id, username, role, status FROM users WHERE id=?",
+        row = con.execute("SELECT id, username, email, role, status FROM users WHERE id=?",
                           (cur.lastrowid,)).fetchone()
     services.log_audit(admin, "admin.user.create", u, f"role={req.role}")
     return dict(row)
+
+
+@app.put("/api/admin/users/{uid}/email")
+def admin_set_user_email(uid: int, req: EmailReq, admin=AdminDep):
+    email = _parse_optional_email(req.email)
+    with db.conn() as con:
+        cur = con.execute("UPDATE users SET email=? WHERE id=?", (email, uid))
+        if cur.rowcount == 0:
+            _raise404()
+    services.log_audit(admin, "admin.user.email", f"user:{uid}", "set" if email else "cleared")
+    return {"ok": True, "email": email}
 
 
 def _set_status(uid: int, status: str, actor: dict | None = None):
@@ -2518,6 +2561,7 @@ async def download_worker():
 
 # ---------- Phase 4 routers (ops, OPDS 1.2/2.0, KOReader sync, reading goals) ----------
 
+app.include_router(broadcast_router.router)
 app.include_router(ops_router.router)
 app.include_router(opds_router.router)
 app.include_router(koreader_router.router)

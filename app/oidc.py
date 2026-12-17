@@ -14,6 +14,7 @@ from fastapi import Request
 
 from . import settings
 from .auth import NO_PASSWORD_HASH
+from .kindle import normalize_email
 
 ALLOWED_ALGS = ("RS256", "RS384", "RS512", "ES256", "ES384", "ES512", "EdDSA")
 _CACHE_TTL = 3600
@@ -389,6 +390,22 @@ def merge_claims(id_claims: dict, userinfo: dict) -> dict:
     return merged
 
 
+def _safe_email(raw: str) -> str:
+    try:
+        return normalize_email(raw)
+    except ValueError:
+        return ""
+
+
+def _backfill_email(con: sqlite3.Connection, row: sqlite3.Row, email: str) -> sqlite3.Row:
+    """Populate users.email from OIDC only when currently blank."""
+    safe = _safe_email(email)
+    if safe and not (row["email"] if "email" in row.keys() else ""):
+        con.execute("UPDATE users SET email=? WHERE id=? AND email=''", (safe, row["id"]))
+        return con.execute("SELECT * FROM users WHERE id=?", (row["id"],)).fetchone()
+    return row
+
+
 def _check_user_status(row: sqlite3.Row) -> None:
     if row["status"] == "pending":
         raise OidcPendingError("account awaiting admin approval")
@@ -451,12 +468,12 @@ def resolve_user(
                 raise OidcError("this SSO account is already linked to another Bookplate user — ask an admin to unlink it in Admin → Users")
             if email and existing["email"] != email:
                 con.execute("UPDATE oidc_identities SET email=? WHERE id=?", (email, existing["id"]))
-            return target
+            return _backfill_email(con, target, email)
         con.execute(
             "INSERT INTO oidc_identities(user_id, issuer, sub, email) VALUES(?,?,?,?)",
             (link_user_id, issuer, sub, email),
         )
-        return target
+        return _backfill_email(con, target, email)
 
     # 1. Existing linked identity
     ident = con.execute(
@@ -470,6 +487,7 @@ def resolve_user(
         if email and ident["email"] != email:
             con.execute("UPDATE oidc_identities SET email=? WHERE id=?", (email, ident["id"]))
         _check_user_status(row)
+        row = _backfill_email(con, row, email)
         return _sync_role(con, row, admin_group, in_admin_group)
 
     # 2. Optional auto-link for pre-existing local accounts
@@ -493,6 +511,7 @@ def resolve_user(
                 "INSERT INTO oidc_identities(user_id, issuer, sub, email) VALUES(?,?,?,?)",
                 (matched["id"], issuer, sub, email),
             )
+            matched = _backfill_email(con, matched, email)
             return _sync_role(con, matched, admin_group, in_admin_group)
 
     # 3. Provisioning new user
@@ -510,8 +529,8 @@ def resolve_user(
     role = "admin" if in_admin_group else "user"
     try:
         cur = con.execute(
-            "INSERT INTO users(username, password_hash, role, status) VALUES(?,?,?,?)",
-            (candidate, NO_PASSWORD_HASH, role, status),
+            "INSERT INTO users(username, email, password_hash, role, status) VALUES(?,?,?,?,?)",
+            (candidate, _safe_email(email), NO_PASSWORD_HASH, role, status),
         )
     except sqlite3.IntegrityError as e:
         raise OidcError(

@@ -87,6 +87,7 @@ let docsTab = "api", docsLoaded = false;
 let zhPage = 1, zhTotal = 1;
 let me_sources = { zlib: false, annas: false, zlib_domain: "", annas_base: "" };
 let me_devices = [], me_role = "";
+let me_email = "", me_smtp_ready = false;
 let me_has_password = true, me_oidc_linked = false, me_oidc_enabled = false, me_oidc_name = "Pocket ID";
 
 /* ---------- transfer stack (upload progress) ---------- */
@@ -121,6 +122,8 @@ async function loadAuthConfig() {
 }
 $("#auth-toggle").onclick = () => {
   registerMode = !registerMode;
+  $("#auth-email").hidden = !registerMode;
+  if (!registerMode) $("#auth-email").value = "";
   $("#auth-submit").textContent = registerMode ? "Create account" : "Sign in";
   $("#auth-toggle").textContent = registerMode ? "Have an account? Sign in" : "New here? Create an account";
 };
@@ -132,11 +135,14 @@ $("#auth-form").onsubmit = async (e) => {
   $("#auth-submit").disabled = true;
   try {
     const fn = registerMode ? "/api/auth/register" : "/api/auth/login";
+    const payload = { username: $("#auth-user").value, password: $("#auth-pass").value };
+    if (registerMode) payload.email = $("#auth-email").value.trim();
     const res = await api(fn, {
       method: "POST",
-      json: { username: $("#auth-user").value, password: $("#auth-pass").value },
+      json: payload,
     });
     if (res.status === "pending") {  // registered, awaiting approval — no token yet
+      $("#auth-email").value = "";
       $("#auth-ok").hidden = false;
       $("#auth-submit").disabled = false;  // else the form locks until a reload
       return;
@@ -588,6 +594,8 @@ function bookMenuItems(b) {
   ];
   if (me_kindle && ["epub", "pdf"].includes(b.ext))
     items.push({ label: "Send to Kindle…", fn: () => sendToKindle(null, b) });
+  if (me_role === "admin")
+    items.push({ label: "Email to all users…", fn: () => openBroadcastDialog(b) });
   if (b.own) items.push({ label: "Share…", fn: () => shareBook(b) });
   for (const [key, label] of Object.entries(STATUS_NAMES))
     if (b.status !== key) items.push({ label: `Mark as ${label}`, fn: () => setStatus(b, key) });
@@ -783,6 +791,180 @@ function renderKindleDialog(b) {
   $("#kindle-dialog").showModal();
 }
 $("#kindle-close").onclick = () => $("#kindle-dialog").close();
+
+/* ---------- admin email broadcast ---------- */
+let bcBook = null, bcPollTimer = null, bcSeq = 0;
+function stopBroadcastPoll() {
+  if (bcPollTimer) { clearTimeout(bcPollTimer); bcPollTimer = null; }
+}
+$("#bc-close").onclick = () => $("#broadcast-dialog").close();
+$("#broadcast-dialog").addEventListener("close", stopBroadcastPoll);
+
+async function loadBroadcastPreview(bookId, target) {
+  const seq = ++bcSeq;
+  $("#bc-error").textContent = "";
+  $("#bc-notice").hidden = true;
+  $("#bc-preview-summary").textContent = "Checking recipients…";
+  $("#bc-preview-details").hidden = true;
+  $("#bc-send").disabled = true;
+  try {
+    const p = await api(`/api/admin/books/${bookId}/broadcast/preview?target=${encodeURIComponent(target)}`);
+    if (seq !== bcSeq || !$("#broadcast-dialog").open) return;
+    const notes = [];
+    if (!p.smtp_ready) notes.push("SMTP gateway is not configured (Settings → App settings).");
+    if (!p.size_ok) notes.push("File exceeds the 50 MB email attachment limit.");
+    else if (p.size_warn_25mb) notes.push("File exceeds 25 MB — some email providers reject attachments over 25 MB.");
+    if (!p.kindle_format_ok && target === "kindle")
+      notes.push(`Kindle accepts only EPUB and PDF (this file is ${(p.ext || "").toUpperCase()}).`);
+    else if (!p.kindle_format_ok && target === "both")
+      notes.push(`Kindle devices are skipped for ${(p.ext || "").toUpperCase()} files; only user emails will be used.`);
+    if (notes.length) {
+      $("#bc-notice").textContent = notes.join(" ");
+      $("#bc-notice").hidden = false;
+    }
+    $("#bc-preview-summary").textContent =
+      `Will send to ${p.recipient_count} address${p.recipient_count === 1 ? "" : "es"}`
+      + (p.skipped_users ? ` (${p.skipped_users} active user${p.skipped_users === 1 ? "" : "s"} without an address will be skipped)` : "")
+      + ".";
+    const list = $("#bc-preview-list");
+    list.innerHTML = "";
+    if (p.recipients.length || p.skipped.length) {
+      $("#bc-preview-details").hidden = false;
+      for (const r of p.recipients) {
+        const line = document.createElement("div");
+        line.textContent = `${r.username} — ${r.email} (${r.channel})`;
+        list.append(line);
+      }
+      for (const s of p.skipped) {
+        const line = document.createElement("div");
+        line.textContent = `${s.username} — skipped (no matching address)`;
+        list.append(line);
+      }
+    }
+    $("#bc-send").disabled = !p.smtp_ready || !p.size_ok || p.recipient_count === 0
+      || (target === "kindle" && !p.kindle_format_ok);
+  } catch (err) {
+    if (seq !== bcSeq) return;
+    $("#bc-preview-summary").textContent = "";
+    $("#bc-error").textContent = err.message;
+  }
+}
+
+function openBroadcastDialog(b) {
+  stopBroadcastPoll();
+  bcBook = b;
+  $("#bc-form").hidden = false;
+  $("#bc-progress").hidden = true;
+  $("#bc-error").textContent = "";
+  $("#bc-target").value = "email";
+  $("#bc-subject").value = b.title || "";
+  $("#bc-message").value = "Sent from Bookplate.";
+  $("#bc-book-info").textContent = [b.title || "Untitled", b.authors, (b.ext || "").toUpperCase(), b.size ? fmtBytes(b.size) : ""].filter(Boolean).join(" · ");
+  $("#broadcast-dialog").showModal();
+  loadBroadcastPreview(b.id, $("#bc-target").value);
+}
+
+$("#bc-target").onchange = () => {
+  if (bcBook) loadBroadcastPreview(bcBook.id, $("#bc-target").value);
+};
+
+function renderBroadcastReport(job) {
+  const doneCount = (job.sent_count || 0) + (job.failed_count || 0);
+  const total = job.total_count || 0;
+  const pct = total ? Math.round((doneCount / total) * 100) : 0;
+  $("#bc-bar-fill").style.width = `${pct}%`;
+  const parts = [
+    `Status: ${job.status}`,
+    `${job.sent_count || 0}/${total} sent`,
+    job.failed_count ? `${job.failed_count} failed` : "",
+    job.skipped_users ? `${job.skipped_users} skipped` : "",
+    job.error ? job.error : "",
+  ].filter(Boolean);
+  $("#bc-status-line").textContent = parts.join(" · ");
+  const box = $("#bc-results");
+  box.innerHTML = "";
+  for (const r of (job.recipients || [])) {
+    const row = document.createElement("div");
+    row.className = "admin-row";
+    const info = document.createElement("div");
+    info.className = "au-email";
+    const title = document.createElement("div");
+    title.className = "au-title";
+    title.textContent = `${r.username || "user"} · ${r.email}`;
+    info.append(title);
+    if (r.error) {
+      const sub = document.createElement("div");
+      sub.className = "result-sub";
+      sub.textContent = r.error;
+      info.append(sub);
+    }
+    const ch = document.createElement("span");
+    ch.className = "badge";
+    ch.textContent = r.channel;
+    const st = document.createElement("span");
+    st.className = `badge ${r.status === "sent" ? "badge-ok" : r.status === "failed" ? "badge-danger" : "badge-warn"}`;
+    st.textContent = r.status;
+    row.append(info, ch, st);
+    box.append(row);
+  }
+}
+
+async function pollBroadcast(broadcastId) {
+  stopBroadcastPoll();
+  if (!$("#broadcast-dialog").open) return;
+  try {
+    const job = await api(`/api/admin/broadcasts/${broadcastId}`);
+    if (!$("#broadcast-dialog").open) return;
+    $("#bc-book-info").textContent = [job.book_title || "Book", (job.book_ext || "").toUpperCase(), `Target: ${job.target}`].filter(Boolean).join(" · ");
+    renderBroadcastReport(job);
+    if (job.status === "queued" || job.status === "sending") {
+      bcPollTimer = setTimeout(() => pollBroadcast(broadcastId), 1500);
+    } else if (adminTab === "settings") {
+      loadAdminBroadcasts();
+    }
+  } catch (err) {
+    $("#bc-status-line").textContent = err.message;
+  }
+}
+
+function openBroadcastReport(broadcastId) {
+  stopBroadcastPoll();
+  bcBook = null;
+  $("#bc-form").hidden = true;
+  $("#bc-progress").hidden = false;
+  $("#bc-status-line").textContent = "Loading broadcast report…";
+  $("#bc-bar-fill").style.width = "0%";
+  $("#bc-results").innerHTML = "";
+  $("#broadcast-dialog").showModal();
+  pollBroadcast(broadcastId);
+}
+
+$("#bc-form").onsubmit = async (e) => {
+  e.preventDefault();
+  if (!bcBook) return;
+  const btn = $("#bc-send");
+  btn.disabled = true;
+  $("#bc-error").textContent = "";
+  try {
+    const job = await api(`/api/admin/books/${bcBook.id}/broadcast`, {
+      method: "POST",
+      json: {
+        target: $("#bc-target").value,
+        subject: $("#bc-subject").value.trim(),
+        message: $("#bc-message").value.trim(),
+      },
+    });
+    $("#bc-form").hidden = true;
+    $("#bc-progress").hidden = false;
+    $("#bc-results").innerHTML = "";
+    renderBroadcastReport(job);
+    pollBroadcast(job.id);
+    toast("Broadcast queued", "ok");
+  } catch (err) {
+    $("#bc-error").textContent = err.message;
+    btn.disabled = false;
+  }
+};
 
 /* ---------- find (z-library / anna's archive) ---------- */
 /* ---------- navigation ---------- */
@@ -1172,6 +1354,8 @@ function populateSd(b) {
     $("#sd-in-isbn").value = b.isbn || "";
     $("#sd-in-desc").value = b.description || "";
   }
+  const bcBtn = $("#sd-broadcast");
+  if (bcBtn) bcBtn.hidden = me_role !== "admin";
   const canShare = !!b.own;
   $("#sd-shares-sec").hidden = !canShare;
   if (canShare) loadSdShares(b.id);
@@ -1190,6 +1374,7 @@ async function openShelfDetail(b) {
 }
 
 $("#sd-read").onclick = () => { if (sdBook) openReader(sdBook.id); };
+$("#sd-broadcast")?.addEventListener("click", () => { if (sdBook) openBroadcastDialog(sdBook); });
 $("#sd-status").onchange = async (e) => {
   if (!sdBook) return;
   try {
@@ -2153,6 +2338,8 @@ function applyMe(me) {
   document.querySelectorAll('.admin-tab[data-tab="users"],.admin-tab[data-tab="settings"],.admin-tab[data-tab="zlib"]')
     .forEach((b) => { b.hidden = me_role !== "admin"; });
   me_kindle = !!me.kindle;
+  me_email = me.email || "";
+  me_smtp_ready = !!me.smtp_ready;
   me_devices = me.devices || [];
   // devices but no send button => admin SMTP missing; say why instead of a dead-end
   $("#smtp-hint").hidden = !(me_devices.length && !me_kindle);
@@ -2292,6 +2479,7 @@ function setAdminTab(tab, fromHash = false) {
   if (currentView === "admin" && (!fromHash || clamped)) syncHash("admin");
   if (tab === "devices") loadDevices();
   if (tab === "account") {
+    $("#account-email").value = me_email || "";
     $("#pw-current-wrap").hidden = !me_has_password;
     $("#pw-current").required = me_has_password;
   }
@@ -2301,6 +2489,16 @@ function setAdminTab(tab, fromHash = false) {
   if (tab === "api") loadTokens();
   if (tab === "sso") loadUserSso();
 }
+$("#email-form").onsubmit = async (e) => {
+  e.preventDefault();
+  try {
+    const out = await api("/api/me/email", { method: "PUT", json: { email: $("#account-email").value.trim() } });
+    me_email = out.email || "";
+    $("#account-email").value = me_email;
+    adminError("");
+    toast(me_email ? "Email updated" : "Email cleared", "ok");
+  } catch (err) { adminFail(err); }
+};
 $("#password-form").onsubmit = async (e) => {
   e.preventDefault();
   const np = $("#pw-new").value, cp = $("#pw-confirm").value;
@@ -2427,8 +2625,9 @@ async function loadAdminUsers() {
     const row = document.createElement("div");
     row.className = "admin-row";
     row.innerHTML = `
-      <div class="au-email">${esc(u.username)}</div>
+      <div class="au-email">${esc(u.username)} <span class="result-sub">${u.email ? esc(u.email) : "no email"}</span></div>
       <span class="badge">${esc(u.role)}</span>
+      ${u.kindle_count ? `<span class="badge">${u.kindle_count} kindle</span>` : ""}
       ${u.sso_linked ? '<span class="badge">SSO</span>' : ""}
       <span class="badge ${u.status === "active" ? "" : u.status === "disabled" ? "badge-danger" : "badge-warn"}">${esc(u.status)}</span>
       <span class="result-sub">${u.books} books</span>
@@ -2442,6 +2641,13 @@ async function loadAdminUsers() {
       };
       acts.appendChild(b);
     };
+    act("Edit email", async () => {
+      const em = await promptDialog(`Email for ${u.username} (blank to clear)`, u.email || "");
+      if (em !== null) {
+        await api(`/api/admin/users/${u.id}/email`, { method: "PUT", json: { email: em } });
+        if (u.id === me_id) refreshMe();
+      }
+    });
     if (u.status === "pending") act("Approve", () => api(`/api/admin/users/${u.id}/approve`, { method: "POST" }));
     if (u.status === "disabled") act("Enable", () => api(`/api/admin/users/${u.id}/enable`, { method: "POST" }));
     if (u.status === "active" && u.id !== me_id) {
@@ -2472,8 +2678,8 @@ $("#admin-user-form").onsubmit = async (e) => {
   e.preventDefault();
   try {
     await api("/api/admin/users", { method: "POST", json: {
-      username: $("#nu-user").value, password: $("#nu-pass").value, role: $("#nu-role").value } });
-    $("#nu-user").value = ""; $("#nu-pass").value = "";
+      username: $("#nu-user").value, email: $("#nu-email").value.trim(), password: $("#nu-pass").value, role: $("#nu-role").value } });
+    $("#nu-user").value = ""; $("#nu-email").value = ""; $("#nu-pass").value = "";
     loadAdminUsers();
   } catch (err) { adminFail(err); }
 };
@@ -2550,6 +2756,7 @@ async function loadAdminSettings() {
   $("#oidc-test-result").textContent = "";
   updateOidcCallbackUrl();
   loadAdminAudit();
+  loadAdminBroadcasts();
   for (const [key, sel] of Object.entries(SECRET_FIELDS)) {
     const v = s[key];
     $(sel).placeholder = v?.set ? `saved (…${v.hint.slice(-4)}) — type to replace` : sel.includes("annas") ? "secret key"
@@ -2925,6 +3132,39 @@ async function loadAdminAudit() {
     sub.textContent = [r.actor_name || "system", r.ts, r.detail].filter(Boolean).join(" · ");
     main.append(line, sub);
     row.append(main);
+    box.append(row);
+  }
+}
+
+async function loadAdminBroadcasts() {
+  const box = $("#admin-broadcast-list");
+  if (!box) return;
+  box.textContent = "";
+  let rows = [];
+  try { rows = await api("/api/admin/broadcasts?limit=20"); } catch { return; }
+  if (!rows.length) {
+    box.textContent = "No email broadcasts yet.";
+    return;
+  }
+  for (const r of rows) {
+    const row = document.createElement("div");
+    row.className = "admin-row";
+    const main = document.createElement("div");
+    main.className = "au-email";
+    const line = document.createElement("div");
+    line.className = "au-title";
+    line.textContent = `${r.book_title || "Book"} (${(r.book_ext || "").toUpperCase()})`;
+    const sub = document.createElement("div");
+    sub.className = "result-sub";
+    sub.textContent = [r.target, `${r.sent_count}/${r.total_count} sent`, r.failed_count ? `${r.failed_count} failed` : "", r.created_at].filter(Boolean).join(" · ");
+    main.append(line, sub);
+    const st = document.createElement("span");
+    st.className = `badge ${r.status === "done" ? "badge-ok" : r.status === "failed" ? "badge-danger" : "badge-warn"}`;
+    st.textContent = r.status;
+    const btn = document.createElement("button");
+    btn.type = "button"; btn.className = "btn-ghost"; btn.textContent = "Details";
+    btn.onclick = () => openBroadcastReport(r.id);
+    row.append(main, st, btn);
     box.append(row);
   }
 }

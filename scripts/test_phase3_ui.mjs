@@ -46,7 +46,7 @@ assert.ok(appCss.includes("--night-ink-soft: #A8A090"), "night-ink-soft uses dis
 assert.ok(appCss.includes("@media (pointer: coarse)") && readerHtml.includes("@media (pointer: coarse)"),
   "44px touch targets declared for coarse pointers");
 assert.ok(swJs.includes('const VERSION = "bookplate-v7"') && swJs.includes("r.status === 200"), "sw bumped to v7 with status 200 guard");
-assert.ok(indexHtml.includes("/app.css?v=16") && indexHtml.includes("/app.js?v=36"), "index.html stamps v16/v36");
+assert.ok(indexHtml.includes("/app.css?v=17") && indexHtml.includes("/app.js?v=37"), "index.html stamps v17/v37");
 assert.ok(readerHtml.includes("/app.css?v=16") && readerHtml.includes("/reader.js?v=25"), "reader.html stamps v16/v25");
 
 console.log("phase3 UI checks passed");
