@@ -85,7 +85,7 @@ def admin_broadcast_start(book_id: int, req: BroadcastReq, admin=AdminDep):
         if t == "kindle" and not kindle_format_ok:
             raise HTTPException(
                 400,
-                f"Kindle accepts only EPUB and PDF (got {b['ext'].upper()})",
+                f"Kindle accepts only EPUB, PDF, and FB2 (got {b['ext'].upper()})",
             )
         if not recipients:
             raise HTTPException(400, "No active users have a matching email address")

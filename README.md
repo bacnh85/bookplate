@@ -32,12 +32,29 @@ OPDS for iOS reader apps, AI metadata fallback (optional).
   movement only, capped so idle tabs don't inflate it — labeled "est."), and
   Home shows minutes this month, day streak, books finished this year, a
   30-day bar strip and your most-read books.
-- **Read status & ratings**: mark any book Want to read / Reading / Read / DNF
+- **Read status, ratings & reading journal**: mark any book Want to read / Reading / Read / DNF
   (chip filters above the shelf, `⋯` menu, auto-set as you read — never
-  overriding your explicit choice) and rate 1–5 ★; tiles show the status glyph
-  and stars.
-- **My Collections**: create your own collections in the sidebar and file any
-  book on your shelf — including ones shared with you — into them.
+  overriding your explicit choice), rate 0.5–5 ★ (half-stars), log started/finished
+  dates, reviews, personal tags, and re-read history, or sync progress/ratings to
+  **Hardcover**.
+- **My Collections, Smart Shelves & Shared Collections**: create static collections
+  or dynamic rule-based **Smart Shelves** (AND/OR rules across status, rating,
+  format, language, author, category, series, year, progress, added date, tags),
+  and share collections with household users (read-only or collaborative).
+- **Author Hubs, Edition Grouping & Wishlist**: browse aggregated **Authors**
+  with series/standalone groupings, link multi-format editions (`EPUB` + `PDF`)
+  under one card, and track unowned books in a **Wishlist** with one-click Store
+  search.
+- **Expiring Public Share Links**: mint password-protected, expiring, download-capped
+  `/s/<token>` share pages for books or collections.
+
+![Smart Shelves — dynamic rule builder with live book matching](docs/images/smart-shelves.png)
+
+![Author Hub — aggregated stats, series groups, and standalone works](docs/images/author-hub.png)
+
+![Book Journal — half-star ratings, dates, tags, reviews, and linked formats](docs/images/book-journal.png)
+
+![Public Share — password-protected, expiring guest download page](docs/images/public-share.png)
 - **Ask AI** (optional): a chat that knows your shelf. Ask it to find books
   (it searches the configured stores and offers one-click *Add to queue*),
   organize your shelf into collections, recommend what to read next, or answer
@@ -49,9 +66,12 @@ OPDS for iOS reader apps, AI metadata fallback (optional).
 - Upload PDF, EPUB, MOBI, AZW, AZW3, PRC, FB2, CBZ — drag-and-drop or file picker,
   sequential batch uploads with per-file progress. Formats the reader cannot open
   (DJVU, CBR, DOCX, TXT, RTF, LIT) are refused at search and queue time.
-- **Automatic metadata**: embedded metadata (EPUB, PDF, MOBI/AZW3 EXTH headers,
-  FB2 XML, CBZ ComicInfo) → filename parsing → Google Books / Open Library
-  enrichment → optional AI fallback (any OpenAI-compatible endpoint).
+- **Automatic metadata & interactive matcher**: embedded metadata (EPUB, PDF,
+  MOBI/AZW3 EXTH headers, FB2 XML, CBZ ComicInfo) → filename parsing →
+  Google Books / Open Library / Hardcover enrichment → optional AI fallback.
+  Compare candidates side-by-side in **Match metadata**, lock individual fields
+  against `remetadata`, repair/embed metadata into EPUB downloads, and import
+  history/libraries from **Goodreads / StoryGraph CSV** or **Calibre `metadata.db`**.
 - **Fix metadata & thumbnails in place**: ask the AI ("fix book 11's title with
   the hint …") or use the API — re-runs the whole extraction/enrichment chain on
   an existing book, updates search instantly, and re-fetches the cover
@@ -76,13 +96,20 @@ OPDS for iOS reader apps, AI metadata fallback (optional).
   book typography (justified + hyphenated, widows/orphans control).
 - **Highlights, notes & bookmarks**: select text in the reader to highlight or
   attach a note (yellow/blue/green/red highlights and underlines, per-user and
-  synced to the server); tap a highlight to edit or delete it; the 🔖 button
-  bookmarks the current page; the ✎ panel lists everything with jump-to and
-  one-click **Markdown export** (per book or from the shelf's `⋯` menu).
+  synced to the server, with optional **Book Club** sharing across household
+  readers); tap a highlight to edit or delete it; create shareable PNG **Quote
+  Cards** or **Translate** passages inline via AI; the 🔖 button bookmarks the
+  current page; the ✎ panel lists everything with jump-to and one-click
+  **Markdown / Obsidian / Readwise JSON export**.
+- **TTS, Reading Profiles & Custom Fonts**: read aloud via browser speech or
+  optional OpenAI-compatible **Neural TTS**, keep per-format reading profiles
+  (plus CBZ manga RTL mode), and upload custom `.woff2`/`.ttf`/`.otf` fonts.
 - **In-book search**: the 🔍 button searches the whole book (EPUB/MOBI/FB2),
   with progress, highlighted excerpts, click-to-jump, and drawn match marks
   that clear when you close the panel.
 - **Download** any book for offline reading; CBZ/PDF open natively where supported.
+
+![Web Reader — shareable quote cards, Book Club highlights, and Obsidian export](docs/images/reader-powerups.png)
 
 **Book Store (integrations)**
 - Source status cards show at a glance whether Z-Library / Anna's Archive are
@@ -100,13 +127,14 @@ OPDS for iOS reader apps, AI metadata fallback (optional).
   daily limit (waits and re-checks when exhausted), retries transient failures with
   backoff (3 attempts, 5/30 min), and survives restarts (jobs resume).
   See progress per job; retry or cancel from the UI.
-- **Send to Kindle**: one click on a shelf card emails an EPUB or PDF to your
-  Kindle via Amazon's email gateway (any SMTP server — e.g. Gmail with an app
-  password). Each user registers their own Kindle devices (label + @kindle.com
-  address) under Settings → Kindle devices and picks one per send; the admin
-  configures the server-wide SMTP transport once. Add the sender address to
-  your Amazon account's "Approved Personal Document E-mail List"; delivery
-  then just works on every registered device.
+- **Send to Kindle & Native Kobo Sync**: one click on a shelf card emails an
+  EPUB, PDF, or auto-converted FB2 to your Kindle via Amazon's email gateway (with
+  automatic EPUB repair/metadata embedding). Stock **Kobo** e-readers can also sync
+  directly via `/kobo/<token>` with on-the-fly **KEPUB** conversion and
+  bidirectional reading-progress sync (alongside **KOReader** sync at
+  `/api/koreader`).
+
+![Kindle & Kobo Sync — wireless e-reader sync with KEPUB conversion](docs/images/kobo-sync.png)
 
 **Users & admin**
 - Multi-user with roles: **admin** and **user**. Login is **username + password**,

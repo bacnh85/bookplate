@@ -244,7 +244,8 @@ def current_user(request: Request):
     user = _user_from_basic(request)
     if user:
         return user
-    raise HTTPException(401, "unauthenticated", headers={"WWW-Authenticate": "Basic"})
+    hdrs = None if request.headers.get("x-requested-with") else {"WWW-Authenticate": "Basic"}
+    raise HTTPException(401, "unauthenticated", headers=hdrs)
 
 
 UserDep = Depends(current_user)

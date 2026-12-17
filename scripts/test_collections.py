@@ -177,6 +177,26 @@ class CollectionTests(unittest.TestCase):
         self.assertEqual(main.list_collections(b, book_id=bid)[0]["member"], 0)
         self.assertIsNotNone(main.get_book(bid, a))  # A keeps the book
 
+    def test_collection_remove_book_prunes_orphans_and_unreferenced_book(self):
+        a, b = {"id": self.u1}, {"id": self.u2}
+        bid = mk_book("Shared Chain", self.u1, "f" * 64)
+        c_alice = main.create_collection(main.CollectionReq(name="Alice Shared"), a)
+        main.collection_add_book(c_alice["id"], main.BookIdReq(book_id=bid), a)
+        with db.conn() as con:
+            con.execute(
+                "INSERT INTO collection_shares(collection_id, to_user, can_edit) VALUES(?,?,0)",
+                (c_alice["id"], self.u2),
+            )
+        c_bob = main.create_collection(main.CollectionReq(name="Bob Downstream"), b)
+        main.collection_add_book(c_bob["id"], main.BookIdReq(book_id=bid), b)
+        with db.conn() as con:
+            con.execute("DELETE FROM user_books WHERE book_id=?", (bid,))
+
+        main.collection_remove_book(c_alice["id"], bid, a)
+        with db.conn() as con:
+            self.assertEqual(con.execute("SELECT COUNT(*) n FROM collection_books WHERE book_id=?", (bid,)).fetchone()["n"], 0)
+            self.assertIsNone(con.execute("SELECT 1 FROM books WHERE id=?", (bid,)).fetchone())
+
 
 if __name__ == "__main__":
     unittest.main()

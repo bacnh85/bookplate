@@ -28,7 +28,8 @@ assert.ok(readerJs.includes("sel.value = tocItem.href") || readerJs.includes("if
 
 // 2. App status/rating, Anna's queue paint, series state, refreshMe, Saved indicator, offline toggle, dialogs, localStorage
 assert.ok(!appJs.includes("{ status: null, rating: null }"), "clearing status must not wipe rating");
-assert.ok(appJs.includes("Number.isInteger(parsed)"), "rateBook must reject non-integer ratings");
+assert.ok(appJs.includes("Number.isFinite(parsed)") && appJs.includes("Math.round(parsed * 2) !== parsed * 2"),
+  "rateBook must validate 0.5-step ratings");
 assert.ok(!appJs.includes('rowSource(r) === "annas" ? null :'), "paintStoreRow must not skip Anna's jobs");
 assert.ok(appJs.includes("refreshMe()"), "devices/settings changes should call refreshMe()");
 assert.ok(appJs.includes('"Saved ✓"'), "settings save should give visual confirmation");

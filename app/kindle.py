@@ -14,11 +14,13 @@ from datetime import datetime, timezone
 from email.message import EmailMessage
 from email.utils import format_datetime
 from pathlib import Path
+import zipfile
 
-from . import settings
+from . import epub_tools, settings
 
 MAX_SIZE = 50 * 1024 * 1024  # Amazon's send-to-kindle attachment cap
 SENDEXTS = {"epub", "pdf"}
+CONVERTIBLE_TO_EPUB = {"fb2"}
 _PORTS = {"starttls": 587, "ssl": 465, "none": 25}
 EMAIL_RE = re.compile(r"^[^@\s,;<>]+@[^@\s,;<>]+\.[^@\s,;<>]+$")
 MIME_TYPES: dict[str, tuple[str, str]] = {
@@ -132,7 +134,40 @@ def build_book_message(
     return msg
 
 
-def send(path: Path, title: str, authors: str, to: str) -> None:
+def prepare_kindle_payload(
+    path: Path,
+    book: dict | None = None,
+    cover_file: Path | None = None,
+) -> tuple[bytes, str]:
+    """Return (payload_bytes, target_ext) ready for Kindle/email delivery.
+    EPUBs are repaired (and metadata-embedded when book is provided); FB2 files
+    are converted to EPUB 3."""
+    ext = path.suffix.lstrip(".").lower()
+    if ext == "epub":
+        try:
+            if book is not None:
+                return epub_tools.embed_metadata_in_epub(path, book, cover_file), "epub"
+            return epub_tools.fix_epub_bytes(path), "epub"
+        except zipfile.BadZipFile:
+            return path.read_bytes(), "epub"
+    if ext in CONVERTIBLE_TO_EPUB:
+        return epub_tools.convert_to_epub_bytes(path, ext, book or {}, cover_file=cover_file), "epub"
+    if ext in SENDEXTS:
+        return path.read_bytes(), ext
+    raise KindleError(
+        f"Kindle accepts only EPUB, PDF, and FB2 (got {ext.upper()}) — "
+        "download another format instead"
+    )
+
+
+def send(
+    path: Path,
+    title: str,
+    authors: str,
+    to: str,
+    book: dict | None = None,
+    cover_file: Path | None = None,
+) -> None:
     # guard here (not just at device-add) so devices saved before the
     # @kindle.com rule can't relay through the admin's SMTP either
     to = to.strip()
@@ -140,15 +175,24 @@ def send(path: Path, title: str, authors: str, to: str) -> None:
         raise KindleError("device address must end in @kindle.com — re-add it under Settings → Kindle devices")
     cfg = _smtp_config()
     ext = path.suffix.lstrip(".").lower()
-    if ext not in SENDEXTS:
-        raise KindleError(f"Kindle accepts only EPUB and PDF (got {ext.upper()}) — "
-                          "download the EPUB version instead")
+    if ext not in SENDEXTS and ext not in CONVERTIBLE_TO_EPUB:
+        raise KindleError(f"Kindle accepts only EPUB, PDF, and FB2 (got {ext.upper()}) — "
+                          "download another format instead")
     if path.stat().st_size > MAX_SIZE:
         raise KindleError("file exceeds Amazon's 50 MB email attachment limit")
+    fallback_book = book if book is not None else ({"title": title, "authors": authors} if ext in CONVERTIBLE_TO_EPUB else None)
+    try:
+        data, send_ext = prepare_kindle_payload(path, fallback_book, cover_file)
+    except KindleError:
+        raise
+    except Exception as e:
+        raise KindleError(f"Failed to prepare {ext.upper()} for Kindle: {e}") from e
+    if len(data) > MAX_SIZE:
+        raise KindleError("prepared file exceeds Amazon's 50 MB email attachment limit")
     msg = build_book_message(
-        path.read_bytes(),
-        _ascii_name(title, authors, ext),
-        ext,
+        data,
+        _ascii_name(title, authors, send_ext),
+        send_ext,
         cfg[3],
         to,
         title,

@@ -7,7 +7,7 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <title>Reader — Bookplate</title>
 <link rel="manifest" href="/manifest.webmanifest">
-<link rel="stylesheet" href="/app.css?v=16">
+<link rel="stylesheet" href="/app.css?v=24">
 <link rel="preload" href="/fonts/Literata-VF.woff2" as="font" type="font/woff2" crossorigin>
 <style>
   @font-face {
@@ -144,12 +144,16 @@ body:not(.chrome-hidden) #peek { visibility: hidden; }
   .swatch[data-color="blue"] { background: #bfdbfe !important; }
   .swatch[data-color="red"] { background: #fecaca !important; }
   .swatch.active, #note-under.active { outline: 2px solid var(--accent); outline-offset: 2px; }
-  #note-pop, #dict-pop, #ai-passage-pop {
+  #note-pop, #dict-pop, #ai-passage-pop, #translate-pop, #quote-pop {
     position: absolute; left: 50%; transform: translateX(-50%); bottom: 112px; z-index: 18;
     width: min(340px, calc(100vw - 24px)); padding: 12px;
     background: var(--card); border-radius: var(--r-md); box-shadow: var(--e-md);
     display: flex; flex-direction: column; gap: 8px;
   }
+  #quote-preview { width: 100%; height: auto; border-radius: var(--r-sm); border: 1px solid var(--line); display: block; }
+  #translate-lang { font-size: var(--fs-sm); }
+  #cbz-rtl-wrap { display: inline-flex; align-items: center; gap: 4px; cursor: pointer; }
+  #profile-status { font-size: var(--fs-sm); color: var(--ink-soft); text-align: right; }
   #note-text {
     width: 100%; box-sizing: border-box; font: inherit; color: var(--ink); background: var(--paper);
     border: 1px solid var(--line); border-radius: var(--r-sm); padding: 8px; resize: vertical;
@@ -178,6 +182,7 @@ body:not(.chrome-hidden) #peek { visibility: hidden; }
   @media (pointer: coarse) {
     #top-bar button, #top-bar a, #bottom-bar button, #sel-pop button,
     #toc-close, #anno-close, #dict-close, #ai-passage-close,
+    #translate-close, #translate-retry, #quote-close, #quote-copy, #quote-download,
     #note-cancel, #note-save, #note-del, #note-pop .swatch { min-height: 44px; min-width: 44px; }
   }
   #sel-pop button, #anno-panel button { border: 0; background: none; color: var(--ink); font: inherit;
@@ -202,7 +207,7 @@ body:not(.chrome-hidden) #peek { visibility: hidden; }
   .anno-del { flex: none; opacity: .5; }
   .anno-del:hover { opacity: 1; color: var(--danger); }
   .anno-empty { padding: 16px 12px; color: var(--ink-soft); font-size: var(--fs-sm); }
-  #anno-foot { padding: 8px 12px; border-top: 1px solid var(--line); display: flex; justify-content: flex-end; }
+  #anno-foot { padding: 8px 12px; border-top: 1px solid var(--line); display: flex; justify-content: flex-end; gap: 8px; }
   #anno-foot button { color: var(--accent); font-size: var(--fs-sm); }
   /* in-book search */
   #search-panel {
@@ -244,6 +249,8 @@ body:not(.chrome-hidden) #peek { visibility: hidden; }
     <button id="sel-highlight" type="button">Underline</button>
     <button id="sel-note" type="button">Note</button>
     <button id="sel-define" type="button">Define</button>
+    <button id="sel-translate" type="button" hidden>Translate</button>
+    <button id="sel-quote" type="button">Quote Card</button>
     <button id="sel-ai" type="button" hidden>Ask AI</button>
   </div>
   <div id="note-pop" hidden>
@@ -255,6 +262,7 @@ body:not(.chrome-hidden) #peek { visibility: hidden; }
       <button id="note-under" type="button">Underline</button>
     </div>
     <textarea id="note-text" rows="3" placeholder="Add a note…"></textarea>
+    <label class="note-share-row" id="note-shared-wrap"><input id="note-shared" type="checkbox"> Share with household</label>
     <div class="pop-row">
       <button id="note-del" type="button" hidden>Delete</button>
       <button id="note-cancel" type="button">Cancel</button>
@@ -269,6 +277,34 @@ body:not(.chrome-hidden) #peek { visibility: hidden; }
     <div class="pop-head"><span>Ask AI</span><button id="ai-passage-close" type="button" aria-label="Close">×</button></div>
     <div class="pop-body" id="ai-passage-body"></div>
   </div>
+  <div id="translate-pop" hidden>
+    <div class="pop-head">
+      <span>Translate</span>
+      <select id="translate-lang" aria-label="Target language">
+        <option value="Vietnamese">Vietnamese</option>
+        <option value="English">English</option>
+        <option value="Japanese">Japanese</option>
+        <option value="French">French</option>
+        <option value="Spanish">Spanish</option>
+        <option value="German">German</option>
+        <option value="Chinese">Chinese</option>
+        <option value="Korean">Korean</option>
+      </select>
+      <button id="translate-close" type="button" aria-label="Close">×</button>
+    </div>
+    <div class="pop-body" id="translate-body"></div>
+    <div class="pop-row">
+      <button id="translate-retry" type="button">Retry</button>
+    </div>
+  </div>
+  <div id="quote-pop" hidden>
+    <div class="pop-head"><span>Quote card</span><button id="quote-close" type="button" aria-label="Close">×</button></div>
+    <img id="quote-preview" alt="Quote card preview">
+    <div class="pop-row">
+      <button id="quote-copy" type="button">Copy</button>
+      <button id="quote-download" type="button">Download PNG</button>
+    </div>
+  </div>
   <div id="toc-panel" hidden>
     <div id="toc-head"><span>Contents</span>
       <button id="toc-close" type="button" aria-label="Close">×</button></div>
@@ -276,9 +312,13 @@ body:not(.chrome-hidden) #peek { visibility: hidden; }
   </div>
   <div id="anno-panel" hidden>
     <div id="anno-head"><span>Highlights &amp; bookmarks</span>
+      <label class="anno-club-toggle" title="Show household shared annotations"><input id="anno-include-shared" type="checkbox"> Book Club</label>
       <button id="anno-close" type="button" aria-label="Close">×</button></div>
     <div id="anno-list"></div>
-    <div id="anno-foot"><button id="anno-export" type="button">Export notes</button></div>
+    <div id="anno-foot">
+      <button id="anno-export" type="button">Export notes</button>
+      <button id="anno-export-obsidian" type="button">Obsidian (.md)</button>
+    </div>
   </div>
   <div id="search-panel" hidden>
     <div id="search-bar">
@@ -333,9 +373,13 @@ body:not(.chrome-hidden) #peek { visibility: hidden; }
         <span id="tts-rate-val">1×</span>
       </span></label>
       <label>Voice <select id="tts-voice" aria-label="Speech voice"><option value="">System default</option></select></label>
+      <label id="tts-neural-wrap" hidden>Neural TTS <input id="tts-neural" type="checkbox"></label>
+      <label id="tts-neural-voice-wrap" hidden>Neural voice <select id="tts-neural-voice" aria-label="Neural speech voice"></select></label>
+      <div id="profile-status"></div>
     </div>
   </span>
   <span id="fixed-controls" hidden>
+    <label id="cbz-rtl-wrap" hidden><input id="cbz-rtl" type="checkbox"> RTL</label>
     <select id="fixed-zoom" aria-label="Zoom">
       <option value="">Auto</option>
       <option value="fit-page">Fit page</option>
@@ -370,6 +414,6 @@ body:not(.chrome-hidden) #peek { visibility: hidden; }
   </div>
 </div>
 <div id="peek"><span id="reading-now"></span></div>
-<script type="module" src="/reader.js?v=25"></script>
+<script type="module" src="/reader.js?v=28"></script>
 </body>
 </html>

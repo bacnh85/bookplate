@@ -228,6 +228,16 @@ class SecurityHttpTests(unittest.IsolatedAsyncioTestCase):
                                      headers={"Authorization": f"Bearer {tok}"})
             self.assertEqual(r_bearer.status_code, 200)
 
+        # Unauthenticated /api/me: direct HTTP/OPDS keeps WWW-Authenticate: Basic,
+        # while SPA fetch (X-Requested-With) omits it so browsers never stall on a Basic prompt.
+        async with self._client() as cx:
+            r_direct = await cx.get("/api/me")
+            self.assertEqual(r_direct.status_code, 401)
+            self.assertEqual(r_direct.headers.get("www-authenticate"), "Basic")
+            r_fetch = await cx.get("/api/me", headers={"X-Requested-With": "fetch"})
+            self.assertEqual(r_fetch.status_code, 401)
+            self.assertIsNone(r_fetch.headers.get("www-authenticate"))
+
     async def test_auth_rate_limiting(self):
         async with self._client() as cx:
             for _ in range(10):

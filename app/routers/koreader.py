@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
-from .. import auth, db
+from .. import auth, db, services
 
 router = APIRouter(prefix="/api/koreader")
 
@@ -70,11 +70,10 @@ def ko_put_progress(req: KoProgressReq, user=KoUserDep):
         )
         # If the document hash matches a visible book's md5 or sha256, sync shelf progress too
         book = con.execute(
-            """SELECT id FROM books WHERE (LOWER(md5)=LOWER(?) OR LOWER(sha256)=LOWER(?))
-               AND id IN (SELECT book_id FROM user_books WHERE user_id=? AND deleted_at IS NULL
-                          UNION SELECT book_id FROM shares WHERE to_user=?)
+            f"""SELECT id FROM books WHERE (LOWER(md5)=LOWER(?) OR LOWER(sha256)=LOWER(?))
+               AND id IN ({services.visible_book_ids_sql('?')})
                LIMIT 1""",
-            (req.document, req.document, user["id"], user["id"]),
+            (req.document, req.document, user["id"], user["id"], user["id"]),
         ).fetchone()
         if book:
             pct = max(0, min(100, round(req.percentage * 100)))

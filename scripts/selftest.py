@@ -590,8 +590,8 @@ def main():
             mobi = upload(cx, t_alice, "Kindle Reject Probe.mobi", b"BOOKMOBI" + b"\x00" * 64)
             r = cx.post(f"{BASE}/api/books/{mobi['book']['id']}/send-to-kindle", headers=auth_a,
                         json={"device_id": dev_a})
-            check("kindle rejects non-epub/pdf",
-                  r.status_code == 502 and "only EPUB and PDF" in r.json().get("detail", ""),
+            check("kindle rejects unsupported formats (MOBI)",
+                  r.status_code == 502 and "only EPUB, PDF, and FB2" in r.json().get("detail", ""),
                   f"{r.status_code} {r.text[:160]}")
             # send-time relay guard: a device stored before the @kindle.com rule
             # (row inserted directly, as on pre-fix deployments) must fail the

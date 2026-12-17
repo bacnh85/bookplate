@@ -54,6 +54,8 @@ CREATE TABLE IF NOT EXISTS books(
   cover_mtime INTEGER,
   md5 TEXT,
   source TEXT NOT NULL DEFAULT 'upload',
+  locked_fields TEXT NOT NULL DEFAULT '',
+  work_group_id TEXT,
   added_by INTEGER REFERENCES users(id),
   created_at TEXT DEFAULT (datetime('now'))
 );
@@ -113,6 +115,28 @@ CREATE TABLE IF NOT EXISTS collection_books(
   added_at TEXT DEFAULT (datetime('now')),
   PRIMARY KEY (collection_id, book_id)
 );
+CREATE TABLE IF NOT EXISTS collection_shares(
+  collection_id INTEGER NOT NULL REFERENCES collections(id) ON DELETE CASCADE,
+  to_user INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  can_edit INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT DEFAULT (datetime('now')),
+  PRIMARY KEY(collection_id, to_user)
+);
+CREATE TABLE IF NOT EXISTS public_links(
+  id INTEGER PRIMARY KEY,
+  token_hash TEXT UNIQUE NOT NULL,
+  token_prefix TEXT NOT NULL DEFAULT '',
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  target_type TEXT NOT NULL CHECK(target_type IN ('book','collection')),
+  target_id INTEGER NOT NULL,
+  label TEXT NOT NULL DEFAULT '',
+  password_hash TEXT NOT NULL DEFAULT '',
+  max_downloads INTEGER,
+  download_count INTEGER NOT NULL DEFAULT 0,
+  expires_at TEXT,
+  revoked_at TEXT,
+  created_at TEXT DEFAULT (datetime('now'))
+);
 -- highlights, underlines, bookmarks (per user per book; CFI from foliate-js)
 CREATE TABLE IF NOT EXISTS annotations(
   id INTEGER PRIMARY KEY,
@@ -123,16 +147,63 @@ CREATE TABLE IF NOT EXISTS annotations(
   note TEXT NOT NULL DEFAULT '',
   color TEXT NOT NULL DEFAULT 'yellow',
   kind TEXT NOT NULL DEFAULT 'highlight',
+  shared INTEGER NOT NULL DEFAULT 0,
   created_at TEXT DEFAULT (datetime('now'))
 );
--- per-user shelf metadata: read status + rating (nothing = unset)
+-- per-user shelf metadata: read status + rating + journal (nothing = unset)
 CREATE TABLE IF NOT EXISTS user_book_meta(
   user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
   status TEXT CHECK(status IN ('want','reading','read','dnf')),
-  rating INTEGER CHECK(rating BETWEEN 0 AND 5),
+  rating REAL CHECK(rating BETWEEN 0 AND 5),
+  started_at TEXT,
+  finished_at TEXT,
+  review TEXT NOT NULL DEFAULT '',
+  tags TEXT NOT NULL DEFAULT '',
+  reread_count INTEGER NOT NULL DEFAULT 0,
   updated_at TEXT DEFAULT (datetime('now')),
   PRIMARY KEY (user_id, book_id)
+);
+CREATE TABLE IF NOT EXISTS reading_log(
+  id INTEGER PRIMARY KEY,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+  started_at TEXT,
+  finished_at TEXT,
+  rating REAL CHECK(rating BETWEEN 0 AND 5),
+  notes TEXT NOT NULL DEFAULT '',
+  created_at TEXT DEFAULT (datetime('now'))
+);
+CREATE TABLE IF NOT EXISTS wishlist(
+  id INTEGER PRIMARY KEY,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  title TEXT NOT NULL,
+  authors TEXT NOT NULL DEFAULT '',
+  isbn TEXT NOT NULL DEFAULT '',
+  series TEXT NOT NULL DEFAULT '',
+  series_index REAL,
+  cover_url TEXT NOT NULL DEFAULT '',
+  notes TEXT NOT NULL DEFAULT '',
+  source TEXT NOT NULL DEFAULT 'manual',
+  created_at TEXT DEFAULT (datetime('now'))
+);
+CREATE TABLE IF NOT EXISTS user_integrations(
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  provider TEXT NOT NULL,
+  token TEXT NOT NULL DEFAULT '',
+  enabled INTEGER NOT NULL DEFAULT 1,
+  last_sync_at TEXT,
+  PRIMARY KEY(user_id, provider)
+);
+CREATE TABLE IF NOT EXISTS smart_shelves(
+  id INTEGER PRIMARY KEY,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  name TEXT NOT NULL COLLATE NOCASE,
+  rules_json TEXT NOT NULL DEFAULT '{}',
+  sort_by TEXT NOT NULL DEFAULT 'recent',
+  created_at TEXT DEFAULT (datetime('now')),
+  updated_at TEXT DEFAULT (datetime('now')),
+  UNIQUE(user_id, name)
 );
 -- estimated reading time: one row per day-of-reading increment (see put_progress)
 CREATE TABLE IF NOT EXISTS reading_sessions(
@@ -243,6 +314,25 @@ CREATE TABLE IF NOT EXISTS email_broadcast_recipients(
   error TEXT NOT NULL DEFAULT '',
   sent_at TEXT
 );
+CREATE TABLE IF NOT EXISTS kobo_tokens(
+  id INTEGER PRIMARY KEY,
+  user_id INTEGER UNIQUE NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  token_hash TEXT UNIQUE NOT NULL,
+  token_prefix TEXT NOT NULL DEFAULT '',
+  shelf_type TEXT NOT NULL DEFAULT 'all',
+  shelf_id INTEGER,
+  kepub_enabled INTEGER NOT NULL DEFAULT 1,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT DEFAULT (datetime('now')),
+  last_sync_at TEXT
+);
+CREATE TABLE IF NOT EXISTS kobo_synced_books(
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+  synced_at TEXT DEFAULT (datetime('now')),
+  archived INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY(user_id, book_id)
+);
 CREATE VIRTUAL TABLE IF NOT EXISTS books_fts USING fts5(
   title, authors, categories, isbn, series, description, content='books', content_rowid='id'
 );
@@ -281,6 +371,14 @@ CREATE INDEX IF NOT EXISTS idx_books_md5 ON books(md5);
 CREATE INDEX IF NOT EXISTS idx_user_books_deleted ON user_books(user_id, deleted_at);
 CREATE INDEX IF NOT EXISTS idx_email_broadcasts_created ON email_broadcasts(created_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_email_broadcast_recipients_bid ON email_broadcast_recipients(broadcast_id, id);
+CREATE INDEX IF NOT EXISTS idx_smart_shelves_user ON smart_shelves(user_id);
+CREATE INDEX IF NOT EXISTS idx_kobo_tokens_hash ON kobo_tokens(token_hash);
+CREATE INDEX IF NOT EXISTS idx_books_work_group ON books(work_group_id);
+CREATE INDEX IF NOT EXISTS idx_reading_log_user_book ON reading_log(user_id, book_id, id);
+CREATE INDEX IF NOT EXISTS idx_wishlist_user ON wishlist(user_id, id DESC);
+CREATE INDEX IF NOT EXISTS idx_public_links_hash ON public_links(token_hash);
+CREATE INDEX IF NOT EXISTS idx_public_links_user ON public_links(user_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_collection_shares_user ON collection_shares(to_user, collection_id);
 """
 
 
@@ -345,9 +443,28 @@ def init() -> None:
             c.execute("ALTER TABLE books ADD COLUMN cover_mtime INTEGER")
         if "md5" not in bcols:
             c.execute("ALTER TABLE books ADD COLUMN md5 TEXT")
+        if "locked_fields" not in bcols:
+            c.execute("ALTER TABLE books ADD COLUMN locked_fields TEXT NOT NULL DEFAULT ''")
+        if "work_group_id" not in bcols:
+            c.execute("ALTER TABLE books ADD COLUMN work_group_id TEXT")
         ubcols = {r["name"] for r in c.execute("PRAGMA table_info(user_books)")}
         if ubcols and "deleted_at" not in ubcols:
             c.execute("ALTER TABLE user_books ADD COLUMN deleted_at TEXT")
+        acols = {r["name"] for r in c.execute("PRAGMA table_info(annotations)")}
+        if acols and "shared" not in acols:
+            c.execute("ALTER TABLE annotations ADD COLUMN shared INTEGER NOT NULL DEFAULT 0")
+        ubm_cols = {r["name"] for r in c.execute("PRAGMA table_info(user_book_meta)")}
+        if ubm_cols:
+            if "started_at" not in ubm_cols:
+                c.execute("ALTER TABLE user_book_meta ADD COLUMN started_at TEXT")
+            if "finished_at" not in ubm_cols:
+                c.execute("ALTER TABLE user_book_meta ADD COLUMN finished_at TEXT")
+            if "review" not in ubm_cols:
+                c.execute("ALTER TABLE user_book_meta ADD COLUMN review TEXT NOT NULL DEFAULT ''")
+            if "tags" not in ubm_cols:
+                c.execute("ALTER TABLE user_book_meta ADD COLUMN tags TEXT NOT NULL DEFAULT ''")
+            if "reread_count" not in ubm_cols:
+                c.execute("ALTER TABLE user_book_meta ADD COLUMN reread_count INTEGER NOT NULL DEFAULT 0")
         fts_cols = {r["name"] for r in c.execute("PRAGMA table_info(books_fts)")}
         if not {"series", "description"}.issubset(fts_cols):
             for stmt in (

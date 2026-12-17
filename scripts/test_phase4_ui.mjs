@@ -76,8 +76,8 @@ assert.ok(appJs.includes("/api/goals") && appJs.includes("/api/trash") && appJs.
   "app.js wires goals, trash, GC, and audit endpoints");
 assert.ok(appJs.includes("?trash=1") && appJs.includes("Move to Trash"), "book menu includes soft-delete to Trash");
 
-assert.ok(swJs.includes('const VERSION = "bookplate-v7"') && swJs.includes('"/js/utils.js"') && swJs.includes('"/js/markdown.js"'),
-  "sw.js precaches extracted JS modules on v7");
+assert.ok(swJs.includes('const VERSION = "bookplate-v8"') && swJs.includes('"/js/utils.js"') && swJs.includes('"/js/markdown.js"'),
+  "sw.js precaches extracted JS modules on v8");
 assert.ok(swJs.includes("koreader") && swJs.includes("health") && swJs.includes("trash"),
   "sw.js excludes health, koreader, and trash endpoints from API cache");
 

@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <link rel="manifest" href="/manifest.webmanifest">
 <title>Bookplate — your ebook library</title>
-<link rel="stylesheet" href="/app.css?v=17">
+<link rel="stylesheet" href="/app.css?v=24">
 </head>
 <body>
 <script>
@@ -82,6 +82,9 @@ addEventListener("load", () => setTimeout(() => {
       <button class="side-link" id="nav-store" data-view="store" type="button">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 8h12l1.2 13H4.8L6 8zM9 10V7a3 3 0 0 1 6 0v3"/></svg>
         Book Store</button>
+      <button class="side-link" id="nav-wishlist" data-view="wishlist" type="button">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 4h12v17l-6-4-6 4V4z"/></svg>
+        Wishlist</button>
 
       <div class="side-heading">Library</div>
       <button class="side-link" data-view="library" data-filter="all" type="button">
@@ -102,6 +105,11 @@ addEventListener("load", () => setTimeout(() => {
       <button class="side-link" id="nav-new-collection" type="button">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
         New Collection</button>
+      <div class="side-heading">Smart Shelves</div>
+      <div id="side-smart-shelves"></div>
+      <button class="side-link" id="nav-new-smart-shelf" type="button">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+        New Smart Shelf</button>
       <button class="side-link" id="nav-trash" type="button">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></svg>
         Trash</button>
@@ -179,7 +187,8 @@ addEventListener("load", () => setTimeout(() => {
           <div class="view-head">
             <h2 id="library-title">All</h2>
             <span class="result-sub" id="library-count"></span>
-            <div class="view-actions">
+            <div class="view-actions" id="library-view-actions">
+              <button class="btn-ghost" id="group-editions-btn" type="button" aria-pressed="false" title="Group linked formats into one tile">Group editions</button>
               <button class="btn-ghost" id="bulk-toggle" type="button">Select</button>
               <button class="btn-ghost" id="sort-btn" type="button">Sort</button>
               <button class="btn-ghost" id="sort-dir-btn" type="button" aria-label="Toggle sort direction" title="Sort direction">↓</button>
@@ -193,8 +202,17 @@ addEventListener("load", () => setTimeout(() => {
               </div>
             </div>
             <span class="view-actions" id="collection-actions" hidden>
+              <button class="btn-ghost" id="collection-share" type="button">Share</button>
               <button class="btn-ghost" id="collection-rename" type="button">Rename</button>
               <button class="btn-ghost" id="collection-delete" type="button">Delete</button>
+            </span>
+            <span class="view-actions" id="smart-shelf-actions" hidden>
+              <button class="btn-ghost" id="smart-shelf-edit" type="button">Edit Rules</button>
+              <button class="btn-ghost" id="smart-shelf-delete" type="button">Delete</button>
+            </span>
+            <span class="view-actions" id="author-actions" hidden>
+              <button class="btn-ghost" id="author-back-btn" type="button">← All Authors</button>
+              <button class="btn-primary" id="author-store-btn" type="button">Search Store</button>
             </span>
           </div>
           <div class="chips" id="meta-chips"></div>
@@ -214,7 +232,26 @@ addEventListener("load", () => setTimeout(() => {
           </div>
           <div class="grid" id="grid"></div>
           <div id="series-groups" hidden></div>
+          <div id="author-groups" hidden></div>
+          <div id="author-hub" hidden></div>
           <div class="empty" id="shelf-empty" hidden></div>
+        </div>
+
+        <div id="wishlist-view" hidden>
+          <div class="view-head">
+            <h2>Wishlist</h2>
+            <span class="result-sub" id="wishlist-count"></span>
+          </div>
+          <form id="wl-form" class="wl-form">
+            <input type="text" id="wl-title" placeholder="Title" maxlength="500" required>
+            <input type="text" id="wl-authors" placeholder="Authors (optional)" maxlength="500">
+            <input type="text" id="wl-isbn" placeholder="ISBN (optional)" maxlength="64">
+            <input type="text" id="wl-notes" placeholder="Notes (optional)" maxlength="4000">
+            <button class="btn-primary" type="submit">Add to wishlist</button>
+          </form>
+          <div class="error-line" id="wl-error" role="alert"></div>
+          <div id="wishlist-list" class="wl-list"></div>
+          <div class="empty" id="wishlist-empty" hidden>Your wishlist is empty.<small>Add books above, or import unmatched titles from Goodreads, StoryGraph, or Calibre in Settings.</small></div>
         </div>
 
         <div id="admin-view" hidden>
@@ -222,6 +259,7 @@ addEventListener("load", () => setTimeout(() => {
             <button class="btn-ghost admin-tab active" data-tab="devices" role="tab" aria-selected="true" type="button">Kindle devices</button>
             <button class="btn-ghost admin-tab" data-tab="account" role="tab" aria-selected="false" type="button">Account</button>
             <button class="btn-ghost admin-tab" data-tab="api" role="tab" aria-selected="false" type="button">API</button>
+            <button class="btn-ghost admin-tab" data-tab="import" role="tab" aria-selected="false" type="button">Import &amp; Sync</button>
             <button class="btn-ghost admin-tab" data-tab="sso" role="tab" aria-selected="false" type="button" hidden>Single Sign-On</button>
             <button class="btn-ghost admin-tab" data-tab="users" role="tab" aria-selected="false" type="button" hidden>Users</button>
             <button class="btn-ghost admin-tab" data-tab="settings" role="tab" aria-selected="false" type="button" hidden>App settings</button>
@@ -238,6 +276,34 @@ addEventListener("load", () => setTimeout(() => {
             <div id="device-list" class="admin-table"></div>
             <p class="result-sub" id="smtp-hint" hidden>Sending is disabled until the admin configures the SMTP gateway (App settings → Send to Kindle).</p>
             <p class="result-sub">Devices are yours alone. Add the server's sender email to your Amazon account's "Approved Personal Document E-mail List" — find it in App settings if you're an admin, or ask the admin for it.</p>
+
+            <div id="kobo-sync-sec" class="kobo-card">
+              <h3>Kobo Sync</h3>
+              <p class="result-sub">Sync your library wirelessly to a Kobo e-reader with on-the-fly KEPUB conversion and bidirectional reading progress.</p>
+              <div class="au-actions kobo-token-actions">
+                <button class="btn-primary" id="kobo-gen-btn" type="button">Generate sync URL</button>
+                <button class="btn-danger" id="kobo-revoke-btn" type="button" hidden>Revoke</button>
+              </div>
+              <div id="kobo-token-shown" class="result-sub token-shown" hidden></div>
+              <div id="kobo-status-line" class="result-sub"></div>
+              <form id="kobo-config-form" class="admin-stack" hidden>
+                <label class="check-row"><input type="checkbox" id="kobo-enabled"> Enable Kobo sync</label>
+                <label>Shelf source
+                  <select id="kobo-shelf-type">
+                    <option value="all">All compatible books</option>
+                    <option value="collection">Collection</option>
+                    <option value="smart_shelf">Smart Shelf</option>
+                  </select>
+                </label>
+                <label id="kobo-shelf-id-wrap" hidden>Select shelf
+                  <select id="kobo-shelf-id"></select>
+                </label>
+                <label class="check-row"><input type="checkbox" id="kobo-kepub"> Convert EPUB to KEPUB on-the-fly</label>
+                <div class="au-actions">
+                  <button class="btn-primary" id="kobo-save-btn" type="submit">Save Kobo settings</button>
+                </div>
+              </form>
+            </div>
           </section>
 
           <section id="admin-account" hidden>
@@ -285,6 +351,16 @@ addEventListener("load", () => setTimeout(() => {
                 <button type="button" class="btn-ghost link" data-clear="ai.api_key">clear</button></div>
               <input type="url" id="set-ai-base" placeholder="base URL (default https://api.z.ai/api/paas/v4)">
               <input type="text" id="set-ai-model" placeholder="model (default glm-4.6)">
+              <h3>Neural TTS (Read Aloud)</h3>
+              <label class="check-row"><input type="checkbox" id="set-tts-enabled"> enabled</label>
+              <div class="secret-row"><input type="password" id="set-tts-key" placeholder="API key (optional if AI key set)" autocomplete="new-password">
+                <button type="button" class="btn-ghost link" data-clear="tts.api_key">clear</button></div>
+              <input type="url" id="set-tts-base" placeholder="base URL (default OpenAI / AI base URL)">
+              <input type="text" id="set-tts-model" placeholder="model (default tts-1)">
+              <input type="text" id="set-tts-voice" placeholder="default voice (default alloy)">
+              <h3>Hardcover</h3>
+              <div class="secret-row"><input type="password" id="set-hardcover-key" placeholder="API key (Bearer token)" autocomplete="new-password">
+                <button type="button" class="btn-ghost link" data-clear="hardcover.api_key">clear</button></div>
               <h3>Email &amp; Send to Kindle — SMTP gateway (server-wide)</h3>
               <input type="email" id="set-kindle-from" placeholder="sender email — users add this to their Amazon approved-sender list">
               <input type="text" id="set-kindle-host" placeholder="SMTP host, e.g. smtp.gmail.com">
@@ -335,6 +411,16 @@ addEventListener("load", () => setTimeout(() => {
               <p class="result-sub">To use SSO with an existing local account (such as <code>admin</code>), link it under <em>Settings → Single Sign-On</em> before signing in via SSO.</p>
               <button class="btn-primary" id="settings-save" type="submit">Save settings</button>
             </form>
+            <div class="admin-fonts">
+              <h3>Custom Reader Fonts</h3>
+              <p class="result-sub">Upload <code>.woff2</code>, <code>.ttf</code>, or <code>.otf</code> fonts (max 5 MB) for the reader Font menu.</p>
+              <div class="au-actions">
+                <input type="file" id="admin-font-file" accept=".woff2,.ttf,.otf" aria-label="Custom font file">
+                <button type="button" class="btn-primary" id="admin-font-upload-btn">Upload font</button>
+              </div>
+              <div class="result-sub" id="admin-font-status" aria-live="polite"></div>
+              <div id="admin-fonts-list" class="admin-table"></div>
+            </div>
             <div class="admin-maintenance">
               <h3>Maintenance &amp; Audit</h3>
               <p class="result-sub">Download a consistent SQLite snapshot (<code>VACUUM INTO</code>), scan or clean orphaned files, and inspect recent administrative actions.</p>
@@ -401,6 +487,50 @@ addEventListener("load", () => setTimeout(() => {
             <div id="token-list" class="admin-table"></div>
             <div class="empty" id="token-empty" hidden>No tokens.<small>Create one to let an external tool call the API.</small></div>
           </section>
+
+          <section id="admin-import" hidden>
+            <div class="import-card">
+              <h3>Goodreads / StoryGraph CSV</h3>
+              <p class="result-sub">Import reading status, half-star ratings, dates, tags, and reviews from a Goodreads or StoryGraph CSV export. Books are matched by ISBN or title &amp; author.</p>
+              <form id="import-gr-form" class="admin-stack">
+                <label>CSV file (max 10 MB)
+                  <input type="file" id="import-gr-file" accept=".csv,text/csv" required>
+                </label>
+                <label class="check-row"><input type="checkbox" id="import-gr-wishlist"> Add unmatched books to Wishlist</label>
+                <div class="au-actions"><button class="btn-primary" type="submit">Import CSV</button></div>
+              </form>
+              <div id="import-gr-result" class="result-sub" aria-live="polite"></div>
+            </div>
+
+            <div class="import-card">
+              <h3>Calibre Library (metadata.db)</h3>
+              <p class="result-sub">Import ratings, tags, series, ISBNs, and descriptions from a Calibre <code>metadata.db</code> file (read-only).</p>
+              <form id="import-calibre-form" class="admin-stack">
+                <label>Calibre metadata.db (max 50 MB)
+                  <input type="file" id="import-calibre-file" accept=".db,.sqlite,.sqlite3" required>
+                </label>
+                <label class="check-row"><input type="checkbox" id="import-calibre-wishlist"> Add unmatched books to Wishlist</label>
+                <div class="au-actions"><button class="btn-primary" type="submit">Import Calibre DB</button></div>
+              </form>
+              <div id="import-calibre-result" class="result-sub" aria-live="polite"></div>
+            </div>
+
+            <div class="import-card">
+              <h3>Hardcover Scrobbling</h3>
+              <p class="result-sub">Automatically sync your reading status, rating, and dates to Hardcover whenever you update a book.</p>
+              <form id="hc-scrobble-form" class="admin-stack">
+                <label>Hardcover API token
+                  <input type="password" id="hc-token" placeholder="Paste your Hardcover Bearer token" autocomplete="new-password">
+                </label>
+                <label class="check-row"><input type="checkbox" id="hc-enabled"> Enable automatic scrobbling</label>
+                <div class="au-actions">
+                  <button class="btn-primary" type="submit">Save Hardcover sync</button>
+                  <button class="btn-danger" id="hc-clear" type="button" hidden>Disconnect</button>
+                </div>
+              </form>
+              <div id="hc-status" class="result-sub" aria-live="polite"></div>
+            </div>
+          </section>
         </div>
 
         <div id="docs-view" hidden>
@@ -410,6 +540,7 @@ addEventListener("load", () => setTimeout(() => {
             <button class="btn-ghost admin-tab" data-doc="mcp" type="button">MCP</button>
             <button class="btn-ghost admin-tab" data-doc="opds" type="button">OPDS</button>
             <button class="btn-ghost admin-tab" data-doc="kindle" type="button">Kindle</button>
+            <button class="btn-ghost admin-tab" data-doc="kobo" type="button">Kobo</button>
             <button class="btn-ghost admin-tab" data-doc="selfhost" type="button">Self-hosting</button>
             <button class="btn-ghost admin-tab" data-doc="admin" type="button">Admin</button>
             <button class="btn-ghost admin-tab" data-doc="faq" type="button">FAQ</button>
@@ -434,15 +565,75 @@ addEventListener("load", () => setTimeout(() => {
 </dialog>
 
 <dialog id="share-dialog">
-  <form id="share-form">
-    <h2>Share this book</h2>
-    <input type="text" id="share-user" placeholder="username" required>
-    <div class="error-line" id="share-error"></div>
-    <div style="display:flex; gap:8px; justify-content:flex-end">
-      <button class="btn-ghost" type="button" data-close-dialog="cancel">Cancel</button>
-      <button class="btn-primary" type="submit">Share</button>
+  <button class="btn-ghost detail-close" id="share-close" type="button" aria-label="Close">✕</button>
+  <h2 id="share-dialog-title">Share this book</h2>
+  <div class="admin-tabs share-tabs" id="share-tabs" role="tablist">
+    <button class="btn-ghost admin-tab active" id="share-tab-user" data-share-tab="user" role="tab" aria-selected="true" type="button">User</button>
+    <button class="btn-ghost admin-tab" id="share-tab-public" data-share-tab="public" role="tab" aria-selected="false" type="button">Public Link</button>
+  </div>
+  <div id="share-user-tab">
+    <form id="share-form">
+      <input type="text" id="share-user" placeholder="username" required>
+      <div class="error-line" id="share-error"></div>
+      <div style="display:flex; gap:8px; justify-content:flex-end">
+        <button class="btn-ghost" type="button" data-close-dialog="cancel">Cancel</button>
+        <button class="btn-primary" type="submit">Share</button>
+      </div>
+    </form>
+  </div>
+  <div id="share-public-tab" hidden>
+    <form id="public-link-form" class="admin-stack">
+      <input type="text" id="pl-label" placeholder="Label (optional)" maxlength="120">
+      <div class="sd-grid2">
+        <label>Expires
+          <select id="pl-expires">
+            <option value="24">24 hours</option>
+            <option value="168" selected>7 days</option>
+            <option value="720">30 days</option>
+            <option value="">Never</option>
+          </select>
+        </label>
+        <label>Max downloads
+          <input type="number" id="pl-max-dl" min="1" placeholder="Unlimited">
+        </label>
+      </div>
+      <input type="password" id="pl-password" placeholder="Password (optional)" autocomplete="new-password">
+      <div class="error-line" id="pl-error" role="alert"></div>
+      <div style="display:flex; gap:8px; justify-content:flex-end">
+        <button class="btn-ghost" type="button" data-close-dialog="cancel">Cancel</button>
+        <button class="btn-primary" id="pl-create-btn" type="submit">Create link</button>
+      </div>
+    </form>
+    <div id="pl-created" class="token-shown" hidden>
+      <div class="result-sub">Share URL (copy now — token is shown once):</div>
+      <div class="pl-url-row">
+        <input type="text" id="pl-created-url" readonly aria-label="Public share URL">
+        <button class="btn-ghost" id="pl-copy-url" type="button">Copy</button>
+      </div>
+    </div>
+    <div id="pl-links-wrap" class="pl-links-wrap">
+      <h3>Active &amp; recent links</h3>
+      <div id="pl-links-list" class="admin-table"></div>
+    </div>
+  </div>
+</dialog>
+
+<dialog id="collection-share-dialog">
+  <button class="btn-ghost detail-close" id="col-share-close" type="button" aria-label="Close">✕</button>
+  <h2 id="col-share-title">Share collection</h2>
+  <form id="col-share-form" class="admin-stack">
+    <input type="text" id="col-share-user" placeholder="Household username" required>
+    <label class="check-row"><input type="checkbox" id="col-share-can-edit"> Allow editing (add/remove books)</label>
+    <div class="error-line" id="col-share-error" role="alert"></div>
+    <div class="au-actions" style="justify-content:space-between; flex-wrap:wrap">
+      <button class="btn-ghost" id="col-public-link-btn" type="button">Create Public Link…</button>
+      <button class="btn-primary" id="col-share-submit" type="submit">Share</button>
     </div>
   </form>
+  <div class="pl-links-wrap">
+    <h3>Shared with</h3>
+    <div id="col-shares-list" class="admin-table"></div>
+  </div>
 </dialog>
 
 <dialog id="collection-dialog">
@@ -534,24 +725,98 @@ addEventListener("load", () => setTimeout(() => {
     </div>
   </div>
   <p id="sd-desc-ro" class="detail-desc"></p>
+  <section id="sd-formats-sec">
+    <div class="sd-formats-head">
+      <h3>Editions &amp; formats</h3>
+      <div class="au-actions">
+        <button class="btn-ghost" id="sd-group-btn" type="button">Link format…</button>
+        <button class="btn-ghost" id="sd-ungroup-btn" type="button" hidden>Unlink</button>
+      </div>
+    </div>
+    <div id="sd-formats-list" class="sd-formats-list"></div>
+    <div id="sd-group-picker" class="sd-group-picker" hidden>
+      <select id="sd-group-select" aria-label="Choose book to link"></select>
+      <button class="btn-primary" id="sd-group-confirm" type="button">Link</button>
+      <button class="btn-ghost" id="sd-group-cancel" type="button">Cancel</button>
+    </div>
+  </section>
+  <section id="sd-journal-sec">
+    <h3>Reading journal</h3>
+    <form id="sd-journal-form" class="sd-form">
+      <div class="sd-grid2">
+        <label>Started <input type="date" id="sd-started-at"></label>
+        <label>Finished <input type="date" id="sd-finished-at"></label>
+      </div>
+      <label>Tags <input type="text" id="sd-tags" placeholder="sci-fi, hugo, comfort read" maxlength="1000"></label>
+      <label>Review <textarea id="sd-review" rows="3" maxlength="8000" placeholder="Your notes or review…"></textarea></label>
+      <div class="sd-form-foot"><button class="btn-primary" id="sd-journal-save" type="submit">Save journal</button></div>
+    </form>
+    <div class="sd-rereads-head">
+      <span class="result-sub" id="sd-reread-count"></span>
+      <button class="btn-ghost" id="sd-reread-add" type="button">+ Log read</button>
+    </div>
+    <form id="sd-reread-form" class="sd-form sd-reread-form" hidden>
+      <div class="sd-grid2">
+        <label>Started <input type="date" id="sd-reread-started"></label>
+        <label>Finished <input type="date" id="sd-reread-finished"></label>
+        <label>Rating <input type="number" id="sd-reread-rating" min="0" max="5" step="0.5" placeholder="0–5"></label>
+      </div>
+      <label>Notes <input type="text" id="sd-reread-notes" maxlength="4000" placeholder="Session notes (optional)"></label>
+      <div class="au-actions">
+        <button class="btn-ghost" id="sd-reread-cancel" type="button">Cancel</button>
+        <button class="btn-primary" type="submit">Save entry</button>
+      </div>
+    </form>
+    <div id="sd-rereads-list" class="sd-rereads-list"></div>
+  </section>
   <section id="sd-edit-sec" hidden>
     <div class="sd-tools">
+      <button class="btn-ghost" id="sd-match-meta" type="button">Match metadata…</button>
       <button class="btn-ghost" id="sd-remeta" type="button">Re-fetch metadata</button>
       <button class="btn-ghost" id="sd-recover" type="button">Re-fetch cover</button>
+      <button class="btn-ghost lock-btn" id="sd-lock-cover" type="button" data-lock-field="cover" aria-pressed="false" title="Lock cover from auto-refresh">🔓 Cover</button>
       <label class="btn-ghost sd-upload-label">Upload cover<input type="file" id="sd-cover-file" class="visually-hidden" accept="image/jpeg,image/png,image/webp,image/gif"></label>
+      <button class="btn-ghost" id="sd-export-obsidian" type="button">Export Obsidian notes</button>
     </div>
     <form id="sd-form" class="sd-form">
-      <label>Title <input type="text" id="sd-in-title" required></label>
-      <label>Authors <input type="text" id="sd-in-authors"></label>
-      <div class="sd-grid2">
-        <label>Series <input type="text" id="sd-in-series"></label>
-        <label>Series # <input type="number" step="0.1" id="sd-in-series-index"></label>
-        <label>Categories <input type="text" id="sd-in-categories"></label>
-        <label>Year <input type="number" id="sd-in-year"></label>
-        <label>Language <input type="text" id="sd-in-language"></label>
-        <label>ISBN <input type="text" id="sd-in-isbn"></label>
+      <div class="sd-field">
+        <div class="sd-field-head"><label for="sd-in-title">Title</label><button type="button" class="btn-ghost lock-btn" data-lock-field="title" aria-pressed="false" title="Lock title from auto-refresh">🔓</button></div>
+        <input type="text" id="sd-in-title" required>
       </div>
-      <label>Description <textarea id="sd-in-desc" rows="3"></textarea></label>
+      <div class="sd-field">
+        <div class="sd-field-head"><label for="sd-in-authors">Authors</label><button type="button" class="btn-ghost lock-btn" data-lock-field="authors" aria-pressed="false" title="Lock authors from auto-refresh">🔓</button></div>
+        <input type="text" id="sd-in-authors">
+      </div>
+      <div class="sd-grid2">
+        <div class="sd-field">
+          <div class="sd-field-head"><label for="sd-in-series">Series</label><button type="button" class="btn-ghost lock-btn" data-lock-field="series" aria-pressed="false" title="Lock series from auto-refresh">🔓</button></div>
+          <input type="text" id="sd-in-series">
+        </div>
+        <div class="sd-field">
+          <div class="sd-field-head"><label for="sd-in-series-index">Series #</label><button type="button" class="btn-ghost lock-btn" data-lock-field="series_index" aria-pressed="false" title="Lock series index from auto-refresh">🔓</button></div>
+          <input type="number" step="0.1" id="sd-in-series-index">
+        </div>
+        <div class="sd-field">
+          <div class="sd-field-head"><label for="sd-in-categories">Categories</label><button type="button" class="btn-ghost lock-btn" data-lock-field="categories" aria-pressed="false" title="Lock categories from auto-refresh">🔓</button></div>
+          <input type="text" id="sd-in-categories">
+        </div>
+        <div class="sd-field">
+          <div class="sd-field-head"><label for="sd-in-year">Year</label><button type="button" class="btn-ghost lock-btn" data-lock-field="year" aria-pressed="false" title="Lock year from auto-refresh">🔓</button></div>
+          <input type="number" id="sd-in-year">
+        </div>
+        <div class="sd-field">
+          <div class="sd-field-head"><label for="sd-in-language">Language</label><button type="button" class="btn-ghost lock-btn" data-lock-field="language" aria-pressed="false" title="Lock language from auto-refresh">🔓</button></div>
+          <input type="text" id="sd-in-language">
+        </div>
+        <div class="sd-field">
+          <div class="sd-field-head"><label for="sd-in-isbn">ISBN</label><button type="button" class="btn-ghost lock-btn" data-lock-field="isbn" aria-pressed="false" title="Lock ISBN from auto-refresh">🔓</button></div>
+          <input type="text" id="sd-in-isbn">
+        </div>
+      </div>
+      <div class="sd-field">
+        <div class="sd-field-head"><label for="sd-in-desc">Description</label><button type="button" class="btn-ghost lock-btn" data-lock-field="description" aria-pressed="false" title="Lock description from auto-refresh">🔓</button></div>
+        <textarea id="sd-in-desc" rows="3"></textarea>
+      </div>
       <div class="sd-form-foot"><button class="btn-primary" type="submit" id="sd-save">Save metadata</button></div>
     </form>
   </section>
@@ -650,9 +915,78 @@ addEventListener("load", () => setTimeout(() => {
   </div>
 </dialog>
 
+<dialog id="smart-shelf-dialog">
+  <button class="btn-ghost detail-close" id="ss-close" type="button" aria-label="Close">✕</button>
+  <h2 id="ss-title">New Smart Shelf</h2>
+  <div class="ss-presets" id="ss-presets">
+    <span class="result-sub">Presets:</span>
+    <button class="chip" type="button" data-ss-preset="unread-epub">Unread EPUBs</button>
+    <button class="chip" type="button" data-ss-preset="top-rated">Top Rated 4★+</button>
+    <button class="chip" type="button" data-ss-preset="recent-30">Added Last 30 Days</button>
+    <button class="chip" type="button" data-ss-preset="in-progress">In Progress</button>
+  </div>
+  <form id="ss-form" class="admin-stack">
+    <label>Name <input type="text" id="ss-name" maxlength="80" placeholder="e.g. Unread Sci-Fi" required></label>
+    <div class="sd-grid2">
+      <label>Match
+        <select id="ss-match">
+          <option value="all">Match ALL rules (AND)</option>
+          <option value="any">Match ANY rule (OR)</option>
+        </select>
+      </label>
+      <label>Sort by
+        <select id="ss-sort">
+          <option value="recent">Recently added</option>
+          <option value="title">Title</option>
+          <option value="author">Author</option>
+          <option value="rating">Rating</option>
+          <option value="year">Year</option>
+          <option value="progress">Progress</option>
+        </select>
+      </label>
+    </div>
+    <div class="ss-rules-head">
+      <span>Rules</span>
+      <button class="btn-ghost" id="ss-add-rule" type="button">+ Add rule</button>
+    </div>
+    <div id="ss-rules" class="ss-rules"></div>
+    <div class="ss-preview-bar">
+      <span class="result-sub" id="ss-preview-count">0 matching books</span>
+    </div>
+    <div class="error-line" id="ss-error" role="alert"></div>
+    <div class="au-actions ss-foot">
+      <button class="btn-danger" id="ss-delete" type="button" hidden>Delete</button>
+      <span class="spacer"></span>
+      <button class="btn-ghost" type="button" data-close-dialog="cancel">Cancel</button>
+      <button class="btn-primary" id="ss-save" type="submit">Save</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="meta-match-dialog">
+  <button class="btn-ghost detail-close" id="mm-close" type="button" aria-label="Close">✕</button>
+  <h2>Match metadata</h2>
+  <form id="mm-search-form" class="mm-search-row">
+    <input type="text" id="mm-query" placeholder="Title, author, or ISBN" autocomplete="off">
+    <button class="btn-primary" id="mm-search" type="submit">Search</button>
+  </form>
+  <div id="mm-status" class="result-sub" role="status" aria-live="polite"></div>
+  <div id="mm-results" class="mm-results"></div>
+  <div id="mm-fields-wrap" class="mm-fields-wrap" hidden>
+    <div class="mm-fields-head">Fields to apply from selected match</div>
+    <div id="mm-fields" class="mm-fields"></div>
+  </div>
+  <div class="mm-foot">
+    <label class="check-row"><input type="checkbox" id="mm-lock" checked> Lock applied fields</label>
+    <span class="spacer"></span>
+    <button class="btn-ghost" type="button" data-close-dialog="cancel">Cancel</button>
+    <button class="btn-primary" id="mm-apply" type="button" disabled>Apply selected</button>
+  </div>
+</dialog>
+
 <div id="transfers" aria-live="polite"></div>
 <div id="toast-region" popover="manual" aria-live="polite" aria-atomic="true"></div>
 
-<script type="module" src="/app.js?v=37"></script>
+<script type="module" src="/app.js?v=45"></script>
 </body>
 </html>

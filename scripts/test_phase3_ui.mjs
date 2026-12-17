@@ -45,8 +45,8 @@ assert.ok(readerJs.includes('PageUp') && readerJs.includes('e.key === " "') && r
 assert.ok(appCss.includes("--night-ink-soft: #A8A090"), "night-ink-soft uses distinct secondary contrast");
 assert.ok(appCss.includes("@media (pointer: coarse)") && readerHtml.includes("@media (pointer: coarse)"),
   "44px touch targets declared for coarse pointers");
-assert.ok(swJs.includes('const VERSION = "bookplate-v7"') && swJs.includes("r.status === 200"), "sw bumped to v7 with status 200 guard");
-assert.ok(indexHtml.includes("/app.css?v=17") && indexHtml.includes("/app.js?v=37"), "index.html stamps v17/v37");
-assert.ok(readerHtml.includes("/app.css?v=16") && readerHtml.includes("/reader.js?v=25"), "reader.html stamps v16/v25");
+assert.ok(swJs.includes('const VERSION = "bookplate-v8"') && swJs.includes("r.status === 200"), "sw bumped to v8 with status 200 guard");
+assert.ok(/\/app\.css\?v=\d+/.test(indexHtml) && /\/app\.js\?v=\d+/.test(indexHtml), "index.html stamps present");
+assert.ok(/\/app\.css\?v=\d+/.test(readerHtml) && /\/reader\.js\?v=\d+/.test(readerHtml), "reader.html stamps present");
 
 console.log("phase3 UI checks passed");

@@ -144,11 +144,8 @@ def purge_from_trash(book_id: int, user=UserDep):
         if not row:
             raise HTTPException(404, "not found in trash")
         con.execute("DELETE FROM user_books WHERE user_id=? AND book_id=?", (user["id"], book_id))
-        left = con.execute("SELECT COUNT(*) c FROM user_books WHERE book_id=?", (book_id,)).fetchone()["c"]
-        shared = con.execute("SELECT COUNT(*) c FROM shares WHERE book_id=?", (book_id,)).fetchone()["c"]
-        if left == 0 and shared == 0:
-            con.execute("DELETE FROM books WHERE id=?", (book_id,))
-            unlink_targets = services.unlink_book_files(row["sha256"], row["ext"], row["cover_ext"])
+        services.prune_book_collection_memberships(con, book_id, user["id"])
+        unlink_targets = services.cleanup_unreferenced_books(con, [book_id])
     for p in unlink_targets:
         p.unlink(missing_ok=True)
     return {"ok": True}
@@ -164,15 +161,14 @@ def empty_trash(user=UserDep):
                WHERE ub.user_id=? AND ub.deleted_at IS NOT NULL""",
             (user["id"],),
         ).fetchall()
+        trashed_ids: list[int] = []
         for row in trashed:
             bid = row["id"]
+            trashed_ids.append(bid)
             con.execute("DELETE FROM user_books WHERE user_id=? AND book_id=?", (user["id"], bid))
+            services.prune_book_collection_memberships(con, bid, user["id"])
             purged += 1
-            left = con.execute("SELECT COUNT(*) c FROM user_books WHERE book_id=?", (bid,)).fetchone()["c"]
-            shared = con.execute("SELECT COUNT(*) c FROM shares WHERE book_id=?", (bid,)).fetchone()["c"]
-            if left == 0 and shared == 0:
-                con.execute("DELETE FROM books WHERE id=?", (bid,))
-                unlink_targets.extend(services.unlink_book_files(row["sha256"], row["ext"], row["cover_ext"]))
+        unlink_targets = services.cleanup_unreferenced_books(con, trashed_ids)
     for p in unlink_targets:
         p.unlink(missing_ok=True)
     return {"ok": True, "purged": purged}

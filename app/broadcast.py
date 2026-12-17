@@ -21,7 +21,7 @@ def resolve_recipients(
 ) -> tuple[list[dict], list[dict], bool]:
     """Resolve active-user recipients and skipped active users for a target mode."""
     ext = (book_ext or "").lower().lstrip(".")
-    kindle_format_ok = ext in kindle.SENDEXTS
+    kindle_format_ok = ext in kindle.SENDEXTS or ext in kindle.CONVERTIBLE_TO_EPUB
     users = con.execute(
         "SELECT id, username, email FROM users WHERE status='active' ORDER BY id"
     ).fetchall()
@@ -234,9 +234,43 @@ def process_one_broadcast(job_id: int | None = None) -> bool:
         _finalize_job(job, str(e))
         return True
 
-    data = path.read_bytes()
-    filename = kindle._ascii_name(book["title"], book["authors"], book["ext"])
-    subject = job["subject"] or book["title"]
+    book_dict = dict(book)
+    ext = (book_dict.get("ext") or "").lower().lstrip(".")
+    cover_file = (
+        storage.cover_path(book_dict["sha256"], book_dict["cover_ext"], mkdir=False)
+        if book_dict.get("cover_ext")
+        else None
+    )
+    has_kindle = any(r.get("channel") == "kindle" for r in pending)
+    has_email = any(r.get("channel") != "kindle" for r in pending)
+
+    email_payload: tuple[bytes, str, str] | None = None
+    kindle_payload: tuple[bytes, str, str] | None = None
+    try:
+        if ext == "epub":
+            epub_bytes, out_ext = kindle.prepare_kindle_payload(path, book_dict, cover_file)
+            fname = kindle._ascii_name(book_dict["title"], book_dict["authors"], out_ext)
+            email_payload = (epub_bytes, fname, out_ext)
+            kindle_payload = email_payload
+        else:
+            if has_email:
+                raw_bytes = path.read_bytes()
+                raw_name = kindle._ascii_name(book_dict["title"], book_dict["authors"], ext)
+                email_payload = (raw_bytes, raw_name, ext)
+            if has_kindle:
+                k_bytes, k_ext = kindle.prepare_kindle_payload(path, book_dict, cover_file)
+                k_name = kindle._ascii_name(book_dict["title"], book_dict["authors"], k_ext)
+                kindle_payload = (k_bytes, k_name, k_ext)
+        for payload in (email_payload, kindle_payload):
+            if payload is not None and len(payload[0]) > kindle.MAX_SIZE:
+                raise kindle.KindleError("prepared file exceeds Amazon's 50 MB email attachment limit")
+    except Exception as e:
+        err_msg = f"Failed to prepare book attachment: {e}"
+        _fail_pending_recipients(bid, [r["id"] for r in pending], err_msg)
+        _finalize_job(job, err_msg)
+        return True
+
+    subject = job["subject"] or book_dict["title"]
     body = job["message"] or "Sent from Bookplate."
 
     stack = ExitStack()
@@ -250,8 +284,10 @@ def process_one_broadcast(job_id: int | None = None) -> bool:
             return True
 
         for idx, rec in enumerate(pending):
+            payload = kindle_payload if rec.get("channel") == "kindle" else email_payload
+            data, filename, send_ext = payload
             msg = kindle.build_book_message(
-                data, filename, book["ext"], cfg[3], rec["email"], subject, body
+                data, filename, send_ext, cfg[3], rec["email"], subject, body
             )
             try:
                 if smtp is None:

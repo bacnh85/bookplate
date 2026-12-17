@@ -3,6 +3,7 @@ import asyncio
 import base64
 import hashlib
 import html
+import json
 import re
 import textwrap
 import zipfile
@@ -425,6 +426,301 @@ async def _openlibrary(title: str, author: str) -> dict | None:
             }
     except Exception:
         return None
+
+
+def _norm_candidate(
+    *,
+    source: str,
+    title: str = "",
+    authors: str = "",
+    isbn: str = "",
+    language: str = "",
+    categories: str = "",
+    description: str = "",
+    year: int | None = None,
+    series: str = "",
+    series_index: float | None = None,
+    cover_url: str | None = None,
+) -> dict:
+    return {
+        "source": source,
+        "title": str(title or "").strip(),
+        "authors": str(authors or "").strip(),
+        "isbn": str(isbn or "").replace("-", "").strip(),
+        "language": str(language or "").strip(),
+        "categories": str(categories or "").strip(),
+        "description": re.sub(r"<[^>]+>", "", str(description or "")).strip(),
+        "year": year if isinstance(year, int) and 0 < year < 3000 else None,
+        "series": str(series or "").strip(),
+        "series_index": series_index,
+        "cover_url": cover_url or None,
+    }
+
+
+def _pick_isbn(identifiers: list) -> str:
+    isbn13 = ""
+    isbn10 = ""
+    for item in identifiers or []:
+        if isinstance(item, dict):
+            kind = str(item.get("type") or "").upper()
+            val = str(item.get("identifier") or "").replace("-", "").strip()
+            if kind == "ISBN_13" and val:
+                isbn13 = isbn13 or val
+            elif kind == "ISBN_10" and val:
+                isbn10 = isbn10 or val
+        elif isinstance(item, str):
+            val = item.replace("-", "").strip()
+            if len(val) == 13 and val.isdigit():
+                isbn13 = isbn13 or val
+            elif len(val) == 10:
+                isbn10 = isbn10 or val
+    return isbn13 or isbn10
+
+
+async def _hardcover_search(query: str, isbn: str = "", limit: int = 5) -> list[dict]:
+    raw_key = settings.get("hardcover.api_key").strip()
+    if not raw_key:
+        return []
+    token = re.sub(r"^Bearer\s+", "", raw_key, flags=re.I).strip()
+    q = (query or isbn).strip()
+    if not q or not token:
+        return []
+    gql = (
+        "query SearchBooks($q: String!, $limit: Int!) { "
+        "search(query: $q, query_type: \"Book\", per_page: $limit) { results } }"
+    )
+    try:
+        async with httpx.AsyncClient(timeout=8) as cx:
+            r = await cx.post(
+                "https://api.hardcover.app/v1/graphql",
+                headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+                json={"query": gql, "variables": {"q": q, "limit": max(1, min(15, limit))}},
+            )
+            if r.status_code != 200:
+                return []
+            payload = r.json()
+    except Exception:
+        return []
+
+    raw_results = (((payload or {}).get("data") or {}).get("search") or {}).get("results")
+    if isinstance(raw_results, str):
+        try:
+            raw_results = json.loads(raw_results)
+        except Exception:
+            return []
+    if isinstance(raw_results, dict):
+        hits = raw_results.get("hits") or []
+        docs = [h.get("document") if isinstance(h, dict) and "document" in h else h for h in hits]
+    elif isinstance(raw_results, list):
+        docs = raw_results
+    else:
+        return []
+
+    out: list[dict] = []
+    for d in docs[:limit]:
+        if not isinstance(d, dict):
+            continue
+        title = d.get("title") or ""
+        if not title:
+            continue
+        author_names = d.get("author_names")
+        if isinstance(author_names, list):
+            authors = ", ".join(str(a).strip() for a in author_names if str(a).strip())
+        elif isinstance(d.get("authors"), list):
+            authors = ", ".join(
+                (a.get("name", "") if isinstance(a, dict) else str(a)).strip()
+                for a in d["authors"] if a
+            )
+        else:
+            authors = str(d.get("authors") or "")
+
+        year_val = d.get("release_year")
+        year = None
+        if isinstance(year_val, int):
+            year = year_val
+        elif year_val and str(year_val)[:4].isdigit():
+            year = int(str(year_val)[:4])
+
+        isbn_val = (
+            d.get("isbn_13")
+            or d.get("isbn_10")
+            or _pick_isbn(d.get("isbns") or [])
+            or ""
+        )
+        cats_raw = []
+        for field in ("genres", "tags"):
+            vals = d.get(field) or []
+            if isinstance(vals, list):
+                for item in vals:
+                    name = item.get("name", "") if isinstance(item, dict) else str(item)
+                    name = name.strip()
+                    if name and name not in cats_raw:
+                        cats_raw.append(name)
+
+        series = ""
+        series_index = None
+        fs = d.get("featured_series")
+        if isinstance(fs, dict):
+            s_obj = fs.get("series")
+            if isinstance(s_obj, dict):
+                series = str(s_obj.get("name") or "").strip()
+            elif isinstance(s_obj, str):
+                series = s_obj.strip()
+            else:
+                series = str(fs.get("series_name") or "").strip()
+            if fs.get("position") is not None:
+                try:
+                    series_index = float(fs["position"])
+                except (TypeError, ValueError):
+                    pass
+        elif isinstance(d.get("series_names"), list) and d["series_names"]:
+            series = str(d["series_names"][0] or "").strip()
+        elif isinstance(d.get("series"), str):
+            series = d["series"].strip()
+        if series_index is None and d.get("series_index") is not None:
+            try:
+                series_index = float(d["series_index"])
+            except (TypeError, ValueError):
+                pass
+
+        img = d.get("image")
+        cover_url = img.get("url") if isinstance(img, dict) else (img if isinstance(img, str) else d.get("cover_url"))
+
+        out.append(_norm_candidate(
+            source="hardcover",
+            title=title,
+            authors=authors,
+            isbn=str(isbn_val),
+            language=str(d.get("language") or ""),
+            categories=", ".join(cats_raw[:8]),
+            description=str(d.get("description") or ""),
+            year=year,
+            series=series,
+            series_index=series_index,
+            cover_url=cover_url,
+        ))
+    return out
+
+
+async def _google_candidates(query: str, isbn: str = "", limit: int = 5) -> list[dict]:
+    q = query.strip()
+    if isbn and not q:
+        q = f"isbn:{isbn.strip()}"
+    elif isbn and isbn.strip() not in q:
+        q = f"{q} isbn:{isbn.strip()}"
+    if not q:
+        return []
+    try:
+        async with httpx.AsyncClient(timeout=8) as cx:
+            r = await cx.get(
+                "https://www.googleapis.com/books/v1/volumes",
+                params={"q": q, "maxResults": max(1, min(10, limit))},
+            )
+            if r.status_code != 200:
+                return []
+            items = r.json().get("items") or []
+    except Exception:
+        return []
+
+    out: list[dict] = []
+    for item in items[:limit]:
+        vi = item.get("volumeInfo") or {}
+        title = vi.get("title") or ""
+        if not title:
+            continue
+        pub_date = str(vi.get("publishedDate") or "")
+        year = int(pub_date[:4]) if len(pub_date) >= 4 and pub_date[:4].isdigit() else None
+        imgs = vi.get("imageLinks") or {}
+        cover_url = imgs.get("thumbnail") or imgs.get("smallThumbnail")
+        out.append(_norm_candidate(
+            source="google",
+            title=title,
+            authors=", ".join(vi.get("authors") or []),
+            isbn=_pick_isbn(vi.get("industryIdentifiers") or []),
+            language=vi.get("language") or "",
+            categories=", ".join(vi.get("categories") or []),
+            description=vi.get("description") or "",
+            year=year,
+            cover_url=cover_url,
+        ))
+    return out
+
+
+async def _openlibrary_candidates(query: str, isbn: str = "", limit: int = 5) -> list[dict]:
+    q = query.strip()
+    if not q and not isbn.strip():
+        return []
+    params: dict[str, str | int] = {"limit": max(1, min(10, limit))}
+    if isbn.strip() and not q:
+        params["isbn"] = isbn.strip()
+    else:
+        params["q"] = q
+    try:
+        async with httpx.AsyncClient(timeout=8, follow_redirects=True) as cx:
+            r = await cx.get("https://openlibrary.org/search.json", params=params)
+            if r.status_code != 200:
+                return []
+            docs = r.json().get("docs") or []
+    except Exception:
+        return []
+
+    out: list[dict] = []
+    for d in docs[:limit]:
+        title = d.get("title") or ""
+        if not title:
+            continue
+        langs = d.get("language") or []
+        lang = str(langs[0]) if isinstance(langs, list) and langs else ""
+        fs = d.get("first_sentence")
+        desc = fs[0] if isinstance(fs, list) and fs else (fs if isinstance(fs, str) else "")
+        out.append(_norm_candidate(
+            source="openlibrary",
+            title=title,
+            authors=", ".join((d.get("author_name") or [])[:3]),
+            isbn=_pick_isbn(d.get("isbn") or []),
+            language=lang,
+            categories=", ".join((d.get("subject") or [])[:8]),
+            description=desc,
+            year=d.get("first_publish_year"),
+            cover_url=(f"https://covers.openlibrary.org/b/id/{d['cover_i']}-L.jpg"
+                       if d.get("cover_i") else None),
+        ))
+    return out
+
+
+async def search_candidates(query: str, isbn: str = "", author: str = "", limit: int = 8) -> list[dict]:
+    """Query enabled metadata providers concurrently and return normalized candidates."""
+    q = (query or "").strip()
+    a = (author or "").strip()
+    if a and a.lower() not in q.lower():
+        q = f"{q} {a}".strip()
+    per_provider = max(3, min(limit, 5))
+    results = await asyncio.gather(
+        _hardcover_search(q, isbn=isbn, limit=per_provider),
+        _google_candidates(q, isbn=isbn, limit=per_provider),
+        _openlibrary_candidates(q, isbn=isbn, limit=per_provider),
+        return_exceptions=True,
+    )
+    buckets = [r for r in results if isinstance(r, list) and r]
+    merged: list[dict] = []
+    seen: set[tuple[str, str, str, str]] = set()
+    idx = 0
+    while len(merged) < limit and buckets:
+        added_any = False
+        for bucket in buckets:
+            if idx < len(bucket):
+                c = bucket[idx]
+                key = (c["source"], c["title"].lower(), c["authors"].lower(), c["isbn"])
+                if key not in seen:
+                    seen.add(key)
+                    merged.append(c)
+                    if len(merged) >= limit:
+                        break
+                added_any = True
+        if not added_any:
+            break
+        idx += 1
+    return merged
 
 
 def _fill(meta: dict, got: dict) -> None:

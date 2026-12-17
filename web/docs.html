@@ -282,6 +282,39 @@ curl -H "Authorization: Bearer bp_YOUR_TOKEN" -H "Content-Type: application/json
   <em>Admin → App settings</em>; sending stays disabled until then.</p>
 </section>
 
+<section data-doc="kobo" hidden>
+  <h3>Kobo wireless sync</h3>
+  <p>Bookplate can emulate the Kobo Store API so your Kobo e-reader downloads books directly
+  over Wi-Fi (with optional on-the-fly <strong>KEPUB</strong> conversion for EPUBs) and syncs
+  reading progress both ways.</p>
+
+  <h4>One-time setup</h4>
+  <ol>
+    <li><strong>Generate a sync URL</strong> — open <em>Settings → Kindle devices → Kobo Sync</em>
+    and click <strong>Generate sync URL</strong>. Copy the shown URL / configuration snippet
+    immediately (the raw token is shown once and stored hashed).</li>
+    <li><strong>Connect your Kobo via USB</strong> — open the hidden folder
+    <code>.kobo/Kobo/Kobo eReader.conf</code> on the Kobo drive in a text editor.</li>
+    <li><strong>Set <code>api_endpoint</code></strong> — under <code>[OneStoreServices]</code>,
+    replace (or add) the <code>api_endpoint=</code> line with the snippet Bookplate gave you:
+    <pre><code>[OneStoreServices]
+api_endpoint=https://&lt;your-server&gt;/kobo/kobo_YOUR_TOKEN</code></pre></li>
+    <li><strong>Eject and sync</strong> — safely eject your Kobo and tap the <strong>Sync</strong>
+    icon on your device. Compatible books (EPUB/KEPUB, PDF, CBZ) from your chosen shelf source
+    appear on your Kobo.</li>
+  </ol>
+
+  <h4>Options &amp; security</h4>
+  <ul>
+    <li><strong>Shelf filter</strong> — sync all compatible books, a specific Collection, or a
+    Smart Shelf under <em>Settings → Kindle devices → Kobo Sync</em>.</li>
+    <li><strong>On-the-fly KEPUB</strong> — converts EPUBs to KEPUB on download for native Kobo
+    footnotes, reading stats, and chapter progress.</li>
+    <li><strong>Rotate or revoke</strong> — your sync URL carries your account's Kobo token;
+    treat it like a password and rotate or revoke it anytime in Settings.</li>
+  </ul>
+</section>
+
 <section data-doc="selfhost" hidden>
   <h3>Self-hosting</h3>
   <p>Bookplate ships as a multi-arch Docker image (<code>amd64</code> + <code>arm64</code>
