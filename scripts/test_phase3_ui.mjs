@@ -45,7 +45,7 @@ assert.ok(readerJs.includes('PageUp') && readerJs.includes('e.key === " "') && r
 assert.ok(appCss.includes("--night-ink-soft: #A8A090"), "night-ink-soft uses distinct secondary contrast");
 assert.ok(appCss.includes("@media (pointer: coarse)") && readerHtml.includes("@media (pointer: coarse)"),
   "44px touch targets declared for coarse pointers");
-assert.ok(swJs.includes('const VERSION = "bookplate-v8"') && swJs.includes("r.status === 200"), "sw bumped to v8 with status 200 guard");
+assert.ok(/const VERSION = "bookplate-v(?:8|9|\d{2,})";/.test(swJs) && swJs.includes("r.status === 200"), "sw bumped to >=v8 with status 200 guard");
 assert.ok(/\/app\.css\?v=\d+/.test(indexHtml) && /\/app\.js\?v=\d+/.test(indexHtml), "index.html stamps present");
 assert.ok(/\/app\.css\?v=\d+/.test(readerHtml) && /\/reader\.js\?v=\d+/.test(readerHtml), "reader.html stamps present");
 

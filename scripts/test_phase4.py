@@ -286,6 +286,148 @@ class Phase4Tests(unittest.TestCase):
         books = self.client.get("/api/books", headers=self.user_headers).json()
         self.assertTrue(any(x["title"] == "Watched Import" for x in books))
 
+    def test_08_replace_book_endpoint_migrates_and_trashes(self):
+        pdf1 = _make_pdf_bytes("Replace Original v1")
+        pdf2 = _make_pdf_bytes("Replace Revised v2")
+        up = self.client.post(
+            "/api/books",
+            headers=self.user_headers,
+            files={"file": ("v1.pdf", pdf1, "application/pdf")},
+        )
+        self.assertEqual(up.status_code, 200)
+        bid1 = up.json()["book"]["id"]
+
+        col = self.client.post(
+            "/api/collections",
+            headers=self.user_headers,
+            json={"name": "Replace Col"},
+        ).json()
+        self.client.post(
+            f"/api/collections/{col['id']}/books",
+            headers=self.user_headers,
+            json={"book_id": bid1},
+        )
+        self.client.put(
+            f"/api/books/{bid1}/meta",
+            headers=self.user_headers,
+            json={"status": "reading", "rating": 4.5, "review": "keep me"},
+        )
+        self.client.post(
+            f"/api/books/{bid1}/reads",
+            headers=self.user_headers,
+            json={"started_at": "2026-01-01", "notes": "first pass"},
+        )
+
+        # Identical file replacement is a no-op
+        same = self.client.post(
+            f"/api/books/{bid1}/replace",
+            headers=self.user_headers,
+            files={"file": ("v1.pdf", pdf1, "application/pdf")},
+        )
+        self.assertEqual(same.status_code, 200)
+        self.assertIsNone(same.json()["replaced_book_id"])
+
+        # Bad magic bytes rejected cleanly
+        bad = self.client.post(
+            f"/api/books/{bid1}/replace",
+            headers=self.user_headers,
+            files={"file": ("bad.pdf", b"NOT A PDF", "application/pdf")},
+        )
+        self.assertEqual(bad.status_code, 400)
+
+        # Stranger cannot replace user's book
+        stranger, stranger_tok = _create_user("repstranger")
+        stranger_hdrs = {"Authorization": f"Bearer {stranger_tok}"}
+        forbid = self.client.post(
+            f"/api/books/{bid1}/replace",
+            headers=stranger_hdrs,
+            files={"file": ("v2.pdf", pdf2, "application/pdf")},
+        )
+        self.assertEqual(forbid.status_code, 404)
+
+        # Valid replacement migrates collection, journal meta, and reading log, then trashes bid1
+        rep = self.client.post(
+            f"/api/books/{bid1}/replace",
+            headers=self.user_headers,
+            files={"file": ("v2.pdf", pdf2, "application/pdf")},
+        )
+        self.assertEqual(rep.status_code, 200)
+        rdata = rep.json()
+        bid2 = rdata["book"]["id"]
+        self.assertEqual(rdata["replaced_book_id"], bid1)
+        self.assertNotEqual(bid2, bid1)
+
+        b2 = self.client.get(f"/api/books/{bid2}", headers=self.user_headers).json()
+        self.assertEqual(b2["status"], "reading")
+        self.assertEqual(b2["rating"], 4.5)
+        self.assertEqual(b2["review"], "keep me")
+        reads = self.client.get(f"/api/books/{bid2}/reads", headers=self.user_headers).json()
+        self.assertEqual(len(reads), 1)
+        self.assertEqual(reads[0]["notes"], "first pass")
+        col_books = self.client.get(f"/api/collections/{col['id']}", headers=self.user_headers).json()["books"]
+        self.assertEqual([x["id"] for x in col_books], [bid2])
+        trash = self.client.get("/api/trash", headers=self.user_headers).json()
+        self.assertTrue(any(x["id"] == bid1 for x in trash))
+
+        # Cannot replace an already-trashed book (404) or unsupported ext (400)
+        self.assertEqual(
+            self.client.post(
+                f"/api/books/{bid1}/replace",
+                headers=self.user_headers,
+                files={"file": ("v3.pdf", pdf2, "application/pdf")},
+            ).status_code,
+            404,
+        )
+        self.assertEqual(
+            self.client.post(
+                f"/api/books/{bid2}/replace",
+                headers=self.user_headers,
+                files={"file": ("notes.txt", b"hello", "text/plain")},
+            ).status_code,
+            400,
+        )
+
+        # Even admin cannot replace a shared-only book they do not own in user_books
+        self.client.post(
+            f"/api/books/{bid2}/share",
+            headers=self.user_headers,
+            json={"username": self.admin["username"]},
+        )
+        self.assertEqual(
+            self.client.post(
+                f"/api/books/{bid2}/replace",
+                headers=self.admin_headers,
+                files={"file": ("adm.pdf", pdf1, "application/pdf")},
+            ).status_code,
+            404,
+        )
+
+        # Replace onto a book that already has partial user_book_meta: merges missing fields & reread_count
+        pdf3 = _make_pdf_bytes("Replace Target Three")
+        up3 = self.client.post(
+            "/api/books",
+            headers=self.user_headers,
+            files={"file": ("v3.pdf", pdf3, "application/pdf")},
+        )
+        bid3 = up3.json()["book"]["id"]
+        self.client.put(
+            f"/api/books/{bid3}/meta",
+            headers=self.user_headers,
+            json={"status": "want", "reread_count": 2},
+        )
+        rep3 = self.client.post(
+            f"/api/books/{bid2}/replace",
+            headers=self.user_headers,
+            files={"file": ("v3.pdf", pdf3, "application/pdf")},
+        )
+        self.assertEqual(rep3.status_code, 200)
+        b3 = self.client.get(f"/api/books/{bid3}", headers=self.user_headers).json()
+        self.assertEqual(b3["status"], "want")  # preserved existing status
+        self.assertEqual(b3["rating"], 4.5)  # merged missing rating from bid2
+        self.assertEqual(b3["review"], "keep me")  # merged missing review from bid2
+        self.assertEqual(b3["reread_count"], 2)  # preserved/summed reread_count
+        self.assertEqual(len(self.client.get(f"/api/books/{bid3}/reads", headers=self.user_headers).json()), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

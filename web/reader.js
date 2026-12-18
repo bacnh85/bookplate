@@ -3,6 +3,13 @@
    ?reader=1 prefers the server's linearized PDF derivative when present. */
 if ("serviceWorker" in navigator) addEventListener("load", () =>
   navigator.serviceWorker.register("/sw.js").catch(() => {}));
+import {
+  parsePdfCfi,
+  pdfHighlightClass,
+  buildPdfSearchRegex,
+  getPdfTextOffset,
+  wrapPdfTextSpan,
+} from "/js/utils.js?v=2";
 const $ = (s) => document.querySelector(s);
 let Overlayer = null;  // drawn types for annotations — set when foliate loads (openFoliate)
 const rawId = new URLSearchParams(location.search).get("id");
@@ -342,7 +349,78 @@ const annos = new Map();  // id -> {id, cfi, text, note, color, kind, shared, is
 let includeSharedAnnos = lsGet("reader-anno-shared") === "1";
 if ($("#anno-include-shared")) $("#anno-include-shared").checked = includeSharedAnnos;
 let selTimer = null, selRange = null, selCfi = "", selText = "", selIndex = -1;
-const ANNO_HIDDEN = () => view?.isFixedLayout;  // no text CFIs on fixed layout
+const IS_PDF = () => book.ext === "pdf";
+const ANNO_HIDDEN = () => view?.isFixedLayout && !IS_PDF();  // CBZ image-only; PDF & reflow enabled
+let pdfSearchQuery = "";
+
+function renderPdfHighlights(doc, pageIndex) {
+  if (!doc || pageIndex == null || !IS_PDF()) return;
+  const textLayer = doc.querySelector(".textLayer");
+  if (!textLayer) return;
+  for (const mark of textLayer.querySelectorAll("mark.bp-pdf-hl, mark.bp-pdf-search")) {
+    mark.replaceWith(...mark.childNodes);
+  }
+  textLayer.normalize();
+
+  for (const a of annos.values()) {
+    if (a.kind === "bookmark") continue;
+    const parsed = parsePdfCfi(a.cfi);
+    if (!parsed || parsed.index !== pageIndex) continue;
+    const cls = pdfHighlightClass(a.color, a.kind);
+    wrapPdfTextSpan(textLayer, parsed.start, parsed.end, () => {
+      const m = doc.createElement("mark");
+      m.className = cls;
+      m.dataset.annoId = String(a.id);
+      if (a.note) m.title = a.note;
+      m.addEventListener("click", (ev) => {
+        const sel = doc.getSelection?.();
+        if (sel && !sel.isCollapsed) return;
+        ev.stopPropagation();
+        openNotePop({ anno: a, color: a.color || "yellow", kind: a.kind || "highlight", note: a.note || "" });
+      });
+      return m;
+    });
+  }
+
+  const re = buildPdfSearchRegex(pdfSearchQuery);
+  if (re) {
+    const fullText = textLayer.textContent || "";
+    let m;
+    let hits = 0;
+    while ((m = re.exec(fullText)) && hits < 100) {
+      if (!m[0].length) { re.lastIndex++; continue; }
+      hits++;
+      wrapPdfTextSpan(textLayer, m.index, m.index + m[0].length, () => {
+        const el = doc.createElement("mark");
+        el.className = "bp-pdf-search";
+        return el;
+      });
+    }
+  }
+}
+
+function redrawAllVisiblePdfPages() {
+  if (!view || !IS_PDF()) return;
+  for (const { doc, index } of view.renderer.getContents()) {
+    if (doc && index != null) renderPdfHighlights(doc, index);
+  }
+}
+
+function drawSavedAnno(a) {
+  if (IS_PDF()) { redrawAllVisiblePdfPages(); return; }
+  view.addAnnotation({ value: a.cfi, color: a.color, note: a.note }).catch(() => {});
+}
+
+function removeDrawnAnno(cfi) {
+  if (IS_PDF()) { redrawAllVisiblePdfPages(); return; }
+  view.addAnnotation({ value: cfi }, true).catch(() => {});
+}
+
+function jumpToAnno(cfi) {
+  const p = parsePdfCfi(cfi);
+  if (p) return view.goTo({ index: p.index });
+  return view.goTo(cfi);
+}
 
 function drawAnnotation(e) {  // vendored view asks us HOW to draw; pass its own color through
   const { draw, annotation } = e.detail;
@@ -364,8 +442,10 @@ async function annoApi(path, opts = {}) {
 
 async function loadAnnotations() {
   if (ANNO_HIDDEN()) return;
-  for (const a of annos.values()) {
-    if (a.kind !== "bookmark") view.addAnnotation({ value: a.cfi }, true).catch(() => {});
+  if (!IS_PDF()) {
+    for (const a of annos.values()) {
+      if (a.kind !== "bookmark") view.addAnnotation({ value: a.cfi }, true).catch(() => {});
+    }
   }
   annos.clear();
   annosByValue.clear();
@@ -376,13 +456,15 @@ async function loadAnnotations() {
     if (a.is_own === undefined) a.is_own = true;
     annos.set(a.id, a);
     if (!annosByValue.has(a.cfi) || a.is_own) annosByValue.set(a.cfi, a);
-    if (a.kind !== "bookmark") {
+    if (a.kind !== "bookmark" && !IS_PDF()) {
       try { await view.addAnnotation({ value: a.cfi, color: a.color, note: a.note }); } catch {}
     }
   }
+  if (IS_PDF()) redrawAllVisiblePdfPages();
 }
 
 function redrawAnnotation(a) {  // color/note edits: remove + re-add so the overlay picks it up
+  if (IS_PDF()) { redrawAllVisiblePdfPages(); return; }
   view.addAnnotation({ value: a.cfi }, true).catch(() => {});
   view.addAnnotation({ value: a.cfi, color: a.color, note: a.note }).catch(() => {});
 }
@@ -401,9 +483,18 @@ function onSelectionChange() {
     const entry = contents.find(c => c.doc === sel.anchorNode?.getRootNode?.());
     if (!entry) { hideSelPop(); return; }
     try {
-      selCfi = view.getCFI(entry.index, sel.getRangeAt(0));
+      const range = sel.getRangeAt(0);
+      if (IS_PDF()) {
+        if (entry.index == null) { hideSelPop(); return; }
+        const textLayer = entry.doc.querySelector(".textLayer");
+        const off = getPdfTextOffset(textLayer, range);
+        if (!off) { hideSelPop(); return; }
+        selCfi = `pdf:p${entry.index}:o${off.start}:${off.end}`;
+      } else {
+        selCfi = view.getCFI(entry.index, range);
+      }
       selText = String(sel).slice(0, 2000);
-      selRange = sel.getRangeAt(0);
+      selRange = range;
       selIndex = entry.index;
     } catch { hideSelPop(); return; }
     $("#sel-pop").hidden = false;
@@ -477,7 +568,7 @@ async function saveHighlightWithColor(color, kind = "highlight") {
   }).catch(() => null);
   if (!a) return;
   annos.set(a.id, a); annosByValue.set(a.cfi, a);
-  view.addAnnotation({ value: a.cfi, color: a.color, note: a.note }).catch(() => {});
+  drawSavedAnno(a);
   hideSelPop(); getActiveSelection()?.removeAllRanges?.();
 }
 
@@ -704,8 +795,8 @@ $("#note-del").onclick = async () => {
   if (!a) return;
   hideNotePop();
   await annoApi(`/api/annotations/${a.id}`, { method: "DELETE" }).catch(() => {});
-  view.addAnnotation({ value: a.cfi }, true).catch(() => {});
   annos.delete(a.id); annosByValue.delete(a.cfi);
+  removeDrawnAnno(a.cfi);
 };
 $("#note-save").onclick = async () => {
   const note = $("#note-text").value.trim();
@@ -739,7 +830,7 @@ $("#note-save").onclick = async () => {
     hideNotePop();
     a.is_own = true;
     annos.set(a.id, a); annosByValue.set(a.cfi, a);
-    view.addAnnotation({ value: a.cfi, color: a.color, note: a.note }).catch(() => {});
+    drawSavedAnno(a);
     hideSelPop(); getActiveSelection()?.removeAllRanges?.();
   } catch (err) {
     setNoteError(`Could not save note: ${err?.message || "request failed"}`);
@@ -814,12 +905,12 @@ function renderAnnoList() {
         e.stopPropagation();
         await annoApi(`/api/annotations/${a.id}`, { method: "DELETE" }).catch(() => {});
         annos.delete(a.id); annosByValue.delete(a.cfi);
-        view.addAnnotation({ value: a.cfi }, true).catch(() => {});
+        removeDrawnAnno(a.cfi);
         renderAnnoList(); syncBookmarkBtn();
       };
       row.append(del);
     }
-    const goAnno = () => { view.goTo(a.cfi).catch(() => {}); $("#anno-panel").hidden = true; };
+    const goAnno = () => { jumpToAnno(a.cfi).catch(() => {}); $("#anno-panel").hidden = true; };
     row.onclick = goAnno;
     row.onkeydown = (e) => { if (!e.target.closest(".anno-del") && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); goAnno(); } };
     list.append(row);
@@ -861,14 +952,18 @@ $("#anno-close").onclick = () => { $("#anno-panel").hidden = true; };
 $("#anno-export").onclick = () => open(`/api/annotations/export.md?book_id=${encodeURIComponent(id)}`, "_blank", "noopener,noreferrer");
 $("#anno-export-obsidian").onclick = () => open(`/api/annotations/export.md?book_id=${encodeURIComponent(id)}&format=obsidian`, "_blank", "noopener,noreferrer");
 
-/* ---- in-book search (foliate view.search; reflow formats) ---- */
+/* ---- in-book search (foliate view.search; PDF page-text scan) ---- */
 let searchIter = null;
+let searchGen = 0;
 const searchEsc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
 function closeSearch() {
+  searchGen++;
+  pdfSearchQuery = "";
   searchIter?.return?.().catch?.(() => {});
   searchIter = null;
   view?.clearSearch();
+  if (IS_PDF()) redrawAllVisiblePdfPages();
   $("#search-panel").hidden = true;
   $("#search-results").innerHTML = "";
   $("#search-input").value = "";
@@ -878,6 +973,7 @@ function closeSearch() {
 async function runSearch() {
   const q = $("#search-input").value.trim();
   if (!q || !view) return;
+  const gen = ++searchGen;
   searchIter?.return?.().catch?.(() => {});  // a previous run may still be iterating
   view.clearSearch();
   $("#search-results").innerHTML = "";
@@ -891,6 +987,49 @@ async function runSearch() {
     return row;
   };
   let count = 0;
+  if (IS_PDF() && typeof view.book?.getPageText === "function") {
+    pdfSearchQuery = q;
+    redrawAllVisiblePdfPages();
+    const total = view.book.sections.length;
+    const qLow = q.toLowerCase();
+    try {
+      for (let i = 0; i < total; i++) {
+        if (searchGen !== gen) return;
+        const text = await view.book.getPageText(i);
+        if (searchGen !== gen) return;
+        const low = text.toLowerCase();
+        let idx = 0;
+        let firstOnPage = true;
+        while ((idx = low.indexOf(qLow, idx)) !== -1 && count < 200) {
+          count++;
+          const pre = text.slice(Math.max(0, idx - 36), idx);
+          const match = text.slice(idx, idx + q.length);
+          const post = text.slice(idx + q.length, idx + q.length + 36);
+          const row = addResult(
+            firstOnPage ? `Page ${i + 1}` : "",
+            `${searchEsc(pre)}<mark>${searchEsc(match)}</mark>${searchEsc(post)}`,
+          );
+          firstOnPage = false;
+          row.onclick = async () => {
+            pdfSearchQuery = q;
+            await view.goTo({ index: i }).catch(() => {});
+            redrawAllVisiblePdfPages();
+          };
+          results.append(row);
+          idx += Math.max(1, q.length);
+        }
+        $("#search-status").textContent = count >= 200
+          ? "200+ results (showing first 200)"
+          : `Searching… ${Math.round(((i + 1) / Math.max(1, total)) * 100)}%`;
+        if (count >= 200) break;
+      }
+      if (searchGen !== gen) return;
+      if (count < 200) $("#search-status").textContent = `${count} result${count === 1 ? "" : "s"}`;
+    } catch {
+      if (searchGen === gen) $("#search-status").textContent = "Search failed";
+    }
+    return;
+  }
   const iter = searchIter = view.search({ query: q, draw: Overlayer.highlight, drawOptions: { color: "orange" } });
   try {
     for await (const result of iter) {
@@ -1216,7 +1355,7 @@ seek.addEventListener("input", () => {
 async function openFoliate(file) {
   // ?v=3 defeats any stale-cached foliate (Cloudflare pins static JS for 1y if
   // Browser Cache TTL misconfigures to override the origin's no-cache)
-  await import("/foliate-js/view.js?v=5");  // side-effect: defines <foliate-view>
+  await import("/foliate-js/view.js?v=6");  // side-effect: defines <foliate-view>
   ({ Overlayer } = await import("/foliate-js/overlayer.js?v=4"));
   view = document.createElement("foliate-view");
   $("#viewer").prepend(view);
@@ -1233,7 +1372,7 @@ async function openFoliate(file) {
   applyLayout();
   $("#zone-left").hidden = $("#zone-center").hidden = $("#zone-right").hidden = false;
   $("#type-wrap").hidden = view.isFixedLayout;  // typography controls are reflow-only
-  $("#btn-search").hidden = view.isFixedLayout;  // search walks section docs — reflow only
+  $("#btn-search").hidden = view.isFixedLayout && !IS_PDF();  // reflow + PDF text search (CBZ hidden)
   $("#btn-tts").hidden = view.isFixedLayout;  // TTS reads text — reflow only
   $("#btn-tts-stop").hidden = true;  // shown only while TTS is active
 
@@ -1330,6 +1469,10 @@ async function openFoliate(file) {
   });
   view.addEventListener("load", ({ detail }) => {  // per-section selection watching
     detail.doc.addEventListener("selectionchange", onDocSelection);
+    if (IS_PDF()) {
+      detail.doc.addEventListener("pdf-text-rendered", () => renderPdfHighlights(detail.doc, detail.index));
+      renderPdfHighlights(detail.doc, detail.index);
+    }
   });
 
   await loadAnnotations();
@@ -1503,7 +1646,7 @@ document.onkeydown = (e) => {
   if (e.key === "ArrowLeft" || e.key === "PageUp") { isCbzRtl() ? view?.next() : view?.prev(); return; }
   if (e.key === "ArrowRight" || e.key === "PageDown") { isCbzRtl() ? view?.prev() : view?.next(); return; }
   if (e.key === " " && !e.target.closest("button, a")) { e.preventDefault(); e.shiftKey ? view?.prev() : view?.next(); return; }
-  if ((e.key === "f" || e.key === "/") && !view?.isFixedLayout) {
+  if ((e.key === "f" || e.key === "/") && !ANNO_HIDDEN()) {
     e.preventDefault(); closePopovers("search"); $("#search-panel").hidden = false; $("#search-input").focus(); return;
   }
   if (e.key === "b") { toggleBookmark(); return; }

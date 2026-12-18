@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
+import { nextSeriesNumber } from "../web/js/utils.js";
 
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
 const read = (rel) => fs.readFileSync(path.join(ROOT, rel), "utf8");
@@ -46,5 +47,19 @@ assert.ok(swJs.includes("catch {\n      const anyVersion = await caches.match(e.
   "ignoreSearch fallback must only run in offline catch");
 assert.ok(/\/app\.css\?v=\d+/.test(indexHtml) && /\/app\.js\?v=\d+/.test(indexHtml), "index.html stamps present");
 assert.ok(/\/app\.css\?v=\d+/.test(readerHtml) && /\/reader\.js\?v=\d+/.test(readerHtml), "reader.html stamps present");
+
+// 4. Find next in series
+assert.equal(nextSeriesNumber([]), null);
+assert.equal(nextSeriesNumber([{ series_index: null }]), null);
+assert.equal(nextSeriesNumber([{ series_index: 1 }, { series_index: 2 }]), 3);
+assert.equal(nextSeriesNumber([{ series_index: 1 }, { series_index: 3 }]), 2);
+assert.equal(nextSeriesNumber([{ series_index: 2 }, { series_index: 3 }]), 1);
+assert.equal(nextSeriesNumber([{ series_index: 1 }, { series_index: 1.5 }, { series_index: 2 }]), 3);
+assert.equal(nextSeriesNumber([{ series_index: 0.5 }]), 1);
+assert.equal(nextSeriesNumber([{ series_index: -2 }, { series_index: 0 }, { series_index: "abc" }, { series_index: Infinity }]), null);
+assert.equal(nextSeriesNumber([{ series_index: 1e9 }]), 1);
+assert.ok(appJs.includes("series-find-btn") && appJs.includes("Find #${nextNum}"), "Find next in series button wired");
+assert.ok(appJs.includes('show("wishlist")') && appJs.includes('$("#wl-title").value'), "Wishlist prefill fallback wired");
+assert.ok(appCss.includes(".series-hdr"), "series-hdr CSS present");
 
 console.log("phase2 UI checks passed");

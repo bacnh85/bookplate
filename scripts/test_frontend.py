@@ -258,9 +258,7 @@ class TestDocsHtml(unittest.TestCase):
     names) must not drift from the server."""
 
     DOCS = WEB / "docs.html"
-    TOOLS = ["search_library", "get_book", "list_collections", "create_collection",
-             "add_to_collection", "search_store", "queue_book", "list_queue",
-             "remetadata", "refetch_cover", "update_book"]
+    MCP_SRC = WEB.parent / "app" / "mcp_server.py"
 
     def test_sections_cover_every_tab(self):
         src = self.DOCS.read_text()
@@ -272,9 +270,11 @@ class TestDocsHtml(unittest.TestCase):
 
     def test_contract_strings_present(self):
         src = self.DOCS.read_text()
+        mcp_tools = re.findall(r"@mcp\.tool\(\)\s*(?:async\s+)?def\s+(\w+)", self.MCP_SRC.read_text())
+        self.assertGreaterEqual(len(mcp_tools), 68)
         for needle in ["/opds", "/mcp", "Authorization: Bearer", "openapi.json",
                        "kindle.com", "@kindle.com", "/api/books", "/api/tokens",
-                       "/api/ai/chat", "api.z.ai/api/paas/v4"] + self.TOOLS:
+                       "/api/ai/chat", "api.z.ai/api/paas/v4"] + [f"<code>{t}</code>" for t in mcp_tools]:
             self.assertIn(needle, src, f"docs.html lost contract string: {needle}")
 
     def test_no_executable_content_in_fragment(self):
@@ -324,7 +324,9 @@ class TestPlatform(unittest.TestCase):
             self.assertIn(needle, src, f"reader.js lost platform handling: {needle}")
 
     def test_sw_version_bumped(self):
-        self.assertIn('const VERSION = "bookplate-v8";', (WEB / "sw.js").read_text())
+        m = re.search(r'const VERSION = "bookplate-v(\d+)";', (WEB / "sw.js").read_text())
+        self.assertIsNotNone(m)
+        self.assertGreaterEqual(int(m.group(1)), 9)
 
     def test_reader_js_stamp_bumped(self):
         m = re.search(r"/reader\.js\?v=(\d+)", self.READER_HTML)

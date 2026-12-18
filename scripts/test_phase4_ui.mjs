@@ -70,14 +70,14 @@ for (const id of [
   assert.ok(indexHtml.includes(`id="${id}"`), `index.html missing #${id}`);
 }
 
-assert.ok(appJs.includes('from "/js/utils.js?v=1"') && appJs.includes('from "/js/markdown.js?v=1"'),
+assert.ok(/from "\/js\/utils\.js\?v=\d+"/.test(appJs) && /from "\/js\/markdown\.js\?v=\d+"/.test(appJs),
   "app.js imports extracted ES modules");
 assert.ok(appJs.includes("/api/goals") && appJs.includes("/api/trash") && appJs.includes("/api/admin/gc") && appJs.includes("/api/admin/audit"),
   "app.js wires goals, trash, GC, and audit endpoints");
 assert.ok(appJs.includes("?trash=1") && appJs.includes("Move to Trash"), "book menu includes soft-delete to Trash");
 
-assert.ok(swJs.includes('const VERSION = "bookplate-v8"') && swJs.includes('"/js/utils.js"') && swJs.includes('"/js/markdown.js"'),
-  "sw.js precaches extracted JS modules on v8");
+assert.ok(/const VERSION = "bookplate-v(?:8|9|\d{2,})";/.test(swJs) && swJs.includes('"/js/utils.js"') && swJs.includes('"/js/markdown.js"'),
+  "sw.js precaches extracted JS modules on >=v8");
 assert.ok(swJs.includes("koreader") && swJs.includes("health") && swJs.includes("trash"),
   "sw.js excludes health, koreader, and trash endpoints from API cache");
 

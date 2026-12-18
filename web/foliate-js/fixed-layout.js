@@ -75,6 +75,7 @@ export class FixedLayout extends HTMLElement {
         const element = document.createElement('div')
         element.setAttribute('dir', 'ltr')
         const iframe = document.createElement('iframe')
+        if (src && index != null && index >= 0) iframe.dataset.sectionIndex = String(index)
         element.append(iframe)
         Object.assign(iframe.style, {
             border: '0',
@@ -306,10 +307,14 @@ export class FixedLayout extends HTMLElement {
         if (!s) return this.goToSpread(this.#index - 1, this.rtl ? 'left' : 'right', 'page')
     }
     getContents() {
-        return Array.from(this.#root.querySelectorAll('iframe'), frame => ({
-            doc: frame.contentDocument,
-            // TODO: index, overlayer
-        }))
+        return Array.from(this.#root.querySelectorAll('iframe'))
+            .filter(frame => frame.contentDocument
+                && frame.dataset.sectionIndex != null
+                && Number(frame.dataset.sectionIndex) >= 0)
+            .map(frame => ({
+                doc: frame.contentDocument,
+                index: Number(frame.dataset.sectionIndex),
+            }))
     }
     destroy() {
         this.#observer.unobserve(this)

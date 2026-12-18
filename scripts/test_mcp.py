@@ -456,6 +456,46 @@ class McpTests(unittest.TestCase):
                     )
                     self.assertFalse(rf_forced.get("locked", False))
 
+                    # download_book round-trip (raw & embed_meta=True + size cap)
+                    dl_raw = await s.call_tool("download_book", {"book_id": bid2})
+                    self.assertFalse(dl_raw.isError, msg=str(dl_raw.content))
+                    dl_data = _tool_payload(dl_raw)
+                    self.assertEqual(dl_data["book_id"], bid2)
+                    self.assertEqual(dl_data["ext"], "epub")
+                    raw_bytes = base64.b64decode(dl_data["content_base64"])
+                    self.assertEqual(raw_bytes, epub2)
+                    self.assertEqual(dl_data["size"], len(epub2))
+
+                    dl_emb = await s.call_tool("download_book", {"book_id": bid2, "embed_meta": True})
+                    self.assertFalse(dl_emb.isError, msg=str(dl_emb.content))
+                    emb_bytes = base64.b64decode(_tool_payload(dl_emb)["content_base64"])
+                    self.assertTrue(emb_bytes.startswith(b"PK\x03\x04"))
+                    with zipfile.ZipFile(io.BytesIO(emb_bytes)) as ez:
+                        opf_xml = ez.read("OEBPS/content.opf").decode("utf-8", "ignore")
+                        self.assertIn("Lo Mot Doi v2", opf_xml)
+
+                    # download_book size cap enforcement (without hitting disk size limit, test BOOKPLATE_MCP_MAX_UPLOAD_MB)
+                    prev_lim = os.environ.get("BOOKPLATE_MCP_MAX_UPLOAD_MB")
+                    with db.conn() as con:
+                        big_bid = con.execute(
+                            "INSERT INTO books(sha256, ext, size, title, added_by) "
+                            "VALUES('bigdlsha1', 'epub', 2000000, 'Too Big DL', ?)",
+                            (UID,),
+                        ).lastrowid
+                        con.execute("INSERT INTO user_books(user_id, book_id) VALUES(?,?)", (UID, big_bid))
+                    from app.storage import book_path
+                    big_p = book_path("bigdlsha1", "epub")
+                    big_p.write_bytes(b"PK\x03\x04" + b"\x00" * (1024 * 1024 + 64))
+                    os.environ["BOOKPLATE_MCP_MAX_UPLOAD_MB"] = "1"
+                    try:
+                        self.assertTrue((await s.call_tool("download_book", {"book_id": big_bid})).isError)
+                    finally:
+                        big_p.unlink(missing_ok=True)
+                        if prev_lim is None:
+                            os.environ.pop("BOOKPLATE_MCP_MAX_UPLOAD_MB", None)
+                        else:
+                            os.environ["BOOKPLATE_MCP_MAX_UPLOAD_MB"] = prev_lim
+
                     # delete_book -> list_trash -> restore_book
                     del_res = await s.call_tool("delete_book", {"book_id": bid2, "trash": True})
                     self.assertFalse(del_res.isError)
@@ -490,6 +530,9 @@ class McpTests(unittest.TestCase):
                     f"{BASE}/mcp", headers={"Authorization": f"Bearer {other}"}) as (r, w, _):
                 async with ClientSession(r, w) as s:
                     await s.initialize()
+                    self.assertTrue(
+                        (await s.call_tool("download_book", {"book_id": bid2})).isError
+                    )
                     self.assertTrue(
                         (await s.call_tool("upload_cover", {"book_id": bid2, "content_base64": png_b64})).isError
                     )
@@ -737,13 +780,13 @@ class McpTests(unittest.TestCase):
         from mcp import ClientSession
         from mcp.client.streamable_http import streamablehttp_client
 
-        expected_47 = {
+        expected_68 = {
             # Original 11
             "search_library", "get_book", "list_collections", "create_collection",
             "add_to_collection", "search_store", "queue_book", "list_queue",
             "remetadata", "refetch_cover", "update_book",
-            # Phase 1 (5)
-            "upload_book", "upload_cover", "delete_book", "list_trash", "restore_book",
+            # Phase 1 (6)
+            "upload_book", "download_book", "upload_cover", "delete_book", "list_trash", "restore_book",
             # Phase 2 (14)
             "get_collection", "remove_from_collection", "rename_collection",
             "delete_collection", "remove_queue_job", "retry_queue_job",
@@ -756,11 +799,19 @@ class McpTests(unittest.TestCase):
             "remove_from_wishlist", "list_smart_shelves", "get_smart_shelf_books",
             "list_kindle_devices", "send_to_kindle",
             "list_public_links", "create_public_link", "revoke_public_link",
+            # Phase 4 (20)
+            "update_annotation", "update_reading_progress",
+            "get_reading_goals", "set_reading_goals",
+            "list_read_logs", "add_read_log", "delete_read_log",
+            "preview_smart_shelf", "create_smart_shelf", "update_smart_shelf", "delete_smart_shelf",
+            "share_book", "list_book_shares", "revoke_book_share",
+            "list_collection_shares", "share_collection", "revoke_collection_share",
+            "empty_trash", "add_kindle_device", "delete_kindle_device",
         }
-        self.assertEqual(len(expected_47), 47)
+        self.assertEqual(len(expected_68), 68)
 
         docs_src = (pathlib.Path(__file__).resolve().parent.parent / "web" / "docs.html").read_text()
-        for tool_name in sorted(expected_47):
+        for tool_name in sorted(expected_68):
             self.assertIn(f"<code>{tool_name}</code>", docs_src, f"missing {tool_name} in web/docs.html")
 
         with db.conn() as con:
@@ -797,7 +848,7 @@ class McpTests(unittest.TestCase):
                     await s.initialize()
                     tools = await s.list_tools()
                     names = {t.name for t in tools.tools}
-                    self.assertEqual(names, expected_47)
+                    self.assertEqual(names, expected_68)
 
                     # Journal & partial update preservation + field clearing + tags + stats
                     self.assertTrue((await s.call_tool("update_book_journal", {"book_id": p3_bid})).isError)
@@ -1023,6 +1074,186 @@ class McpTests(unittest.TestCase):
                     self.assertEqual(_tool_payload(await s.call_tool("list_smart_shelves", {})), [])
                     self.assertEqual(_tool_payload(await s.call_tool("list_kindle_devices", {})), [])
                     self.assertEqual(_tool_payload(await s.call_tool("list_public_links", {})), [])
+        asyncio.run(run_stranger())
+
+    def test_phase4_mcp_tools_and_isolation(self):
+        from mcp import ClientSession
+        from mcp.client.streamable_http import streamablehttp_client
+
+        with db.conn() as con:
+            u1_id = con.execute(
+                "INSERT INTO users(username, password_hash, role, status) "
+                "VALUES('p4owner', ?, 'user', 'active')",
+                (hash_password("secret6"),),
+            ).lastrowid
+            u2_id = con.execute(
+                "INSERT INTO users(username, password_hash, role, status) "
+                "VALUES('p4friend', ?, 'user', 'active')",
+                (hash_password("secret6"),),
+            ).lastrowid
+            b1 = con.execute(
+                "INSERT INTO books(sha256, ext, size, title, authors, added_by) "
+                "VALUES('p4sha1', 'epub', 100, 'Phase4 Book', 'P4 Author', ?)",
+                (u1_id,),
+            ).lastrowid
+            b_trash = con.execute(
+                "INSERT INTO books(sha256, ext, size, title, authors, added_by) "
+                "VALUES('p4trashsha', 'epub', 50, 'Trashed Book', 'P4 Author', ?)",
+                (u1_id,),
+            ).lastrowid
+            con.execute("INSERT INTO user_books(user_id, book_id) VALUES(?,?)", (u1_id, b1))
+            con.execute(
+                "INSERT INTO user_books(user_id, book_id, deleted_at) VALUES(?,?,datetime('now'))",
+                (u1_id, b_trash),
+            )
+            col_id = con.execute(
+                "INSERT INTO collections(user_id, name) VALUES(?, 'P4 Share Col')",
+                (u1_id,),
+            ).lastrowid
+            con.execute("INSERT INTO collection_books(collection_id, book_id) VALUES(?,?)", (col_id, b1))
+
+        tok1 = main.token_create(main.TokenReq(label="p4o"), user={"id": u1_id})["token"]
+        tok2 = main.token_create(main.TokenReq(label="p4f"), user={"id": u2_id})["token"]
+
+        async def run_owner():
+            async with streamablehttp_client(
+                    f"{BASE}/mcp", headers={"Authorization": f"Bearer {tok1}"}) as (r, w, _):
+                async with ClientSession(r, w) as s:
+                    await s.initialize()
+
+                    # Annotations: update_annotation + export_annotations(format="json")
+                    ann = _tool_payload(
+                        await s.call_tool(
+                            "create_annotation",
+                            {"book_id": b1, "cfi": "epubcfi(/6/2!/4/2/1:0)", "text": "P4 quote"},
+                        )
+                    )
+                    self.assertTrue((await s.call_tool("update_annotation", {"annotation_id": ann["id"], "note": "Updated"})).isError is False)
+                    upd_ann = _tool_payload(
+                        await s.call_tool(
+                            "update_annotation",
+                            {"annotation_id": ann["id"], "color": "green", "shared": True},
+                        )
+                    )
+                    self.assertEqual(upd_ann["color"], "green")
+                    self.assertEqual(upd_ann["shared"], 1)
+                    self.assertTrue((await s.call_tool("update_annotation", {"annotation_id": ann["id"]})).isError)
+
+                    exp_json = _tool_payload(
+                        await s.call_tool("export_annotations", {"book_id": b1, "format": "json"})
+                    )
+                    self.assertEqual(exp_json["format"], "json")
+                    self.assertEqual(exp_json["items"][0]["text"], "P4 quote")
+
+                    # Progress & Goals
+                    prog = _tool_payload(
+                        await s.call_tool("update_reading_progress", {"book_id": b1, "pct": 42, "cfi": "epubcfi(/6/2)"})
+                    )
+                    self.assertTrue(prog["ok"])
+                    g0 = _tool_payload(await s.call_tool("get_reading_goals", {}))
+                    self.assertEqual(g0["yearly_books"], 0)
+                    g1 = _tool_payload(
+                        await s.call_tool("set_reading_goals", {"yearly_books": 24, "daily_minutes": 45})
+                    )
+                    self.assertEqual(g1["yearly_books"], 24)
+                    self.assertEqual(g1["daily_minutes"], 45)
+
+                    # Read logs
+                    rlog = _tool_payload(
+                        await s.call_tool(
+                            "add_read_log",
+                            {"book_id": b1, "started_at": "2026-01-01", "finished_at": "2026-01-10", "rating": 5.0, "notes": "Loved it"},
+                        )
+                    )
+                    logs = _tool_payload(await s.call_tool("list_read_logs", {"book_id": b1}))
+                    self.assertEqual(len(logs), 1)
+                    self.assertFalse(
+                        (await s.call_tool("delete_read_log", {"book_id": b1, "log_id": rlog["id"]})).isError
+                    )
+                    self.assertEqual(_tool_payload(await s.call_tool("list_read_logs", {"book_id": b1})), [])
+
+                    # Smart Shelves CRUD
+                    prev = _tool_payload(
+                        await s.call_tool(
+                            "preview_smart_shelf",
+                            {"match": "all", "rules": [{"field": "authors", "op": "contains", "value": "P4"}]},
+                        )
+                    )
+                    self.assertEqual(prev["count"], 1)
+                    sh = _tool_payload(
+                        await s.call_tool(
+                            "create_smart_shelf",
+                            {
+                                "name": "P4 Shelf",
+                                "rules": {"match": "all", "rules": [{"field": "authors", "op": "contains", "value": "P4"}]},
+                            },
+                        )
+                    )
+                    self.assertTrue((await s.call_tool("update_smart_shelf", {"shelf_id": sh["id"]})).isError)
+                    sh2 = _tool_payload(
+                        await s.call_tool("update_smart_shelf", {"shelf_id": sh["id"], "name": "P4 Shelf Renamed", "sort_by": "title"})
+                    )
+                    self.assertEqual(sh2["name"], "P4 Shelf Renamed")
+                    self.assertFalse((await s.call_tool("delete_smart_shelf", {"shelf_id": sh["id"]})).isError)
+
+                    # Household Sharing (book + collection)
+                    self.assertFalse(
+                        (await s.call_tool("share_book", {"book_id": b1, "username": "p4friend"})).isError
+                    )
+                    bshares = _tool_payload(await s.call_tool("list_book_shares", {"book_id": b1}))
+                    self.assertEqual([x["username"] for x in bshares], ["p4friend"])
+                    self.assertFalse(
+                        (await s.call_tool("revoke_book_share", {"book_id": b1, "target_user_id": u2_id})).isError
+                    )
+                    self.assertEqual(_tool_payload(await s.call_tool("list_book_shares", {"book_id": b1})), [])
+
+                    cs = _tool_payload(
+                        await s.call_tool(
+                            "share_collection",
+                            {"collection_id": col_id, "username": "p4friend", "can_edit": True},
+                        )
+                    )
+                    self.assertTrue(cs["can_edit"])
+                    cshares = _tool_payload(await s.call_tool("list_collection_shares", {"collection_id": col_id}))
+                    self.assertEqual(len(cshares), 1)
+                    self.assertFalse(
+                        (await s.call_tool("revoke_collection_share", {"collection_id": col_id, "target_user_id": u2_id})).isError
+                    )
+                    self.assertEqual(_tool_payload(await s.call_tool("list_collection_shares", {"collection_id": col_id})), [])
+
+                    # Kindle devices CRUD
+                    devs = _tool_payload(
+                        await s.call_tool("add_kindle_device", {"email": "p4user@kindle.com", "label": "Paperwhite"})
+                    )
+                    self.assertEqual(len(devs), 1)
+                    dev_id = devs[0]["id"]
+                    self.assertFalse((await s.call_tool("delete_kindle_device", {"device_id": dev_id})).isError)
+                    self.assertEqual(_tool_payload(await s.call_tool("list_kindle_devices", {})), [])
+
+                    # Empty trash
+                    et = _tool_payload(await s.call_tool("empty_trash", {}))
+                    self.assertEqual(et["purged"], 1)
+                    self.assertEqual(_tool_payload(await s.call_tool("list_trash", {})), [])
+
+                    return ann["id"]
+        ann_id = asyncio.run(run_owner())
+
+        async def run_stranger():
+            async with streamablehttp_client(
+                    f"{BASE}/mcp", headers={"Authorization": f"Bearer {tok2}"}) as (r, w, _):
+                async with ClientSession(r, w) as s:
+                    await s.initialize()
+                    for tool, args in (
+                        ("update_annotation", {"annotation_id": ann_id, "note": "Hacked"}),
+                        ("update_reading_progress", {"book_id": b1, "pct": 99}),
+                        ("list_read_logs", {"book_id": b1}),
+                        ("add_read_log", {"book_id": b1, "notes": "Fake"}),
+                        ("share_book", {"book_id": b1, "username": "p4friend"}),
+                        ("list_book_shares", {"book_id": b1}),
+                        ("list_collection_shares", {"collection_id": col_id}),
+                        ("share_collection", {"collection_id": col_id, "username": "p4owner"}),
+                    ):
+                        self.assertTrue((await s.call_tool(tool, args)).isError, msg=f"{tool} should fail for stranger")
         asyncio.run(run_stranger())
 
 

@@ -14,15 +14,20 @@ import hashlib
 import inspect
 import math
 import os
+import re
 import tempfile
+import zipfile
+import zlib
 from pathlib import Path
+from xml.etree import ElementTree as ET
 
 from mcp.server.fastmcp import Context, FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.datastructures import Headers
 from starlette.responses import JSONResponse
 
-from . import db, metadata, services, webfetch
+from . import db, epub_tools, metadata, services, webfetch
+from .storage import book_path, cover_path
 
 mcp = FastMCP("bookplate", streamable_http_path="/",
               # FastMCP auto-enables DNS-rebinding Host checks for localhost
@@ -422,27 +427,9 @@ async def upload_book(
 
     replaced_id: int | None = None
     if replace_book_id is not None and book["id"] != replace_book_id:
-        unlink_targets: list[Path] = []
         with db.conn() as con:
-            # Migrate owned collection memberships and journal metadata before soft-deleting old book
-            con.execute(
-                """INSERT OR IGNORE INTO collection_books(collection_id, book_id)
-                   SELECT cb.collection_id, ?
-                   FROM collection_books cb
-                   JOIN collections c ON c.id=cb.collection_id
-                   WHERE cb.book_id=? AND c.user_id=?""",
-                (book["id"], replace_book_id, user["id"]),
-            )
-            con.execute(
-                """INSERT OR IGNORE INTO user_book_meta(
-                     user_id, book_id, status, rating, started_at, finished_at, review, tags, reread_count
-                   )
-                   SELECT user_id, ?, status, rating, started_at, finished_at, review, tags, reread_count
-                   FROM user_book_meta WHERE user_id=? AND book_id=?""",
-                (book["id"], user["id"], replace_book_id),
-            )
-            unlink_targets = services.soft_or_hard_remove_book(
-                con, replace_book_id, user["id"], trash=True
+            unlink_targets = services.migrate_and_trash_replaced_book(
+                con, user["id"], replace_book_id, book["id"]
             )
         for p in unlink_targets:
             p.unlink(missing_ok=True)
@@ -460,6 +447,50 @@ async def upload_book(
             ).fetchall()]
 
     return {"book": book, "duplicate": dup, "similar": similar, "replaced_book_id": replaced_id}
+
+
+@mcp.tool()
+async def download_book(book_id: int, embed_meta: bool = False, ctx: Context = None) -> dict:
+    """Download a visible book's bytes as base64 (capped by BOOKPLATE_MCP_MAX_UPLOAD_MB).
+    embed_meta: when True for EPUBs, embeds updated Bookplate metadata and cover into the file."""
+    from fastapi import HTTPException
+    user = _tool_user(ctx)
+    with db.conn() as con:
+        if not services.book_visible(con, user["id"], book_id):
+            raise HTTPException(404, "not found")
+        row = con.execute("SELECT * FROM books WHERE id=?", (book_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "not found")
+        b = dict(row)
+    path = book_path(b["sha256"], b["ext"], mkdir=False)
+    if not path.exists():
+        raise HTTPException(404, "not found")
+    max_bytes = _mcp_max_upload_bytes()
+    if path.stat().st_size > max_bytes:
+        raise ValueError(f"book exceeds maximum MCP transfer size ({_fmt_limit(max_bytes)})")
+
+    data: bytes | None = None
+    if embed_meta and b["ext"] == "epub":
+        cover_file = cover_path(b["sha256"], b["cover_ext"], mkdir=False) if b["cover_ext"] else None
+        try:
+            data = await asyncio.to_thread(epub_tools.embed_metadata_in_epub, path, b, cover_file)
+        except (zipfile.BadZipFile, ET.ParseError, zlib.error, EOFError, ValueError, KeyError):
+            data = None
+    if data is None:
+        data = await asyncio.to_thread(path.read_bytes)
+    if len(data) > max_bytes:
+        raise ValueError(f"book exceeds maximum MCP transfer size ({_fmt_limit(max_bytes)})")
+
+    raw_title = re.sub(r"[^A-Za-z0-9 _-]+", "_", (b["title"] or "book")).strip(" _")
+    dl_name = f"{(raw_title or 'book')[:120]}.{b['ext']}"
+    return {
+        "book_id": b["id"],
+        "filename": dl_name,
+        "ext": b["ext"],
+        "size": len(data),
+        "sha256": hashlib.sha256(data).hexdigest(),
+        "content_base64": base64.b64encode(data).decode("ascii"),
+    }
 
 
 @mcp.tool()
@@ -761,16 +792,45 @@ async def delete_annotation(annotation_id: int, ctx: Context = None) -> dict:
 @mcp.tool()
 async def export_annotations(book_id: int | None = None, format: str = "markdown",
                              ctx: Context = None) -> dict:
-    """Export your annotations as Markdown or Obsidian callout format ('markdown' or 'obsidian')."""
-    if format not in ("markdown", "obsidian"):
-        raise ValueError("format must be 'markdown' or 'obsidian'")
+    """Export your annotations as Markdown, Obsidian callouts, or Readwise-compatible JSON ('markdown'|'obsidian'|'json')."""
+    if format not in ("markdown", "obsidian", "json"):
+        raise ValueError("format must be 'markdown', 'obsidian', or 'json'")
+    user = _tool_user(ctx)
+    if format == "json":
+        items = await _call(
+            _lazy_mod("app.routers.reader_tools", "export_annotations_json"),
+            book_id=book_id,
+            user=user,
+        )
+        return {"format": "json", "book_id": book_id, "items": items}
     resp = await _call(
         _lazy("export_annotations"),
         book_id=book_id,
         format=format,
-        user=_tool_user(ctx),
+        user=user,
     )
     return {"format": format, "book_id": book_id, "content": resp.body.decode("utf-8")}
+
+
+@mcp.tool()
+async def update_annotation(annotation_id: int, note: str | None = None,
+                            color: str | None = None, kind: str | None = None,
+                            shared: bool | None = None, ctx: Context = None) -> dict:
+    """Update an existing annotation's note, color, kind, or Book Club sharing flag."""
+    from .main import AnnotationPatch
+    kwargs = {
+        k: v
+        for k, v in (("note", note), ("color", color), ("kind", kind), ("shared", shared))
+        if v is not None
+    }
+    if not kwargs:
+        raise ValueError("nothing to update")
+    return await _call(
+        _lazy("update_annotation"),
+        aid=annotation_id,
+        req=AnnotationPatch(**kwargs),
+        user=_tool_user(ctx),
+    )
 
 
 @mcp.tool()
@@ -890,6 +950,223 @@ async def revoke_public_link(link_id: int, ctx: Context = None) -> dict:
     return await _call(
         _lazy_mod("app.routers.sharing", "revoke_public_link"),
         link_id=link_id,
+        user=_tool_user(ctx),
+    )
+
+
+@mcp.tool()
+async def update_reading_progress(book_id: int, pct: int, cfi: str = "",
+                                  ctx: Context = None) -> dict:
+    """Update reading progress (pct 0..100 and optional CFI) for a visible book."""
+    from .main import ProgressReq
+    return await _call(
+        _lazy("put_progress"),
+        book_id=book_id,
+        req=ProgressReq(cfi=cfi, pct=pct),
+        user=_tool_user(ctx),
+    )
+
+
+@mcp.tool()
+async def get_reading_goals(ctx: Context = None) -> dict:
+    """Get your yearly book target, daily minutes target, and current progress."""
+    return await _call(_lazy_mod("app.routers.goals", "get_goals"), user=_tool_user(ctx))
+
+
+@mcp.tool()
+async def set_reading_goals(yearly_books: int, daily_minutes: int,
+                            ctx: Context = None) -> dict:
+    """Set your yearly book goal (0..1000) and daily reading minutes goal (0..1440)."""
+    from .routers.goals import GoalsReq
+    return await _call(
+        _lazy_mod("app.routers.goals", "put_goals"),
+        req=GoalsReq(yearly_books=yearly_books, daily_minutes=daily_minutes),
+        user=_tool_user(ctx),
+    )
+
+
+@mcp.tool()
+async def list_read_logs(book_id: int, ctx: Context = None) -> list[dict]:
+    """List your reading/re-read log entries for a visible book."""
+    return await _call(
+        _lazy_mod("app.routers.journal", "list_read_logs"),
+        book_id=book_id,
+        user=_tool_user(ctx),
+    )
+
+
+@mcp.tool()
+async def add_read_log(book_id: int, started_at: str | None = None,
+                       finished_at: str | None = None, rating: float | None = None,
+                       notes: str = "", ctx: Context = None) -> dict:
+    """Add a reading/re-read log entry for a visible book."""
+    from .routers.journal import ReadLogReq
+    req = ReadLogReq(
+        started_at=started_at,
+        finished_at=finished_at,
+        rating=rating,
+        notes=notes,
+    )
+    return await _call(
+        _lazy_mod("app.routers.journal", "create_read_log"),
+        book_id=book_id,
+        req=req,
+        user=_tool_user(ctx),
+    )
+
+
+@mcp.tool()
+async def delete_read_log(book_id: int, log_id: int, ctx: Context = None) -> dict:
+    """Delete one of your reading log entries for a book."""
+    return await _call(
+        _lazy_mod("app.routers.journal", "delete_read_log"),
+        book_id=book_id,
+        log_id=log_id,
+        user=_tool_user(ctx),
+    )
+
+
+@mcp.tool()
+async def preview_smart_shelf(match: str = "all", rules: list[dict] | None = None,
+                              sort_by: str = "recent", ctx: Context = None) -> dict:
+    """Preview matching books for a smart shelf rule set without saving it."""
+    from .routers.smart_shelves import SmartShelfPreviewReq
+    req = SmartShelfPreviewReq(match=match, rules=rules or [], sort_by=sort_by)
+    return await _call(
+        _lazy_mod("app.routers.smart_shelves", "preview_smart_shelf"),
+        req=req,
+        user=_tool_user(ctx),
+    )
+
+
+@mcp.tool()
+async def create_smart_shelf(name: str, rules: dict, sort_by: str = "recent",
+                             ctx: Context = None) -> dict:
+    """Create a dynamic rule-based smart shelf."""
+    from .routers.smart_shelves import SmartShelfCreateReq
+    req = SmartShelfCreateReq(name=name, rules=rules, sort_by=sort_by)
+    return await _call(
+        _lazy_mod("app.routers.smart_shelves", "create_smart_shelf"),
+        req=req,
+        user=_tool_user(ctx),
+    )
+
+
+@mcp.tool()
+async def update_smart_shelf(shelf_id: int, name: str | None = None,
+                             rules: dict | None = None, sort_by: str | None = None,
+                             ctx: Context = None) -> dict:
+    """Update a smart shelf's name, rules, or sort order."""
+    from .routers.smart_shelves import SmartShelfPatchReq
+    if name is None and rules is None and sort_by is None:
+        raise ValueError("nothing to update")
+    req = SmartShelfPatchReq(name=name, rules=rules, sort_by=sort_by)
+    return await _call(
+        _lazy_mod("app.routers.smart_shelves", "update_smart_shelf"),
+        shelf_id=shelf_id,
+        req=req,
+        user=_tool_user(ctx),
+    )
+
+
+@mcp.tool()
+async def delete_smart_shelf(shelf_id: int, ctx: Context = None) -> dict:
+    """Delete one of your smart shelves."""
+    return await _call(
+        _lazy_mod("app.routers.smart_shelves", "delete_smart_shelf"),
+        shelf_id=shelf_id,
+        user=_tool_user(ctx),
+    )
+
+
+@mcp.tool()
+async def share_book(book_id: int, username: str, ctx: Context = None) -> dict:
+    """Share an owned book with another Bookplate user by username."""
+    from .main import ShareReq
+    return await _call(
+        _lazy("share_book"),
+        book_id=book_id,
+        req=ShareReq(username=username),
+        user=_tool_user(ctx),
+    )
+
+
+@mcp.tool()
+async def list_book_shares(book_id: int, ctx: Context = None) -> list[dict]:
+    """List users an owned book is currently shared with."""
+    return await _call(_lazy("list_book_shares"), book_id=book_id, user=_tool_user(ctx))
+
+
+@mcp.tool()
+async def revoke_book_share(book_id: int, target_user_id: int,
+                            ctx: Context = None) -> dict:
+    """Revoke direct book sharing with a target user."""
+    return await _call(
+        _lazy("revoke_book_share"),
+        book_id=book_id,
+        target_user_id=target_user_id,
+        user=_tool_user(ctx),
+    )
+
+
+@mcp.tool()
+async def list_collection_shares(collection_id: int, ctx: Context = None) -> list[dict]:
+    """List household users a collection you own is shared with."""
+    return await _call(
+        _lazy_mod("app.routers.sharing", "list_collection_shares"),
+        collection_id=collection_id,
+        user=_tool_user(ctx),
+    )
+
+
+@mcp.tool()
+async def share_collection(collection_id: int, username: str, can_edit: bool = False,
+                           ctx: Context = None) -> dict:
+    """Share an owned collection with another user (read-only or collaborative)."""
+    from .routers.sharing import CollectionShareReq
+    return await _call(
+        _lazy_mod("app.routers.sharing", "share_collection"),
+        collection_id=collection_id,
+        req=CollectionShareReq(username=username, can_edit=can_edit),
+        user=_tool_user(ctx),
+    )
+
+
+@mcp.tool()
+async def revoke_collection_share(collection_id: int, target_user_id: int,
+                                  ctx: Context = None) -> dict:
+    """Revoke a collection share with a target user."""
+    return await _call(
+        _lazy_mod("app.routers.sharing", "revoke_collection_share"),
+        collection_id=collection_id,
+        target_user_id=target_user_id,
+        user=_tool_user(ctx),
+    )
+
+
+@mcp.tool()
+async def empty_trash(ctx: Context = None) -> dict:
+    """Permanently purge all books currently in your Trash."""
+    return await _call(_lazy_mod("app.routers.ops", "empty_trash"), user=_tool_user(ctx))
+
+
+@mcp.tool()
+async def add_kindle_device(email: str, label: str = "", ctx: Context = None) -> list[dict]:
+    """Add a Send-to-Kindle email address (@kindle.com) to your devices."""
+    from .main import DeviceReq
+    return await _call(
+        _lazy("kindle_device_add"),
+        req=DeviceReq(label=label, email=email),
+        user=_tool_user(ctx),
+    )
+
+
+@mcp.tool()
+async def delete_kindle_device(device_id: int, ctx: Context = None) -> dict:
+    """Delete one of your configured Send-to-Kindle devices."""
+    return await _call(
+        _lazy("kindle_device_delete"),
+        device_id=device_id,
         user=_tool_user(ctx),
     )
 

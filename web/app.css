@@ -693,7 +693,9 @@ body[data-theme="night"] {
 .tile-status { color: var(--accent); font-size: var(--fs-sm); flex: none; }
 .tile-rating { color: var(--accent); font-size: var(--fs-sm); flex: none; letter-spacing: -1px; }
 .chip-sep { width: 12px; }
-.series-group h3 { margin: 14px 0 8px; font-family: var(--font-display); }
+.series-hdr { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 12px; margin: 14px 0 8px; }
+.series-group h3 { margin: 0; font-family: var(--font-display); min-width: 0; overflow-wrap: anywhere; }
+.series-find-btn { font-size: var(--fs-sm); padding: 2px 8px; flex-shrink: 0; white-space: nowrap; }
 .series-group .strip { display: flex; gap: 16px; overflow-x: auto; padding-bottom: 8px; }
 .series-group .strip .tile { flex: 0 0 136px; }
 @media (prefers-reduced-motion: reduce) { .chip { transition: none; } }
@@ -775,7 +777,7 @@ body[data-theme="night"] {
 .ai-text code { background: var(--paper); padding: 1px 4px; border-radius: 3px; font-size: 0.9em; }
 
 @media (pointer: coarse) {
-  .chip, .tile-more, .admin-tab, #ctx-menu button, .star-btn, #sd-close { min-height: 44px; min-width: 44px; }
+  .chip, .tile-more, .admin-tab, #ctx-menu button, .star-btn, #sd-close, .series-find-btn { min-height: 44px; min-width: 44px; }
 }
 
 .goals-card {

@@ -1,5 +1,5 @@
 /* Shelf frontend — vanilla JS, no build step. */
-import { lsGet, lsSet, fmtBytes, safeHttpUrl, toast } from "/js/utils.js?v=1";
+import { lsGet, lsSet, fmtBytes, safeHttpUrl, toast, nextSeriesNumber } from "/js/utils.js?v=2";
 import { appendInlineMd, renderMarkdownDOM } from "/js/markdown.js?v=1";
 
 const $ = (s) => document.querySelector(s);
@@ -605,7 +605,37 @@ async function loadSeriesGroups() {
   for (const g of groups) {
     const sec = document.createElement("section");
     sec.className = "series-group";
-    sec.innerHTML = `<h3>${esc(g.series)} <span class="result-sub">${g.count}</span></h3>`;
+    const hdr = document.createElement("div");
+    hdr.className = "series-hdr";
+    const h3 = document.createElement("h3");
+    h3.innerHTML = `${esc(g.series)} <span class="result-sub">${g.count}</span>`;
+    hdr.append(h3);
+    const nextNum = nextSeriesNumber(g.books);
+    if (nextNum != null) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "btn-ghost series-find-btn";
+      btn.textContent = `Find #${nextNum}`;
+      btn.setAttribute("aria-label", `Find ${g.series} #${nextNum}`);
+      btn.onclick = () => {
+        if (me_sources.zlib || me_sources.annas) {
+          const q = `${g.series} ${nextNum}`.trim();
+          show("store");
+          $("#zlib-search").value = q;
+          zlibSearch(q, 1);
+        } else {
+          const firstAuthor = g.books.find((b) => b.authors)?.authors || "";
+          $("#wl-title").value = `${g.series} #${nextNum}`;
+          $("#wl-authors").value = firstAuthor;
+          $("#wl-isbn").value = "";
+          $("#wl-notes").value = `Missing from ${g.series}`;
+          show("wishlist");
+          $("#wl-title").focus();
+        }
+      };
+      hdr.append(btn);
+    }
+    sec.append(hdr);
     const strip = document.createElement("div");
     strip.className = "strip";
     fillTiles(strip, g.books);
@@ -2322,6 +2352,7 @@ function populateSd(b) {
   const bcBtn = $("#sd-broadcast");
   if (bcBtn) bcBtn.hidden = me_role !== "admin";
   const canShare = !!b.own;
+  if ($("#sd-replace-wrap")) $("#sd-replace-wrap").hidden = !canShare;
   $("#sd-shares-sec").hidden = !canShare;
   if (canShare) loadSdShares(b.id);
 }
@@ -2330,7 +2361,8 @@ let sdSeq = 0;
 async function openShelfDetail(b) {
   const seq = ++sdSeq;
   populateSd(b);
-  $("#shelf-detail-dialog").showModal();
+  const dlg = $("#shelf-detail-dialog");
+  if (!dlg.open) dlg.showModal();
   try {
     const fresh = await api(`/api/books/${b.id}`);
     if (seq !== sdSeq || !$("#shelf-detail-dialog").open) return;
@@ -2730,6 +2762,53 @@ $("#sd-cover-file").onchange = async (e) => {
     toast("Cover uploaded", "ok");
   } catch (err) { $("#sd-error").textContent = err.message; }
 };
+let sdReplacing = false;
+$("#sd-replace-file")?.addEventListener("change", async (e) => {
+  const input = e.target;
+  const f = input.files[0];
+  input.value = "";
+  if (!f || !sdBook || sdReplacing) return;
+  const targetBookId = sdBook.id;
+  const wrap = $("#sd-replace-wrap");
+  const labelNode = wrap?.firstChild;
+  const origLabel = "Replace file";
+  sdReplacing = true;
+  input.disabled = true;
+  wrap?.setAttribute("aria-busy", "true");
+  if (labelNode) labelNode.nodeValue = "Replacing… ";
+  $("#sd-error").textContent = "";
+  const fd = new FormData();
+  fd.append("file", f);
+  try {
+    const out = await xhr("POST", `/api/books/${targetBookId}/replace`, {
+      body: fd,
+      uploadProgress: (done, total) => {
+        if (labelNode && total > 0) labelNode.nodeValue = `Replacing ${Math.round((done / total) * 100)}% `;
+      },
+    });
+    toast(
+      out.replaced_book_id
+        ? "Book file replaced (previous copy moved to Trash)"
+        : "Identical file already on shelf",
+      "ok",
+    );
+    if ($("#shelf-detail-dialog").open && sdBook?.id === targetBookId) {
+      await openShelfDetail(out.book);
+    }
+    rerenderView();
+  } catch (err) {
+    if ($("#shelf-detail-dialog").open && sdBook?.id === targetBookId) {
+      $("#sd-error").textContent = err.message;
+    } else {
+      toast(err.message, "error");
+    }
+  } finally {
+    sdReplacing = false;
+    input.disabled = false;
+    wrap?.removeAttribute("aria-busy");
+    if (labelNode) labelNode.nodeValue = origLabel;
+  }
+});
 $("#sd-share-add").onclick = () => { if (sdBook) shareBook(sdBook); };
 
 /* rows carry `source: "annas"` from the annas search; absent = z-library.

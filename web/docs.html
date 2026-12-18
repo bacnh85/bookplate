@@ -211,10 +211,12 @@ curl -H "Authorization: Bearer bp_YOUR_TOKEN" -H "Content-Type: application/json
       <tr><td><code>search_library</code></td><td><code>query?, limit?, offset?</code></td><td>full-text search of your visible books (title/authors/categories/ISBN); empty lists the most recent (1..200)</td></tr>
       <tr><td><code>get_book</code></td><td><code>book_id</code></td><td>full metadata for one book</td></tr>
       <tr><td><code>upload_book</code></td><td><code>filename, content_base64 | source_url, …</code></td><td>upload a book directly (base64 or public URL, default 50 MB cap via <code>BOOKPLATE_MCP_MAX_UPLOAD_MB</code>), optionally setting metadata, filing into a collection, or replacing an existing book</td></tr>
+      <tr><td><code>download_book</code></td><td><code>book_id, embed_meta?</code></td><td>download a visible book's bytes as base64 (optionally embedding updated EPUB metadata/cover)</td></tr>
       <tr><td><code>upload_cover</code></td><td><code>book_id, content_base64 | cover_url</code></td><td>upload a custom cover image (JPEG, PNG, WebP, GIF &le; 5 MB)</td></tr>
       <tr><td><code>delete_book</code></td><td><code>book_id, trash?</code></td><td>remove a book from your shelf (soft-deletes to Trash by default)</td></tr>
       <tr><td><code>list_trash</code></td><td>—</td><td>list books currently in your Trash</td></tr>
       <tr><td><code>restore_book</code></td><td><code>book_id</code></td><td>restore a soft-deleted book from Trash</td></tr>
+      <tr><td><code>empty_trash</code></td><td>—</td><td>permanently purge all books currently in your Trash</td></tr>
       <tr><td><code>list_collections</code></td><td>—</td><td>your collections with book counts</td></tr>
       <tr><td><code>get_collection</code></td><td><code>collection_id</code></td><td>collection details and visible books</td></tr>
       <tr><td><code>create_collection</code></td><td><code>name, book_ids?</code></td><td>create a collection, optionally filing books into it</td></tr>
@@ -239,19 +241,38 @@ curl -H "Authorization: Bearer bp_YOUR_TOKEN" -H "Content-Type: application/json
       <tr><td><code>group_books</code></td><td><code>book_id, other_book_id</code></td><td>link two books as format editions of the same work</td></tr>
       <tr><td><code>ungroup_book</code></td><td><code>book_id</code></td><td>detach a book from its multi-format work group</td></tr>
       <tr><td><code>update_book_journal</code></td><td><code>book_id, status?, rating?, …</code></td><td>update reading status, rating, dates, review, tags, or reread count</td></tr>
+      <tr><td><code>update_reading_progress</code></td><td><code>book_id, pct, cfi?</code></td><td>update reading progress (percent 0..100 and optional CFI)</td></tr>
+      <tr><td><code>get_reading_goals</code></td><td>—</td><td>get your yearly book target, daily minutes target, and progress</td></tr>
+      <tr><td><code>set_reading_goals</code></td><td><code>yearly_books, daily_minutes</code></td><td>set yearly book and daily reading minutes targets</td></tr>
+      <tr><td><code>list_read_logs</code></td><td><code>book_id</code></td><td>list reading/re-read log entries for a book</td></tr>
+      <tr><td><code>add_read_log</code></td><td><code>book_id, started_at?, …</code></td><td>add a reading/re-read log entry for a book</td></tr>
+      <tr><td><code>delete_read_log</code></td><td><code>book_id, log_id</code></td><td>delete a reading log entry</td></tr>
       <tr><td><code>list_tags</code></td><td>—</td><td>list your personal tags with book counts</td></tr>
       <tr><td><code>get_reading_stats</code></td><td>—</td><td>reading minutes, streak, yearly finished count, and top books</td></tr>
       <tr><td><code>list_annotations</code></td><td><code>book_id, include_shared?</code></td><td>list highlights, underlines, and bookmarks on a book</td></tr>
       <tr><td><code>create_annotation</code></td><td><code>book_id, cfi, text?, note?, …</code></td><td>create a highlight, underline, or bookmark on a book</td></tr>
+      <tr><td><code>update_annotation</code></td><td><code>annotation_id, note?, color?, …</code></td><td>update an annotation's note, color, kind, or sharing flag</td></tr>
       <tr><td><code>delete_annotation</code></td><td><code>annotation_id</code></td><td>delete one of your annotations</td></tr>
-      <tr><td><code>export_annotations</code></td><td><code>book_id?, format?</code></td><td>export annotations as <code>"markdown"</code> or <code>"obsidian"</code></td></tr>
+      <tr><td><code>export_annotations</code></td><td><code>book_id?, format?</code></td><td>export annotations as <code>"markdown"</code>, <code>"obsidian"</code>, or <code>"json"</code></td></tr>
       <tr><td><code>list_wishlist</code></td><td>—</td><td>list items on your reading wishlist</td></tr>
       <tr><td><code>add_to_wishlist</code></td><td><code>title, authors?, isbn?, …</code></td><td>add a book entry to your wishlist</td></tr>
       <tr><td><code>remove_from_wishlist</code></td><td><code>item_id</code></td><td>remove an item from your wishlist</td></tr>
       <tr><td><code>list_smart_shelves</code></td><td>—</td><td>list your rule-based smart shelves</td></tr>
+      <tr><td><code>preview_smart_shelf</code></td><td><code>match?, rules?, sort_by?</code></td><td>preview books matching a smart shelf rule set</td></tr>
+      <tr><td><code>create_smart_shelf</code></td><td><code>name, rules, sort_by?</code></td><td>create a rule-based smart shelf</td></tr>
+      <tr><td><code>update_smart_shelf</code></td><td><code>shelf_id, name?, rules?, sort_by?</code></td><td>update a smart shelf's name, rules, or sort order</td></tr>
+      <tr><td><code>delete_smart_shelf</code></td><td><code>shelf_id</code></td><td>delete one of your smart shelves</td></tr>
       <tr><td><code>get_smart_shelf_books</code></td><td><code>shelf_id</code></td><td>evaluate and return books matching a smart shelf</td></tr>
       <tr><td><code>list_kindle_devices</code></td><td>—</td><td>list your configured Send-to-Kindle devices</td></tr>
+      <tr><td><code>add_kindle_device</code></td><td><code>email, label?</code></td><td>add a Send-to-Kindle address (<code>@kindle.com</code>)</td></tr>
+      <tr><td><code>delete_kindle_device</code></td><td><code>device_id</code></td><td>delete a configured Send-to-Kindle device</td></tr>
       <tr><td><code>send_to_kindle</code></td><td><code>book_id, device_id</code></td><td>email a book to one of your Kindle devices</td></tr>
+      <tr><td><code>share_book</code></td><td><code>book_id, username</code></td><td>share an owned book with another user</td></tr>
+      <tr><td><code>list_book_shares</code></td><td><code>book_id</code></td><td>list users an owned book is shared with</td></tr>
+      <tr><td><code>revoke_book_share</code></td><td><code>book_id, target_user_id</code></td><td>revoke direct book sharing with a user</td></tr>
+      <tr><td><code>list_collection_shares</code></td><td><code>collection_id</code></td><td>list users a collection you own is shared with</td></tr>
+      <tr><td><code>share_collection</code></td><td><code>collection_id, username, can_edit?</code></td><td>share an owned collection with another user</td></tr>
+      <tr><td><code>revoke_collection_share</code></td><td><code>collection_id, target_user_id</code></td><td>revoke collection sharing with a user</td></tr>
       <tr><td><code>list_public_links</code></td><td><code>target_type?, target_id?</code></td><td>list your public share links</td></tr>
       <tr><td><code>create_public_link</code></td><td><code>target_type, target_id, …</code></td><td>create a public share link for an owned book or collection</td></tr>
       <tr><td><code>revoke_public_link</code></td><td><code>link_id</code></td><td>revoke a public share link</td></tr>

@@ -153,9 +153,11 @@ OPDS for iOS reader apps, AI metadata fallback (optional).
 - All users share one Z-Library account and its daily download quota (FIFO queue).
 - **API tokens & MCP**: every user can create personal bearer tokens
   (`bp_…`, hashed at rest, shown once, revocable under Settings → API) that
-  unlock the whole REST API for external tools, and an MCP server at `/mcp`
+  unlock the whole REST API for external tools, and a 68-tool MCP server at `/mcp`
   (streamable HTTP, same token) exposes the library to AI agents: search,
-  metadata, collections, store queueing, metadata/cover repair.
+  direct upload/download/replace, covers, trash, collections, smart shelves,
+  store queueing, metadata/cover repair, journal/goals/annotations, sharing,
+  and Send-to-Kindle.
 
 ![API tokens — per-user bearer tokens for external tools and MCP agents](docs/images/api-tokens.png)
 

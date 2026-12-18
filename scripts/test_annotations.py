@@ -130,6 +130,22 @@ class AnnotationTests(unittest.TestCase):
         body = main.export_annotations(book_id=None, user={"id": self.u1}).body.decode()
         self.assertLess(body.index("## Book One"), body.index("## Book Two"))
 
+    def test_pdf_text_offset_cfi_crud_and_export(self):
+        a = main.create_annotation(
+            self.b1,
+            main.AnnotationReq(cfi="pdf:p0:o12:48", text="PDF passage", note="Check fig 1", color="blue"),
+            {"id": self.u1},
+        )
+        self.assertEqual(a["cfi"], "pdf:p0:o12:48")
+        md = main.export_annotations(book_id=self.b1, user={"id": self.u1}).body.decode()
+        self.assertIn("> PDF passage", md)
+        self.assertIn("Check fig 1", md)
+        obs = main.export_annotations(book_id=self.b1, format="obsidian", user={"id": self.u1}).body.decode()
+        self.assertIn("PDF passage", obs)
+        from app.routers.reader_tools import export_annotations_json
+        rw = export_annotations_json(book_id=self.b1, user={"id": self.u1})
+        self.assertEqual(rw[0]["location"], "pdf:p0:o12:48")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

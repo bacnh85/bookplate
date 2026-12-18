@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <link rel="manifest" href="/manifest.webmanifest">
 <title>Bookplate — your ebook library</title>
-<link rel="stylesheet" href="/app.css?v=24">
+<link rel="stylesheet" href="/app.css?v=25">
 </head>
 <body>
 <script>
@@ -711,6 +711,7 @@ addEventListener("load", () => setTimeout(() => {
       <div id="sd-facts" class="result-sub"></div>
       <div class="sd-controls">
         <button class="btn-primary" id="sd-read" type="button">Read</button>
+        <label class="btn-ghost sd-upload-label" id="sd-replace-wrap" hidden>Replace file<input type="file" id="sd-replace-file" class="visually-hidden" accept=".pdf,.epub,.mobi,.azw,.azw3,.prc,.fb2,.cbz"></label>
         <button class="btn-ghost" id="sd-broadcast" type="button" hidden>Email to all…</button>
         <select id="sd-status" aria-label="Reading status">
           <option value="">No status</option>
@@ -987,6 +988,6 @@ addEventListener("load", () => setTimeout(() => {
 <div id="transfers" aria-live="polite"></div>
 <div id="toast-region" popover="manual" aria-live="polite" aria-atomic="true"></div>
 
-<script type="module" src="/app.js?v=45"></script>
+<script type="module" src="/app.js?v=47"></script>
 </body>
 </html>

@@ -11,11 +11,13 @@ import sqlite3
 import tempfile
 import time
 import zipfile
+import zlib as _zlib
 from contextlib import asynccontextmanager, suppress
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Annotated
 from urllib.parse import quote, urlencode, urlparse
+from xml.etree import ElementTree as ET
 
 from fastapi import BackgroundTasks, Body, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
@@ -1231,6 +1233,54 @@ async def upload(file: UploadFile = File(...), user=UserDep):
         tmp.unlink(missing_ok=True)
 
 
+@app.post("/api/books/{book_id}/replace")
+async def replace_book(book_id: int, file: UploadFile = File(...), user=UserDep):
+    """Upload a revised book file to replace an owned shelf book, migrating owned
+    collections, journal metadata, and reading logs, and moving the old copy to Trash."""
+    with db.conn() as con:
+        own = con.execute(
+            "SELECT 1 FROM user_books WHERE user_id=? AND book_id=? AND deleted_at IS NULL",
+            (user["id"], book_id),
+        ).fetchone()
+        if not own:
+            _raise404()
+    ext = Path(file.filename or "").suffix.lower().lstrip(".")
+    if ext not in metadata.EXTS:
+        raise HTTPException(400, f"unsupported format, allowed: {', '.join(sorted(metadata.EXTS))}")
+    fd, name = tempfile.mkstemp(dir=TMP_DIR, suffix=f".{ext}")
+    os.close(fd)
+    tmp = Path(name)
+    try:
+        total = 0
+        with open(tmp, "wb") as f:
+            while chunk := await file.read(1 << 20):
+                total += len(chunk)
+                if total > MAX_UPLOAD_BYTES:
+                    raise HTTPException(
+                        413,
+                        f"file exceeds maximum upload size ({MAX_UPLOAD_BYTES // (1024 * 1024)} MB)",
+                    )
+                f.write(chunk)
+        if not metadata.validate_file_magic(tmp, ext):
+            raise HTTPException(400, f"file contents do not match .{ext} format")
+        book, dup = await _ingest(tmp, file.filename or "", "upload", user["id"])
+    finally:
+        tmp.unlink(missing_ok=True)
+
+    replaced_id: int | None = None
+    if book["id"] != book_id:
+        with db.conn() as con:
+            unlink_targets = services.migrate_and_trash_replaced_book(
+                con, user["id"], book_id, book["id"]
+            )
+        for p in unlink_targets:
+            p.unlink(missing_ok=True)
+        replaced_id = book_id
+    book_out = _with_cover_v([book])[0]
+    book_out["own"] = 1
+    return {"book": book_out, "duplicate": dup, "replaced_book_id": replaced_id}
+
+
 @app.get("/api/books/{book_id}/file")
 async def book_file(book_id: int, dl: int = 0, reader: int = 0, embed_meta: int = 0, user=UserDep):
     with db.conn() as con:
@@ -1258,7 +1308,7 @@ async def book_file(book_id: int, dl: int = 0, reader: int = 0, embed_meta: int 
                     "Content-Security-Policy": "sandbox; default-src 'none'",
                 },
             )
-        except (zipfile.BadZipFile, ValueError, KeyError):
+        except (zipfile.BadZipFile, ET.ParseError, _zlib.error, EOFError, ValueError, KeyError):
             pass  # corrupt/unwritable EPUB — fall back to streaming original file
     # reader=1: prefer a linearized PDF derivative (regenerable cache keyed by
     # the original sha — identity/dedupe/OPDS always see the original bytes).
