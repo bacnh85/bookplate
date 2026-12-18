@@ -8,15 +8,21 @@ would NOT be visible here. Tools therefore run with exactly the ownership
 checks of the REST endpoints they wrap.
 """
 import asyncio
+import base64
+import binascii
 import hashlib
 import inspect
+import math
+import os
+import tempfile
+from pathlib import Path
 
 from mcp.server.fastmcp import Context, FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.datastructures import Headers
 from starlette.responses import JSONResponse
 
-from . import db
+from . import db, metadata, services, webfetch
 
 mcp = FastMCP("bookplate", streamable_http_path="/",
               # FastMCP auto-enables DNS-rebinding Host checks for localhost
@@ -74,18 +80,110 @@ async def _call(fn, *a, **kw):
     return await out if inspect.isawaitable(out) else out
 
 
-@mcp.tool()
-async def search_library(query: str = "", ctx: Context = None) -> list[dict]:
-    """Search the user's visible books (title/authors/categories/ISBN full-text).
-    Empty query lists the 200 most recent books (results are capped at 200)."""
-    books = await _call(_lazy("list_books"), q=query, user=_tool_user(ctx))
-    return books[:200]  # bounded response — list_books itself has no LIMIT
-
-
 def _lazy(name):
     """Import app.main at call time — main.py imports this module at startup."""
     import importlib
     return getattr(importlib.import_module("app.main"), name)
+
+
+def _lazy_mod(mod: str, attr: str):
+    """Import a submodule attribute lazily to keep startup order clean."""
+    import importlib
+    return getattr(importlib.import_module(mod), attr)
+
+
+def _mcp_max_upload_bytes() -> int:
+    raw = (os.getenv("BOOKPLATE_MCP_MAX_UPLOAD_MB") or "50").strip()
+    try:
+        mb = int(raw)
+    except ValueError as exc:
+        raise ValueError("BOOKPLATE_MCP_MAX_UPLOAD_MB must be a positive integer") from exc
+    if mb <= 0:
+        raise ValueError("BOOKPLATE_MCP_MAX_UPLOAD_MB must be a positive integer")
+    return min(mb * 1024 * 1024, int(_lazy("MAX_UPLOAD_BYTES")))
+
+
+def _fmt_limit(max_bytes: int) -> str:
+    if max_bytes >= 1024 * 1024 and max_bytes % (1024 * 1024) == 0:
+        return f"{max_bytes // (1024 * 1024)} MB"
+    return f"{max_bytes} bytes"
+
+
+def _decode_base64_payload(b64_text: str, max_bytes: int, label: str = "file") -> bytes:
+    max_b64_chars = ((max_bytes + 2) // 3) * 4
+    if len(b64_text) > max_b64_chars * 2 + 1024:
+        raise ValueError(f"{label} exceeds maximum size ({_fmt_limit(max_bytes)})")
+    cleaned = "".join(b64_text.split())
+    if not cleaned:
+        raise ValueError(f"{label} content is empty")
+    if len(cleaned) > max_b64_chars:
+        raise ValueError(f"{label} exceeds maximum size ({_fmt_limit(max_bytes)})")
+    try:
+        raw = base64.b64decode(cleaned, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise ValueError(f"invalid base64 {label} content") from exc
+    if not raw:
+        raise ValueError(f"{label} content is empty")
+    if len(raw) > max_bytes:
+        raise ValueError(f"{label} exceeds maximum size ({_fmt_limit(max_bytes)})")
+    return raw
+
+
+async def _fetch_url_payload(url: str, max_bytes: int, label: str = "file") -> bytes:
+    raw = await webfetch._fetch_bytes(url.strip(), max_bytes=max_bytes)
+    if not raw:
+        raise ValueError(
+            f"could not fetch {label} from URL (must be a reachable public http/https URL within size limit)"
+        )
+    return raw
+
+
+def _build_book_patch_kwargs(
+    title: str = "",
+    authors: str = "",
+    categories: str = "",
+    year: int | None = None,
+    description: str = "",
+    language: str = "",
+    isbn: str = "",
+    series: str = "",
+    series_index: float | None = None,
+) -> dict:
+    kwargs: dict = {}
+    for k, val in (
+        ("title", title),
+        ("authors", authors),
+        ("categories", categories),
+        ("description", description),
+        ("language", language),
+        ("isbn", isbn),
+        ("series", series),
+    ):
+        if val.strip():
+            kwargs[k] = val
+    if year is not None:
+        kwargs["year"] = year
+    if series_index is not None:
+        if not math.isfinite(series_index):
+            raise ValueError("invalid series_index")
+        kwargs["series_index"] = series_index
+    return kwargs
+
+
+@mcp.tool()
+async def search_library(query: str = "", limit: int = 200, offset: int = 0,
+                         ctx: Context = None) -> list[dict]:
+    """Search the user's visible books (title/authors/categories/ISBN full-text).
+    Empty query lists the most recent books (limit clamped to 1..200)."""
+    eff_limit = max(1, min(limit, 200))
+    eff_offset = max(0, offset)
+    return await _call(
+        _lazy("list_books"),
+        q=query,
+        limit=eff_limit,
+        offset=eff_offset,
+        user=_tool_user(ctx),
+    )
 
 
 @mcp.tool()
@@ -104,11 +202,19 @@ async def list_collections(ctx: Context = None) -> list[dict]:
 async def create_collection(name: str, book_ids: list[int] | None = None,
                             ctx: Context = None) -> dict:
     """Create a named collection and optionally file book ids into it."""
+    from fastapi import HTTPException
     from .main import BookIdReq, CollectionReq
     user = _tool_user(ctx)
+    ids = list(dict.fromkeys(book_ids or []))
+    if ids:
+        with db.conn() as con:
+            for bid in ids:
+                if not services.book_visible(con, user["id"], bid):
+                    raise HTTPException(404, "not found")
     out = await _call(_lazy("create_collection"), CollectionReq(name=name), user=user)
-    for bid in (book_ids or []):
+    for bid in ids:
         await _call(_lazy("collection_add_book"), out["id"], BookIdReq(book_id=bid), user=user)
+    out["book_count"] = len(ids)
     return out
 
 
@@ -116,11 +222,20 @@ async def create_collection(name: str, book_ids: list[int] | None = None,
 async def add_to_collection(collection_id: int, book_ids: list[int],
                             ctx: Context = None) -> dict:
     """Add book ids to an existing collection."""
+    from fastapi import HTTPException
     from .main import BookIdReq
     user = _tool_user(ctx)
-    for bid in book_ids:
+    ids = list(dict.fromkeys(book_ids))
+    with db.conn() as con:
+        col = _lazy("_editable_collection")(con, collection_id, user["id"])
+        for bid in ids:
+            if not services.book_visible(con, user["id"], bid):
+                raise HTTPException(404, "not found")
+            if col["user_id"] != user["id"] and not services.book_visible(con, col["user_id"], bid):
+                raise HTTPException(403, "only books accessible to the collection owner can be added")
+    for bid in ids:
         await _call(_lazy("collection_add_book"), collection_id, BookIdReq(book_id=bid), user=user)
-    return {"ok": True, "added": len(book_ids)}
+    return {"ok": True, "added": len(ids)}
 
 
 @mcp.tool()
@@ -128,13 +243,16 @@ async def search_store(query: str, source: str = "", ext: str = "") -> list[dict
     """Search a download store (Z-Library or Anna's Archive) for books to queue.
     source: 'zlibrary', 'annas', or '' for whichever is configured.
     ext: optional format filter (pdf, epub, mobi, azw, azw3, prc, fb2, cbz)."""
+    if source not in ("", "zlibrary", "annas"):
+        raise ValueError("source must be 'zlibrary', 'annas', or ''")
+    eff_ext = _lazy("_check_queue_ext")(ext)
     from .zlib_accounts import configured
     src = source or ("zlibrary" if configured() else "annas")
     annas = _lazy("annas")
     if src == "zlibrary":
-        j = await _lazy("_account_search_page")(query, page=1, ext=ext, count=8)
+        j = await _lazy("_account_search_page")(query, page=1, ext=eff_ext, count=8)
         return j["results"]
-    return await annas.search(query, count=8, ext=ext)
+    return await annas.search(query, count=8, ext=eff_ext)
 
 
 @mcp.tool()
@@ -142,7 +260,8 @@ async def queue_book(source: str, id: str, name: str = "", authors: str = "",
                      cover: str = "", extension: str = "", size: str = "",
                      ctx: Context = None) -> dict:
     """Queue a store result for download (fields come from search_store rows)."""
-    from .main import RemetaReq  # noqa: F401  (models already imported in main)
+    if source not in ("zlibrary", "annas"):
+        raise ValueError("source must be 'zlibrary' or 'annas'")
     from .main import ZlibQueueReq
     req = ZlibQueueReq(id=id, name=name, authors=authors, cover=cover,
                        extension=extension, size=size)
@@ -157,31 +276,622 @@ async def list_queue(ctx: Context = None) -> list[dict]:
 
 
 @mcp.tool()
-async def remetadata(book_id: int, query: str = "", ctx: Context = None) -> dict:
+async def remetadata(book_id: int, query: str = "", force: bool = False,
+                     ctx: Context = None) -> dict:
     """Re-run metadata extraction/enrichment for a shelf book (fix junk titles).
-    query: optional 'Author - Title' hint. Returns before/after metadata."""
+    query: optional 'Author - Title' hint. force: override locked fields."""
     from .main import RemetaReq
-    return await _call(_lazy("remetadata_book"), book_id, RemetaReq(query=query), user=_tool_user(ctx))
+    return await _call(
+        _lazy("remetadata_book"),
+        book_id,
+        RemetaReq(query=query, force=force),
+        user=_tool_user(ctx),
+    )
 
 
 @mcp.tool()
-async def refetch_cover(book_id: int, ctx: Context = None) -> dict:
+async def refetch_cover(book_id: int, force: bool = False,
+                        ctx: Context = None) -> dict:
     """Re-fetch a book's thumbnail (embedded art / PDF page-1 / enrichment)."""
-    return await _call(_lazy("refetch_cover"), book_id, user=_tool_user(ctx))
+    return await _call(_lazy("refetch_cover"), book_id, force=force, user=_tool_user(ctx))
 
 
 @mcp.tool()
 async def update_book(book_id: int, title: str = "", authors: str = "",
                       categories: str = "", year: int | None = None,
                       description: str = "", language: str = "",
-                      isbn: str = "", ctx: Context = None) -> dict:
+                      isbn: str = "", series: str = "",
+                      series_index: float | None = None,
+                      ctx: Context = None) -> dict:
     """Explicitly set metadata fields on a shelf book. Empty strings are ignored."""
     from .main import BookPatch
-    patch = BookPatch(title=title or None, authors=authors or None,
-                      categories=categories or None, year=year,
-                      description=description or None, language=language or None,
-                      isbn=isbn or None)
-    return await _call(_lazy("update_book"), book_id, patch, user=_tool_user(ctx))
+    kwargs = _build_book_patch_kwargs(
+        title=title,
+        authors=authors,
+        categories=categories,
+        year=year,
+        description=description,
+        language=language,
+        isbn=isbn,
+        series=series,
+        series_index=series_index,
+    )
+    if not kwargs:
+        raise ValueError("nothing to update")
+    return await _call(_lazy("update_book"), book_id, BookPatch(**kwargs), user=_tool_user(ctx))
+
+
+@mcp.tool()
+async def upload_book(
+    filename: str,
+    content_base64: str = "",
+    source_url: str = "",
+    title: str = "",
+    authors: str = "",
+    categories: str = "",
+    year: int | None = None,
+    description: str = "",
+    language: str = "",
+    isbn: str = "",
+    series: str = "",
+    series_index: float | None = None,
+    collection_id: int | None = None,
+    replace_book_id: int | None = None,
+    ctx: Context = None,
+) -> dict:
+    """Upload a book file directly (base64 or public URL), optionally filing into a
+    collection or replacing an existing owned shelf book (migrating collections/journal)."""
+    from .main import BookIdReq, BookPatch
+
+    user = _tool_user(ctx)
+    clean_name = Path((filename or "").replace("\\", "/")).name.strip()
+    ext = Path(clean_name).suffix.lower().lstrip(".")
+    if not clean_name or ext not in metadata.EXTS:
+        raise ValueError(f"unsupported format, allowed: {', '.join(sorted(metadata.EXTS))}")
+
+    has_b64 = bool(content_base64.strip())
+    has_url = bool(source_url.strip())
+    if has_b64 == has_url:
+        raise ValueError("provide exactly one of content_base64 or source_url")
+
+    patch_kwargs = _build_book_patch_kwargs(
+        title=title,
+        authors=authors,
+        categories=categories,
+        year=year,
+        description=description,
+        language=language,
+        isbn=isbn,
+        series=series,
+        series_index=series_index,
+    )
+    if patch_kwargs:
+        BookPatch(**patch_kwargs)
+        services.normalize_book_fields(patch_kwargs)
+
+    # Pre-validate target collection and replacement book before ingesting bytes
+    col_row = None
+    with db.conn() as con:
+        if collection_id is not None:
+            col_row = _lazy("_editable_collection")(con, collection_id, user["id"])
+        if replace_book_id is not None:
+            own_row = con.execute(
+                "SELECT 1 FROM user_books WHERE user_id=? AND book_id=? AND deleted_at IS NULL",
+                (user["id"], replace_book_id),
+            ).fetchone()
+            if not own_row:
+                raise ValueError("replace_book_id not found on your shelf")
+
+    max_bytes = _mcp_max_upload_bytes()
+    if has_b64:
+        raw = _decode_base64_payload(content_base64, max_bytes, label="book")
+    else:
+        raw = await _fetch_url_payload(source_url, max_bytes, label="book")
+
+    # Pre-check dedup collisions so post-ingest steps cannot fail partway
+    sha_hex = hashlib.sha256(raw).hexdigest()
+    with db.conn() as con:
+        existing = con.execute("SELECT id, added_by FROM books WHERE sha256=?", (sha_hex,)).fetchone()
+        if existing:
+            if patch_kwargs and existing["added_by"] != user["id"] and user["role"] != "admin":
+                raise PermissionError("only the uploader (or an admin) can modify existing book metadata")
+            if col_row and col_row["user_id"] != user["id"] and not services.book_visible(con, col_row["user_id"], existing["id"]):
+                raise PermissionError("only books accessible to the collection owner can be added")
+        elif col_row and col_row["user_id"] != user["id"]:
+            raise PermissionError("cannot upload directly into another user's shared collection")
+
+    tmp_dir = _lazy("TMP_DIR")
+    tmp_dir.mkdir(exist_ok=True)
+    fd, name = tempfile.mkstemp(dir=tmp_dir, suffix=f".{ext}")
+    os.close(fd)
+    tmp = Path(name)
+    try:
+        await asyncio.to_thread(tmp.write_bytes, raw)
+        del raw
+        if not metadata.validate_file_magic(tmp, ext):
+            raise ValueError(f"file contents do not match .{ext} format")
+        book, dup = await _lazy("_ingest")(tmp, clean_name, "mcp", user["id"])
+    finally:
+        tmp.unlink(missing_ok=True)
+
+    if patch_kwargs:
+        book = await _call(_lazy("update_book"), book["id"], BookPatch(**patch_kwargs), user=user)
+
+    if collection_id is not None:
+        await _call(_lazy("collection_add_book"), collection_id, BookIdReq(book_id=book["id"]), user=user)
+
+    replaced_id: int | None = None
+    if replace_book_id is not None and book["id"] != replace_book_id:
+        unlink_targets: list[Path] = []
+        with db.conn() as con:
+            # Migrate owned collection memberships and journal metadata before soft-deleting old book
+            con.execute(
+                """INSERT OR IGNORE INTO collection_books(collection_id, book_id)
+                   SELECT cb.collection_id, ?
+                   FROM collection_books cb
+                   JOIN collections c ON c.id=cb.collection_id
+                   WHERE cb.book_id=? AND c.user_id=?""",
+                (book["id"], replace_book_id, user["id"]),
+            )
+            con.execute(
+                """INSERT OR IGNORE INTO user_book_meta(
+                     user_id, book_id, status, rating, started_at, finished_at, review, tags, reread_count
+                   )
+                   SELECT user_id, ?, status, rating, started_at, finished_at, review, tags, reread_count
+                   FROM user_book_meta WHERE user_id=? AND book_id=?""",
+                (book["id"], user["id"], replace_book_id),
+            )
+            unlink_targets = services.soft_or_hard_remove_book(
+                con, replace_book_id, user["id"], trash=True
+            )
+        for p in unlink_targets:
+            p.unlink(missing_ok=True)
+        replaced_id = replace_book_id
+
+    similar: list[dict] = []
+    if not dup:
+        norm_t = services.norm_title(book["title"])
+        with db.conn() as con:
+            similar = [dict(r) for r in con.execute(
+                f"""SELECT id, title, ext FROM books
+                   WHERE id != ? AND norm_title=? AND norm_title != ''
+                     AND id IN ({services.visible_book_ids_sql('?')})""",
+                (book["id"], norm_t, user["id"], user["id"], user["id"]),
+            ).fetchall()]
+
+    return {"book": book, "duplicate": dup, "similar": similar, "replaced_book_id": replaced_id}
+
+
+@mcp.tool()
+async def upload_cover(book_id: int, content_base64: str = "",
+                       cover_url: str = "", ctx: Context = None) -> dict:
+    """Upload a custom cover image (JPEG, PNG, WebP, GIF <= 5 MB) via base64 or URL."""
+    user = _tool_user(ctx)
+    has_b64 = bool(content_base64.strip())
+    has_url = bool(cover_url.strip())
+    if has_b64 == has_url:
+        raise ValueError("provide exactly one of content_base64 or cover_url")
+
+    with db.conn() as con:
+        b = dict(services.editable_book(con, book_id, user))
+
+    if has_b64:
+        raw = _decode_base64_payload(content_base64, webfetch.MAX_COVER_BYTES, label="cover")
+    else:
+        raw = await _fetch_url_payload(cover_url, webfetch.MAX_COVER_BYTES, label="cover")
+
+    ext = metadata._image_kind(raw)
+    if not ext:
+        raise ValueError("unsupported image format (use JPEG, PNG, WebP, or GIF)")
+    cover_meta = {"cover": raw, "cover_ext": ext}
+    written = await asyncio.to_thread(
+        services.write_cover, b["sha256"], cover_meta, b["cover_ext"], b.get("cover_mtime")
+    )
+    if not written:
+        raise RuntimeError("failed to store cover")
+    with db.conn() as con:
+        con.execute(
+            "UPDATE books SET cover_ext=?, cover_color=?, cover_mtime=? WHERE id=?",
+            (written, cover_meta.get("cover_color"), cover_meta.get("cover_mtime"), book_id),
+        )
+    return {"ok": True, "cover_ext": written, "cover_v": cover_meta.get("cover_mtime")}
+
+
+@mcp.tool()
+async def delete_book(book_id: int, trash: bool = True, ctx: Context = None) -> dict:
+    """Remove a book from your shelf (soft-deletes to Trash by default; trash=False purges, including trashed books)."""
+    from fastapi import HTTPException
+    user = _tool_user(ctx)
+    if trash:
+        return await _call(_lazy("remove_book"), book_id=book_id, user=user, trash=1)
+    try:
+        return await _call(_lazy("remove_book"), book_id=book_id, user=user, trash=0)
+    except HTTPException as exc:
+        if exc.status_code != 404:
+            raise
+        return await _call(_lazy_mod("app.routers.ops", "purge_from_trash"), book_id=book_id, user=user)
+
+
+@mcp.tool()
+async def list_trash(ctx: Context = None) -> list[dict]:
+    """List books currently in your Trash."""
+    return await _call(_lazy_mod("app.routers.ops", "list_trash"), user=_tool_user(ctx))
+
+
+@mcp.tool()
+async def restore_book(book_id: int, ctx: Context = None) -> dict:
+    """Restore a soft-deleted book from your Trash back to your shelf."""
+    return await _call(_lazy_mod("app.routers.ops", "restore_from_trash"), book_id=book_id, user=_tool_user(ctx))
+
+
+@mcp.tool()
+async def get_collection(collection_id: int, ctx: Context = None) -> dict:
+    """Get a collection's details and visible books."""
+    return await _call(_lazy("get_collection"), collection_id=collection_id, user=_tool_user(ctx))
+
+
+@mcp.tool()
+async def remove_from_collection(collection_id: int, book_ids: list[int],
+                                 ctx: Context = None) -> dict:
+    """Remove book ids from an editable collection."""
+    from fastapi import HTTPException
+    user = _tool_user(ctx)
+    ids = list(dict.fromkeys(book_ids))
+    with db.conn() as con:
+        _lazy("_editable_collection")(con, collection_id, user["id"])
+        for bid in ids:
+            if not con.execute(
+                "SELECT 1 FROM collection_books WHERE collection_id=? AND book_id=?",
+                (collection_id, bid),
+            ).fetchone():
+                raise HTTPException(404, "not found")
+    for bid in ids:
+        await _call(_lazy("collection_remove_book"), collection_id, bid, user=user)
+    return {"ok": True, "removed": len(ids)}
+
+
+@mcp.tool()
+async def rename_collection(collection_id: int, name: str, ctx: Context = None) -> dict:
+    """Rename one of your collections."""
+    from .main import CollectionReq
+    return await _call(_lazy("rename_collection"), collection_id, CollectionReq(name=name), user=_tool_user(ctx))
+
+
+@mcp.tool()
+async def delete_collection(collection_id: int, ctx: Context = None) -> dict:
+    """Delete one of your collections (does not delete owned books)."""
+    return await _call(_lazy("delete_collection"), collection_id, user=_tool_user(ctx))
+
+
+@mcp.tool()
+async def remove_queue_job(job_id: int, ctx: Context = None) -> dict:
+    """Cancel or remove a queued/failed/done download job from your queue."""
+    return await _call(_lazy("zlib_queue_remove"), job_id, user=_tool_user(ctx))
+
+
+@mcp.tool()
+async def retry_queue_job(job_id: int, ctx: Context = None) -> dict:
+    """Retry a failed download job."""
+    return await _call(_lazy("zlib_queue_retry"), job_id, user=_tool_user(ctx))
+
+
+@mcp.tool()
+async def search_metadata_candidates(book_id: int, query: str = "", isbn: str = "",
+                                     ctx: Context = None) -> dict:
+    """Search Hardcover / Google Books / OpenLibrary metadata candidates for a visible book."""
+    return await _call(
+        _lazy_mod("app.routers.metadata_tools", "get_metadata_candidates"),
+        book_id=book_id,
+        q=query,
+        isbn=isbn,
+        user=_tool_user(ctx),
+    )
+
+
+@mcp.tool()
+async def apply_metadata(book_id: int, fields: dict | None = None,
+                         cover_url: str = "", lock_applied: bool = False,
+                         ctx: Context = None) -> dict:
+    """Selectively apply metadata fields and/or a cover URL to a shelf book, optionally locking applied fields."""
+    from .routers.metadata_tools import ApplyMetadataReq
+    clean_fields = dict(fields or {})
+    if "series_index" in clean_fields and clean_fields["series_index"] not in (None, ""):
+        try:
+            si = float(clean_fields["series_index"])
+        except (TypeError, ValueError) as exc:
+            raise ValueError("invalid series_index") from exc
+        if not math.isfinite(si):
+            raise ValueError("invalid series_index")
+    req = ApplyMetadataReq(
+        fields=clean_fields,
+        cover_url=cover_url or None,
+        lock_applied=lock_applied,
+    )
+    return await _call(
+        _lazy_mod("app.routers.metadata_tools", "apply_metadata"),
+        book_id=book_id,
+        req=req,
+        user=_tool_user(ctx),
+    )
+
+
+@mcp.tool()
+async def set_book_locks(book_id: int, locked_fields: list[str],
+                         ctx: Context = None) -> dict:
+    """Set which metadata fields (plus 'cover') are locked against remetadata/refetch_cover."""
+    from .routers.metadata_tools import LocksReq
+    return await _call(
+        _lazy_mod("app.routers.metadata_tools", "update_book_locks"),
+        book_id=book_id,
+        req=LocksReq(locked_fields=locked_fields),
+        user=_tool_user(ctx),
+    )
+
+
+@mcp.tool()
+async def list_series(ctx: Context = None) -> list[dict]:
+    """List visible books grouped by series."""
+    return await _call(_lazy("list_series"), user=_tool_user(ctx))
+
+
+@mcp.tool()
+async def list_authors(ctx: Context = None) -> list[dict]:
+    """List all authors across your visible library with book/series/read counts."""
+    return await _call(_lazy_mod("app.routers.smart_shelves", "list_authors"), user=_tool_user(ctx))
+
+
+@mcp.tool()
+async def get_author(author_name: str, ctx: Context = None) -> dict:
+    """Get an author's library hub (books, series, stats)."""
+    return await _call(
+        _lazy_mod("app.routers.smart_shelves", "get_author_hub"),
+        author_name=author_name,
+        user=_tool_user(ctx),
+    )
+
+
+@mcp.tool()
+async def group_books(book_id: int, other_book_id: int, ctx: Context = None) -> dict:
+    """Group two editable books as different format editions of the same work."""
+    from .routers.journal import GroupBooksReq
+    return await _call(
+        _lazy_mod("app.routers.journal", "group_books"),
+        book_id=book_id,
+        req=GroupBooksReq(other_book_id=other_book_id),
+        user=_tool_user(ctx),
+    )
+
+
+@mcp.tool()
+async def ungroup_book(book_id: int, ctx: Context = None) -> dict:
+    """Detach an editable book from its multi-format work group."""
+    return await _call(
+        _lazy_mod("app.routers.journal", "ungroup_book"),
+        book_id=book_id,
+        user=_tool_user(ctx),
+    )
+
+
+@mcp.tool()
+async def update_book_journal(
+    book_id: int,
+    status: str | None = None,
+    rating: float | None = None,
+    started_at: str | None = None,
+    finished_at: str | None = None,
+    review: str | None = None,
+    tags: str | None = None,
+    reread_count: int | None = None,
+    ctx: Context = None,
+) -> dict:
+    """Update per-user reading status ('want'|'reading'|'read'|'dnf'), rating (0..5 in 0.5 steps; 0 clears),
+    dates (YYYY-MM-DD; '' clears), review, tags ('' clears), or reread_count. Omitted parameters stay untouched."""
+    from .main import BookMetaReq
+    kwargs = {
+        k: v
+        for k, v in (
+            ("status", status),
+            ("rating", rating),
+            ("started_at", started_at),
+            ("finished_at", finished_at),
+            ("review", review),
+            ("tags", tags),
+            ("reread_count", reread_count),
+        )
+        if v is not None
+    }
+    if not kwargs:
+        raise ValueError("nothing to update")
+    return await _call(
+        _lazy("put_book_meta"),
+        book_id,
+        BookMetaReq(**kwargs),
+        user=_tool_user(ctx),
+        background_tasks=None,
+    )
+
+
+@mcp.tool()
+async def list_tags(ctx: Context = None) -> list[dict]:
+    """List your personal tags with book counts across visible books."""
+    return await _call(_lazy_mod("app.routers.journal", "list_tags"), user=_tool_user(ctx))
+
+
+@mcp.tool()
+async def get_reading_stats(ctx: Context = None) -> dict:
+    """Get your reading statistics (minutes, streak, yearly finished count, top books)."""
+    return await _call(_lazy("get_stats"), user=_tool_user(ctx))
+
+
+@mcp.tool()
+async def list_annotations(book_id: int, include_shared: bool = False,
+                           ctx: Context = None) -> list[dict]:
+    """List highlights, underlines, and bookmarks on a visible book."""
+    return await _call(
+        _lazy("list_annotations"),
+        book_id=book_id,
+        user=_tool_user(ctx),
+        include_shared=1 if include_shared else 0,
+    )
+
+
+@mcp.tool()
+async def create_annotation(book_id: int, cfi: str, text: str = "", note: str = "",
+                            color: str = "yellow", kind: str = "highlight",
+                            shared: bool = False, ctx: Context = None) -> dict:
+    """Create a highlight, underline, or bookmark annotation on a visible book."""
+    from .main import AnnotationReq
+    req = AnnotationReq(
+        cfi=cfi,
+        text=text,
+        note=note,
+        color=color,
+        kind=kind,
+        shared=shared,
+    )
+    return await _call(_lazy("create_annotation"), book_id, req, user=_tool_user(ctx))
+
+
+@mcp.tool()
+async def delete_annotation(annotation_id: int, ctx: Context = None) -> dict:
+    """Delete one of your own annotations."""
+    return await _call(_lazy("delete_annotation"), aid=annotation_id, user=_tool_user(ctx))
+
+
+@mcp.tool()
+async def export_annotations(book_id: int | None = None, format: str = "markdown",
+                             ctx: Context = None) -> dict:
+    """Export your annotations as Markdown or Obsidian callout format ('markdown' or 'obsidian')."""
+    if format not in ("markdown", "obsidian"):
+        raise ValueError("format must be 'markdown' or 'obsidian'")
+    resp = await _call(
+        _lazy("export_annotations"),
+        book_id=book_id,
+        format=format,
+        user=_tool_user(ctx),
+    )
+    return {"format": format, "book_id": book_id, "content": resp.body.decode("utf-8")}
+
+
+@mcp.tool()
+async def list_wishlist(ctx: Context = None) -> list[dict]:
+    """List items on your reading wishlist."""
+    return await _call(_lazy_mod("app.routers.journal", "list_wishlist"), user=_tool_user(ctx))
+
+
+@mcp.tool()
+async def add_to_wishlist(title: str, authors: str = "", isbn: str = "",
+                          series: str = "", series_index: float | None = None,
+                          cover_url: str = "", notes: str = "",
+                          ctx: Context = None) -> dict:
+    """Add a book entry to your reading wishlist."""
+    from .routers.journal import WishlistReq
+    if series_index is not None and not math.isfinite(series_index):
+        raise ValueError("invalid series_index")
+    req = WishlistReq(
+        title=title,
+        authors=authors,
+        isbn=isbn,
+        series=series,
+        series_index=series_index,
+        cover_url=cover_url,
+        notes=notes,
+    )
+    return await _call(
+        _lazy_mod("app.routers.journal", "create_wishlist_item"),
+        req=req,
+        user=_tool_user(ctx),
+    )
+
+
+@mcp.tool()
+async def remove_from_wishlist(item_id: int, ctx: Context = None) -> dict:
+    """Remove an item from your reading wishlist."""
+    return await _call(
+        _lazy_mod("app.routers.journal", "delete_wishlist_item"),
+        item_id=item_id,
+        user=_tool_user(ctx),
+    )
+
+
+@mcp.tool()
+async def list_smart_shelves(ctx: Context = None) -> list[dict]:
+    """List your dynamic rule-based smart shelves with matching counts."""
+    return await _call(_lazy_mod("app.routers.smart_shelves", "list_smart_shelves"), user=_tool_user(ctx))
+
+
+@mcp.tool()
+async def get_smart_shelf_books(shelf_id: int, ctx: Context = None) -> dict:
+    """Evaluate and return all visible books matching one of your smart shelves."""
+    return await _call(
+        _lazy_mod("app.routers.smart_shelves", "get_smart_shelf_books"),
+        shelf_id=shelf_id,
+        user=_tool_user(ctx),
+    )
+
+
+@mcp.tool()
+async def list_kindle_devices(ctx: Context = None) -> list[dict]:
+    """List your configured Send-to-Kindle devices."""
+    return await _call(_lazy("kindle_devices"), user=_tool_user(ctx))
+
+
+@mcp.tool()
+async def send_to_kindle(book_id: int, device_id: int, ctx: Context = None) -> dict:
+    """Email a visible book to one of your configured Kindle devices."""
+    from .main import KindleSendReq
+    user = _tool_user(ctx)
+    return await asyncio.to_thread(
+        _lazy("send_to_kindle"),
+        book_id,
+        KindleSendReq(device_id=device_id),
+        user=user,
+    )
+
+
+@mcp.tool()
+async def list_public_links(target_type: str = "", target_id: int | None = None,
+                            ctx: Context = None) -> list[dict]:
+    """List your public share links, optionally filtered by target_type ('book'|'collection') and target_id."""
+    return await _call(
+        _lazy_mod("app.routers.sharing", "list_public_links"),
+        target_type=target_type or None,
+        target_id=target_id,
+        user=_tool_user(ctx),
+    )
+
+
+@mcp.tool()
+async def create_public_link(target_type: str, target_id: int, label: str = "",
+                             password: str = "", max_downloads: int | None = None,
+                             expires_hours: int | None = None,
+                             ctx: Context = None) -> dict:
+    """Create a public share link for an owned book or collection (raw token is returned once)."""
+    from .routers.sharing import PublicLinkReq
+    req = PublicLinkReq(
+        target_type=target_type,
+        target_id=target_id,
+        label=label,
+        password=password,
+        max_downloads=max_downloads,
+        expires_hours=expires_hours,
+    )
+    user = _tool_user(ctx)
+    return await asyncio.to_thread(
+        _lazy_mod("app.routers.sharing", "create_public_link"),
+        req=req,
+        user=user,
+    )
+
+
+@mcp.tool()
+async def revoke_public_link(link_id: int, ctx: Context = None) -> dict:
+    """Revoke one of your public share links."""
+    return await _call(
+        _lazy_mod("app.routers.sharing", "revoke_public_link"),
+        link_id=link_id,
+        user=_tool_user(ctx),
+    )
 
 
 mcp_app = TokenMiddleware(mcp.streamable_http_app())
