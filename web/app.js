@@ -1,6 +1,7 @@
 /* Shelf frontend — vanilla JS, no build step. */
 import { lsGet, lsSet, fmtBytes, safeHttpUrl, toast, nextSeriesNumber } from "/js/utils.js?v=2";
 import { appendInlineMd, renderMarkdownDOM } from "/js/markdown.js?v=1";
+import { initNotebook } from "/js/notebook.js?v=2";
 
 const $ = (s) => document.querySelector(s);
 
@@ -1295,13 +1296,25 @@ let currentView = "home";
 let currentCollectionId = null;
 let currentSmartShelfId = null;
 let currentAuthorName = "";
-const VIEW_ELS = { home: "#home-view", store: "#store-view", wishlist: "#wishlist-view", library: "#library-view", admin: "#admin-view", docs: "#docs-view" };
+const VIEW_ELS = { home: "#home-view", store: "#store-view", wishlist: "#wishlist-view", notebook: "#notebook-view", library: "#library-view", admin: "#admin-view", docs: "#docs-view" };
 const LIBRARY_VIEWS = new Set(["library", "collection", "smart_shelf", "authors", "author"]);
+let notebookTab = "highlights";
+const notebook = initNotebook({
+  api,
+  esc,
+  toast,
+  openReader: (id, cfi = "") => openReader(id, cfi),
+  showView: (tab) => {
+    notebookTab = tab;
+    syncHash("notebook");
+  },
+});
 
 function syncHash(view) {
   let h = "#home";
   if (view === "store") h = "#store";
   else if (view === "wishlist") h = "#wishlist";
+  else if (view === "notebook") h = `#notebook/${notebookTab || "highlights"}`;
   else if (view === "docs") h = `#docs/${docsTab || "api"}`;
   else if (view === "admin") h = `#settings/${adminTab || "devices"}`;
   else if (view === "collection" && currentCollectionId != null) h = `#collection/${currentCollectionId}`;
@@ -1356,6 +1369,7 @@ function show(view, collectionId = null, keepDrawer = false, fromHash = false) {
   if (view === "home") loadHome();
   else if (view === "store") showStore();
   else if (view === "wishlist") loadWishlist();
+  else if (view === "notebook") notebook.loadNotebook(notebookTab);
   else if (view === "library") (isSeries ? loadSeriesGroups() : loadShelf($("#search").value));
   else if (view === "collection") loadCollection();
   else if (view === "smart_shelf") loadSmartShelf();
@@ -1370,6 +1384,12 @@ function routeFromHash() {
   if (!h || h === "home") { show("home", null, false, true); return true; }
   if (h === "store") { show("store", null, false, true); return true; }
   if (h === "wishlist") { show("wishlist", null, false, true); return true; }
+  if (h === "notebook" || h.startsWith("notebook/")) {
+    const sub = h.split("/")[1] || "highlights";
+    notebookTab = ["highlights", "club", "vocab", "review"].includes(sub) ? sub : "highlights";
+    show("notebook", null, false, true);
+    return true;
+  }
   if (h === "authors") { metaFilter = "authors"; show("authors", null, false, true); return true; }
   if (h.startsWith("author/")) {
     const raw = h.slice("author/".length);
@@ -1410,6 +1430,7 @@ addEventListener("hashchange", () => { if (window.__booted) routeFromHash(); });
 function rerenderView() {
   if (currentView === "home") loadHome();
   else if (currentView === "wishlist") loadWishlist();
+  else if (currentView === "notebook") notebook.loadNotebook(notebookTab);
   else if (currentView === "library") (metaFilter === "series" ? loadSeriesGroups() : loadShelf($("#search").value));
   else if (currentView === "collection") loadCollection();
   else if (currentView === "smart_shelf") loadSmartShelf();
@@ -3621,7 +3642,10 @@ function aiMetaCard(a) {
 }
 
 /* ---------- reader ---------- */
-function openReader(id) { location.assign(`/reader.html?id=${id}`); }
+function openReader(id, cfi = "") {
+  const q = cfi ? `&cfi=${encodeURIComponent(cfi)}` : "";
+  location.assign(`/reader.html?id=${id}${q}`);
+}
 function downloadNotes(id) {  // server sets Content-Disposition — plain navigation downloads
   location.assign(`/api/annotations/export.md?book_id=${id}`);
 }
@@ -3643,6 +3667,7 @@ async function loadHome() {
     `<div class="stat"><div class="stat-num">${esc(num)}</div><div class="stat-label">${esc(label)}</div></div>`).join("");
   loadReadingStats();
   loadGoals();
+  notebook.loadHomeReview();
   $("#home-empty").hidden = !!total;
   const reading = books.filter((b) => (b.progress_pct ?? 0) > 0 && b.progress_pct < 100);
   $("#home-reading-sec").hidden = !reading.length;
@@ -3742,6 +3767,7 @@ async function boot() {
       show("home");
     }
     refreshQueue();  // badge + resume polling if jobs are active
+    if (currentView !== "home" && currentView !== "notebook") notebook.refreshDueBadge();
     window.__booted = true;
   } catch (e) {
     let wasLoggedIn = false;
@@ -3776,6 +3802,10 @@ async function boot() {
   }
 }
 $("#logout-btn").onclick = logout;
+$("#home-review-btn")?.addEventListener("click", () => {
+  notebookTab = "review";
+  show("notebook");
+});
 boot();
 
 /* ---------- wishlist ---------- */

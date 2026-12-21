@@ -49,6 +49,7 @@ from .routers import journal as journal_router
 from .routers import kobo as kobo_router
 from .routers import koreader as koreader_router
 from .routers import metadata_tools as metadata_tools_router
+from .routers import notebook as notebook_router
 from .routers import opds as opds_router
 from .routers import ops as ops_router
 from .routers import reader_tools as reader_tools_router
@@ -765,6 +766,7 @@ class AnnotationReq(BaseModel):
     color: str = Field(default="yellow", pattern="^(yellow|green|blue|red|under)$")
     kind: str = Field(default="highlight", pattern="^(highlight|underline|bookmark)$")
     shared: bool = False
+    tags: str = Field(default="", max_length=500)
 
 
 class AnnotationPatch(BaseModel):
@@ -772,6 +774,9 @@ class AnnotationPatch(BaseModel):
     color: str | None = Field(default=None, pattern="^(yellow|green|blue|red|under)$")
     kind: str | None = Field(default=None, pattern="^(highlight|underline|bookmark)$")
     shared: bool | None = None
+    tags: str | None = Field(default=None, max_length=500)
+    favorited: bool | None = None
+    review_state: str | None = Field(default=None, pattern="^(active|archived)$")
 
 
 @app.get("/api/books/{book_id}/annotations")
@@ -803,13 +808,15 @@ def list_annotations(book_id: int, user=UserDep, include_shared: int = 0):
 
 @app.post("/api/books/{book_id}/annotations", status_code=201)
 def create_annotation(book_id: int, req: AnnotationReq, user=UserDep):
+    tags = services.normalize_tags(req.tags)
     with db.conn() as con:
         if not _book_visible(con, user["id"], book_id):
             raise HTTPException(404, "not found")
+        next_rev = "datetime('now', '+1 day')" if req.kind in ("highlight", "underline") else "NULL"
         cur = con.execute(
-            """INSERT INTO annotations(user_id, book_id, cfi, text, note, color, kind, shared)
-               VALUES(?,?,?,?,?,?,?,?)""",
-            (user["id"], book_id, req.cfi, req.text, req.note, req.color, req.kind, 1 if req.shared else 0))
+            f"""INSERT INTO annotations(user_id, book_id, cfi, text, note, color, kind, shared, tags, next_review_at)
+               VALUES(?,?,?,?,?,?,?,?,?,{next_rev})""",
+            (user["id"], book_id, req.cfi, req.text, req.note, req.color, req.kind, 1 if req.shared else 0, tags))
         row = con.execute("SELECT * FROM annotations WHERE id=?", (cur.lastrowid,)).fetchone()
     return dict(row)
 
@@ -828,6 +835,10 @@ def update_annotation(aid: int, req: AnnotationPatch, user=UserDep):
         raise HTTPException(400, "nothing to update")
     if "shared" in fields:
         fields["shared"] = 1 if fields["shared"] else 0
+    if "favorited" in fields:
+        fields["favorited"] = 1 if fields["favorited"] else 0
+    if "tags" in fields:
+        fields["tags"] = services.normalize_tags(fields["tags"])
     with db.conn() as con:
         _own_annotation(con, aid, user["id"])
         sets = ", ".join(f"{k}=?" for k in fields)
@@ -865,7 +876,7 @@ def _obsidian_callout(kind_tag: str, body_lines: list[str]) -> str:
 def _format_obsidian_export(con, user_id: int, book_id: int | None) -> str:
     params: list = [user_id, user_id, user_id, user_id]
     sql = f"""SELECT a.*, b.title, b.authors, b.isbn, b.series, b.series_index,
-                    m.status, m.rating, m.tags, m.started_at, m.finished_at
+                    m.status, m.rating, m.tags AS book_tags, m.started_at, m.finished_at
              FROM annotations a
              JOIN books b ON b.id=a.book_id
              LEFT JOIN user_book_meta m ON m.book_id=a.book_id AND m.user_id=a.user_id
@@ -932,8 +943,8 @@ def _format_obsidian_export(con, user_id: int, book_id: int | None) -> str:
                 meta_bits.append(f"status: {r['status']}")
             if r.get("rating") is not None:
                 meta_bits.append(f"rating: {r['rating']}/5")
-            if r.get("tags"):
-                meta_bits.append(f"tags: {r['tags']}")
+            if r.get("book_tags"):
+                meta_bits.append(f"tags: {r['book_tags']}")
             if meta_bits:
                 lines.append(f"*{' · '.join(meta_bits)}*")
             lines.append("")
@@ -2168,6 +2179,9 @@ def _build_ai_chat_inputs(req: ChatReq, user_id: int):
             return (await _account_search_page(query, page=1, ext=ext, count=8))["results"]
         return await annas.search(query, count=8, ext=ext)
 
+    def search_notebook(query: str, kind: str = "all") -> dict:
+        return notebook_router.search_notebook_for_ai(user_id, query, kind=kind, limit=8)
+
     system = (
         "You are the librarian of Bookplate, a self-hosted ebook library. Today is "
         f"{datetime.now().strftime('%Y-%m-%d')}. "
@@ -2175,9 +2189,13 @@ def _build_ai_chat_inputs(req: ChatReq, user_id: int):
         "questions about their library. Ground every claim about their shelf in the "
         "context below — never invent book ids.\n\n"
         + _library_context(user_id)
-        + "\n\nTools: search_store queries the real download stores (Z-Library / "
-        "Anna's Archive) for books the user could add to their download queue. Use it "
-        "whenever the user wants NEW books, not for questions about their shelf.\n"
+        + "\n\nTools:\n"
+        "- search_store queries the real download stores (Z-Library / Anna's Archive) "
+        "for books the user could add to their download queue. Use it whenever the user "
+        "wants NEW books, not for questions about their shelf.\n"
+        "- search_notebook searches the user's personal Notebook (book highlights, notes, "
+        "tags, and saved vocabulary). Use it when asked what they highlighted, noted, "
+        "learned, or read about a topic.\n"
         "Actions: when the user's request implies concrete actions, END your reply with "
         "a fenced ```actions code block containing a JSON array. Supported types:\n"
         '- {"type":"queue","source":"zlibrary"|"annas","id":"<store id from search_store>",'
@@ -2200,7 +2218,7 @@ def _build_ai_chat_inputs(req: ChatReq, user_id: int):
             if m.role in ("user", "assistant") and m.content.strip()]
     if not msgs or msgs[-1]["role"] != "user":
         raise HTTPException(400, "last message must be from the user")
-    return system, msgs, search_store
+    return system, msgs, search_store, search_notebook
 
 
 @app.get("/api/define")
@@ -2231,9 +2249,9 @@ async def ai_chat_endpoint(req: ChatReq, user=UserDep):
         raise HTTPException(403, "AI assist is not configured (Admin → Settings)")
     if not _ai_throttle(user["id"]):
         raise HTTPException(429, "too many AI requests — wait a minute")
-    system, msgs, search_store = _build_ai_chat_inputs(req, user["id"])
+    system, msgs, search_store, search_notebook = _build_ai_chat_inputs(req, user["id"])
     try:
-        return await ai.ai_chat(system, msgs, search_store)
+        return await ai.ai_chat(system, msgs, search_store, search_notebook=search_notebook)
     except ai.AIUnavailable as e:
         raise HTTPException(503, str(e))
 
@@ -2245,10 +2263,10 @@ async def ai_chat_stream_endpoint(req: ChatReq, user=UserDep):
         raise HTTPException(403, "AI assist is not configured (Admin → Settings)")
     if not _ai_throttle(user["id"]):
         raise HTTPException(429, "too many AI requests — wait a minute")
-    system, msgs, search_store = _build_ai_chat_inputs(req, user["id"])
+    system, msgs, search_store, search_notebook = _build_ai_chat_inputs(req, user["id"])
 
     async def event_gen():
-        async for ev in ai.ai_chat_stream(system, msgs, search_store):
+        async for ev in ai.ai_chat_stream(system, msgs, search_store, search_notebook=search_notebook):
             yield f"data: {_json.dumps(ev)}\n\n"
 
     return StreamingResponse(
@@ -2919,6 +2937,7 @@ app.include_router(kobo_router.router)
 app.include_router(journal_router.router)
 app.include_router(reader_tools_router.router)
 app.include_router(sharing_router.router)
+app.include_router(notebook_router.router)
 opds_catalog = opds_router.opds_catalog
 
 

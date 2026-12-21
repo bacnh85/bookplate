@@ -160,6 +160,7 @@ def fts_term(t: str) -> str:
 
 def fts_query(q: str) -> str:
     """Build an FTS5 query preserving "quoted phrases" while escaping raw terms."""
+    q = (q or "").replace("\x00", "")
     parts: list[str] = []
     for phrase, tok in re.findall(r'"([^"]+)"|(\S+)', q):
         if phrase:
@@ -449,6 +450,14 @@ def migrate_and_trash_replaced_book(con, user_id: int, old_book_id: int, new_boo
     )
     con.execute(
         "UPDATE reading_log SET book_id=? WHERE user_id=? AND book_id=?",
+        (new_book_id, user_id, old_book_id),
+    )
+    con.execute(
+        "UPDATE annotations SET book_id=? WHERE user_id=? AND book_id=?",
+        (new_book_id, user_id, old_book_id),
+    )
+    con.execute(
+        "UPDATE vocab_items SET book_id=?, updated_at=datetime('now') WHERE user_id=? AND book_id=?",
         (new_book_id, user_id, old_book_id),
     )
     return soft_or_hard_remove_book(con, old_book_id, user_id, trash=True)

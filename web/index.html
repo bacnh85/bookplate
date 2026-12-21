@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <link rel="manifest" href="/manifest.webmanifest">
 <title>Bookplate — your ebook library</title>
-<link rel="stylesheet" href="/app.css?v=25">
+<link rel="stylesheet" href="/app.css?v=26">
 </head>
 <body>
 <script>
@@ -85,6 +85,9 @@ addEventListener("load", () => setTimeout(() => {
       <button class="side-link" id="nav-wishlist" data-view="wishlist" type="button">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 4h12v17l-6-4-6 4V4z"/></svg>
         Wishlist</button>
+      <button class="side-link" id="nav-notebook" data-view="notebook" type="button">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4h14a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1zm3 4h8M8 12h8M8 16h5"/></svg>
+        Notebook<span id="notebook-due-badge" class="nav-badge" hidden></span></button>
 
       <div class="side-heading">Library</div>
       <button class="side-link" data-view="library" data-filter="all" type="button">
@@ -150,6 +153,13 @@ addEventListener("load", () => setTimeout(() => {
               <button class="btn-ghost" id="goals-edit-btn" type="button">Edit goals</button>
             </div>
             <div id="goals-bars" class="goals-bars"></div>
+          </section>
+          <section id="home-review" class="review-home-card" hidden>
+            <div class="review-home-copy">
+              <h3>Daily review</h3>
+              <p id="home-review-sub" class="result-sub"></p>
+            </div>
+            <button class="btn-primary" id="home-review-btn" type="button">Start review</button>
           </section>
           <p class="result-sub" id="home-queue-line" hidden></p>
           <section class="home-section" id="home-reading-sec" hidden>
@@ -252,6 +262,101 @@ addEventListener("load", () => setTimeout(() => {
           <div class="error-line" id="wl-error" role="alert"></div>
           <div id="wishlist-list" class="wl-list"></div>
           <div class="empty" id="wishlist-empty" hidden>Your wishlist is empty.<small>Add books above, or import unmatched titles from Goodreads, StoryGraph, or Calibre in Settings.</small></div>
+        </div>
+
+        <div id="notebook-view" hidden>
+          <div class="view-head nb-head">
+            <h2>Notebook</h2>
+            <span class="spacer"></span>
+            <button class="btn-ghost" id="nb-import-btn" type="button">Import Kindle/Kobo</button>
+            <button class="btn-primary" id="nb-add-word-btn" type="button">+ Add word</button>
+          </div>
+          <div class="admin-tabs nb-tabs" role="tablist">
+            <button class="btn-ghost nb-tab active" data-nb-tab="highlights" role="tab" aria-selected="true" type="button">Highlights</button>
+            <button class="btn-ghost nb-tab" data-nb-tab="club" role="tab" aria-selected="false" type="button">Book Club</button>
+            <button class="btn-ghost nb-tab" data-nb-tab="vocab" role="tab" aria-selected="false" type="button">Vocabulary</button>
+            <button class="btn-ghost nb-tab" data-nb-tab="review" role="tab" aria-selected="false" type="button">Daily Review<span id="nb-tab-review-badge" class="nav-badge" hidden></span></button>
+          </div>
+
+          <section id="nb-pane-highlights">
+            <div class="nb-toolbar">
+              <input type="search" id="nb-hl-search" placeholder="Search highlights, notes, tags, or books…" aria-label="Search highlights">
+              <span id="nb-hl-toolbar-filters" class="nb-filters">
+                <select id="nb-hl-source" aria-label="Filter by book or source">
+                  <option value="all">All sources</option>
+                  <option value="shelf">On shelf</option>
+                  <option value="external">External (unlinked)</option>
+                </select>
+                <select id="nb-hl-color" aria-label="Filter by color">
+                  <option value="">Any color</option>
+                  <option value="yellow">Yellow</option>
+                  <option value="green">Green</option>
+                  <option value="blue">Blue</option>
+                  <option value="red">Red</option>
+                  <option value="under">Underline</option>
+                </select>
+                <select id="nb-hl-kind" aria-label="Filter by type">
+                  <option value="">All types</option>
+                  <option value="highlight">Highlights</option>
+                  <option value="underline">Underlines</option>
+                  <option value="bookmark">Bookmarks</option>
+                </select>
+                <label class="nb-fav-filter"><input type="checkbox" id="nb-hl-fav"> Favorites</label>
+              </span>
+              <span class="result-sub" id="nb-hl-count"></span>
+            </div>
+            <div id="nb-tag-chips" class="nb-tag-chips" hidden></div>
+            <div class="nb-export-row">
+              <button class="btn-ghost" id="nb-export-md" type="button">Export Markdown</button>
+              <button class="btn-ghost" id="nb-export-obsidian" type="button">Export Obsidian</button>
+              <button class="btn-ghost" id="nb-export-json" type="button">Export JSON</button>
+            </div>
+            <div id="nb-ext-banner" class="nb-ext-banner" hidden></div>
+            <div id="nb-hl-list" class="nb-list"></div>
+            <div id="nb-hl-empty" class="empty" hidden></div>
+            <div id="nb-hl-pager" class="nb-pager"></div>
+          </section>
+
+          <section id="nb-pane-vocab" hidden>
+            <div class="nb-toolbar">
+              <input type="search" id="nb-vocab-search" placeholder="Search vocabulary, definitions, translations…" aria-label="Search vocabulary">
+              <select id="nb-vocab-state" aria-label="Filter by mastery state">
+                <option value="">All states</option>
+                <option value="new">New</option>
+                <option value="learning">Learning</option>
+                <option value="review">Review</option>
+                <option value="suspended">Suspended</option>
+              </select>
+              <span class="result-sub" id="nb-vocab-count"></span>
+            </div>
+            <div id="nb-vocab-tag-chips" class="nb-tag-chips" hidden></div>
+            <div class="nb-export-row">
+              <button class="btn-ghost" id="nb-vocab-export-anki" type="button">Export Anki (.tsv)</button>
+              <button class="btn-ghost" id="nb-vocab-export-csv" type="button">Export CSV</button>
+            </div>
+            <div id="nb-vocab-list" class="nb-list"></div>
+            <div id="nb-vocab-empty" class="empty" hidden>No saved vocabulary yet.<small>Tap “+ Save to Vocab” inside Define or Translate in the reader, or add a word above.</small></div>
+            <div id="nb-vocab-pager" class="nb-pager"></div>
+          </section>
+
+          <section id="nb-pane-review" hidden>
+            <div class="nb-review-head">
+              <div class="nb-rv-filters">
+                <button type="button" class="chip active" data-rv-filter="all">All due</button>
+                <button type="button" class="chip" data-rv-filter="vocab">Vocabulary</button>
+                <button type="button" class="chip" data-rv-filter="highlights">Highlights</button>
+              </div>
+              <span class="result-sub" id="nb-review-stats"></span>
+              <button type="button" class="btn-ghost" id="nb-rs-toggle">Review settings</button>
+            </div>
+            <div id="nb-rs-panel" class="nb-rs-panel" hidden>
+              <label>Daily highlights <input type="number" id="nb-rs-highlights" min="0" max="50" value="5"></label>
+              <label>Daily vocab cards <input type="number" id="nb-rs-vocab" min="0" max="100" value="10"></label>
+              <label class="check-row"><input type="checkbox" id="nb-rs-external" checked> Include external clippings</label>
+              <button type="button" class="btn-primary" id="nb-rs-save">Save caps</button>
+            </div>
+            <div id="nb-review-stage" class="nb-review-stage"></div>
+          </section>
         </div>
 
         <div id="admin-view" hidden>
@@ -985,9 +1090,72 @@ addEventListener("load", () => setTimeout(() => {
   </div>
 </dialog>
 
+<dialog id="nb-import-dialog">
+  <button class="btn-ghost detail-close" type="button" data-close-dialog="cancel" aria-label="Close">✕</button>
+  <h2>Import Highlights &amp; Vocabulary</h2>
+  <p class="result-sub">Preview matches against your shelf before importing. Re-imports safely skip duplicates.</p>
+  <div class="admin-stack">
+    <label>Source
+      <select id="nb-imp-source">
+        <option value="kindle">Kindle — My Clippings.txt</option>
+        <option value="kobo">Kobo — KoboReader.sqlite (highlights + My Words)</option>
+      </select>
+    </label>
+    <label>File <input type="file" id="nb-imp-file" accept=".txt"></label>
+    <label class="check-row"><input type="checkbox" id="nb-imp-wishlist"> Add unmatched books to Wishlist</label>
+    <div id="nb-imp-error" class="error-line" role="alert"></div>
+    <div id="nb-imp-preview" class="nb-imp-preview" hidden></div>
+    <div class="au-actions">
+      <button type="button" class="btn-ghost" data-close-dialog="cancel">Cancel</button>
+      <span class="spacer"></span>
+      <button type="button" class="btn-ghost" id="nb-imp-preview-btn">Preview</button>
+      <button type="button" class="btn-primary" id="nb-imp-confirm" hidden>Confirm import</button>
+    </div>
+  </div>
+</dialog>
+
+<dialog id="nb-vocab-dialog">
+  <button class="btn-ghost detail-close" type="button" data-close-dialog="cancel" aria-label="Close">✕</button>
+  <h2 id="nb-vocab-dlg-title">Add vocabulary word</h2>
+  <form id="nb-vocab-form" class="admin-stack">
+    <label>Word or phrase <input type="text" id="nb-v-word" maxlength="200" required></label>
+    <label>Definition <textarea id="nb-v-def" rows="2" maxlength="4000"></textarea></label>
+    <div class="sd-grid2">
+      <label>Translation <input type="text" id="nb-v-trans" maxlength="2000"></label>
+      <label>Language <input type="text" id="nb-v-lang" maxlength="40" placeholder="e.g. Vietnamese"></label>
+    </div>
+    <label>Context sentence <textarea id="nb-v-ctx" rows="2" maxlength="2000"></textarea></label>
+    <label>Notes <input type="text" id="nb-v-notes" maxlength="2000"></label>
+    <label>Tags (comma-separated) <input type="text" id="nb-v-tags" maxlength="500"></label>
+    <div id="nb-v-error" class="error-line" role="alert"></div>
+    <div class="au-actions">
+      <button type="button" class="btn-ghost" data-close-dialog="cancel">Cancel</button>
+      <span class="spacer"></span>
+      <button type="submit" class="btn-primary">Save</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="nb-link-dialog">
+  <button class="btn-ghost detail-close" type="button" data-close-dialog="cancel" aria-label="Close">✕</button>
+  <h2>Link external highlights</h2>
+  <p id="nb-link-desc" class="result-sub"></p>
+  <form id="nb-link-form" class="admin-stack">
+    <label>Shelf book
+      <select id="nb-link-book" required></select>
+    </label>
+    <div id="nb-link-error" class="error-line" role="alert"></div>
+    <div class="au-actions">
+      <button type="button" class="btn-ghost" data-close-dialog="cancel">Cancel</button>
+      <span class="spacer"></span>
+      <button type="submit" class="btn-primary">Link highlights</button>
+    </div>
+  </form>
+</dialog>
+
 <div id="transfers" aria-live="polite"></div>
 <div id="toast-region" popover="manual" aria-live="polite" aria-atomic="true"></div>
 
-<script type="module" src="/app.js?v=47"></script>
+<script type="module" src="/app.js?v=49"></script>
 </body>
 </html>

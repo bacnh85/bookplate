@@ -67,27 +67,46 @@ async def ai_extract(filename: str, sample_text: str) -> dict | None:
 
 # ---------- assistant chat ----------
 
-# The single read-only tool: search the configured stores for real rows that map
-# 1:1 onto the queue actions. Mutations are NEVER tools — they come back as
-# ```actions proposals the user confirms in the UI.
-TOOLS = [{
-    "type": "function",
-    "function": {
-        "name": "search_store",
-        "description": "Search a configured ebook store (Z-Library or Anna's Archive) "
-                       "for real downloadable books. Returns rows: id, name, authors, "
-                       "year, extension, size, cover, language, rating.",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "query": {"type": "string", "description": "title, author, or topic"},
-                "source": {"type": "string", "enum": ["zlibrary", "annas"],
-                           "description": "which store; omit for the default"},
+# Read-only tools only: search stores or the user's personal Notebook.
+# Mutations are NEVER tools — they come back as ```actions proposals the user confirms.
+TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "search_store",
+            "description": "Search a configured ebook store (Z-Library or Anna's Archive) "
+                           "for real downloadable books. Returns rows: id, name, authors, "
+                           "year, extension, size, cover, language, rating.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "title, author, or topic"},
+                    "source": {"type": "string", "enum": ["zlibrary", "annas"],
+                               "description": "which store; omit for the default"},
+                },
+                "required": ["query"],
             },
-            "required": ["query"],
         },
     },
-}]
+    {
+        "type": "function",
+        "function": {
+            "name": "search_notebook",
+            "description": "Search the user's personal Notebook (book highlights, notes, tags, "
+                           "and saved vocabulary) to answer questions grounded in what they "
+                           "have read and highlighted.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "keywords, phrase, tag, or book title"},
+                    "kind": {"type": "string", "enum": ["all", "highlights", "vocab"],
+                             "description": "scope of search; defaults to 'all'"},
+                },
+                "required": ["query"],
+            },
+        },
+    },
+]
 
 
 async def _complete(cx: httpx.AsyncClient, url: str, headers: dict, model: str,
@@ -106,9 +125,20 @@ async def _complete(cx: httpx.AsyncClient, url: str, headers: dict, model: str,
         raise AIUnavailable(f"AI endpoint returned junk: {(r.text or '')[:200]}") from e
 
 
-async def _run_tool(search_store, args: dict) -> str:
-    """search_store tool execution; every failure becomes a relayable string."""
+async def _run_tool(search_store, args: dict, name: str = "search_store",
+                    search_notebook=None) -> str:
+    """Read-only tool execution; every failure becomes a relayable string."""
     try:
+        if name == "search_notebook":
+            if search_notebook is None:
+                return json.dumps({"error": "notebook search unavailable"})
+            kind = args.get("kind") if args.get("kind") in ("all", "highlights", "vocab") else "all"
+            res = search_notebook(str(args.get("query") or "")[:200], kind)
+            if hasattr(res, "__await__"):
+                res = await res
+            return json.dumps(res)
+        if name != "search_store":
+            return json.dumps({"error": f"unknown tool: {name}"})
         source = args.get("source") if args.get("source") in ("zlibrary", "annas") else None
         rows = await search_store(str(args.get("query") or "")[:200], source)
         if not isinstance(rows, list):
@@ -210,8 +240,9 @@ def split_actions(text: str) -> tuple[str, list[dict]]:
     return clean, [a for a in (_valid_action(x) for x in items[:20]) if a]
 
 
-async def ai_chat(system: str, messages: list[dict], search_store) -> dict:
-    """One assistant turn: completion loop with the search_store tool (max 3
+async def ai_chat(system: str, messages: list[dict], search_store,
+                  search_notebook=None) -> dict:
+    """One assistant turn: completion loop with read-only tools (max 3
     rounds), then split trailing ```actions out of the reply. `search_store`
     (injected by main.py) is async (query, source|None) -> list[dict]."""
     if not ai_enabled():
@@ -239,11 +270,18 @@ async def ai_chat(system: str, messages: list[dict], search_store) -> dict:
                 msgs.append({"role": "assistant", "content": msg.get("content"),
                              "tool_calls": msg["tool_calls"]})
                 for tc in msg["tool_calls"]:
+                    fn = tc.get("function") or {}
+                    tc_name = fn.get("name") or "search_store"
                     try:
-                        args = json.loads((tc.get("function") or {}).get("arguments") or "{}")
+                        args = json.loads(fn.get("arguments") or "{}")
                     except ValueError:
                         args = {}
-                    out = await _run_tool(search_store, args if isinstance(args, dict) else {})
+                    out = await _run_tool(
+                        search_store,
+                        args if isinstance(args, dict) else {},
+                        name=tc_name,
+                        search_notebook=search_notebook,
+                    )
                     msgs.append({"role": "tool", "tool_call_id": tc.get("id", ""),
                                  "content": out})
                 msg = await _complete(cx, url, headers, model, msgs, True)
@@ -270,7 +308,8 @@ def _holdback_len(s: str) -> int:
     return 0
 
 
-async def ai_chat_stream(system: str, messages: list[dict], search_store):
+async def ai_chat_stream(system: str, messages: list[dict], search_store,
+                         search_notebook=None):
     """Streaming variant of ai_chat(): yields event dicts:
       - {"delta": str} for incremental prose tokens (suppressing trailing ```actions JSON)
       - {"done": True, "reply": str, "actions": list[dict]} on completion
@@ -379,11 +418,18 @@ async def ai_chat_stream(system: str, messages: list[dict], search_store):
                     yield {"delta": "\n\n"}
                 msgs.append({"role": "assistant", "content": final_text or None, "tool_calls": final_tcs})
                 for tc in final_tcs:
+                    fn = tc.get("function") or {}
+                    tc_name = fn.get("name") or "search_store"
                     try:
-                        args = json.loads((tc.get("function") or {}).get("arguments") or "{}")
+                        args = json.loads(fn.get("arguments") or "{}")
                     except ValueError:
                         args = {}
-                    out = await _run_tool(search_store, args if isinstance(args, dict) else {})
+                    out = await _run_tool(
+                        search_store,
+                        args if isinstance(args, dict) else {},
+                        name=tc_name,
+                        search_notebook=search_notebook,
+                    )
                     msgs.append({"role": "tool", "tool_call_id": tc.get("id", ""), "content": out})
     except (AIUnavailable, httpx.HTTPError) as e:
         yield {"error": str(e)}

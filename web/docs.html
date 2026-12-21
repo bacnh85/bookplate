@@ -266,6 +266,14 @@ curl -H "Authorization: Bearer bp_YOUR_TOKEN" -H "Content-Type: application/json
       <tr><td><code>list_kindle_devices</code></td><td>—</td><td>list your configured Send-to-Kindle devices</td></tr>
       <tr><td><code>add_kindle_device</code></td><td><code>email, label?</code></td><td>add a Send-to-Kindle address (<code>@kindle.com</code>)</td></tr>
       <tr><td><code>delete_kindle_device</code></td><td><code>device_id</code></td><td>delete a configured Send-to-Kindle device</td></tr>
+      <tr><td><code>search_notebook</code></td><td><code>query="", book_id?, tag="", source="all", limit=30</code></td><td>search Notebook highlights, notes, bookmarks, and external clippings</td></tr>
+      <tr><td><code>list_notebook_tags</code></td><td>—</td><td>list tag counts across Notebook highlights and vocabulary</td></tr>
+      <tr><td><code>link_external_highlights</code></td><td><code>source_title, book_id, source_authors=""</code></td><td>link unlinked external Kindle/Kobo highlights and vocab to a shelf book</td></tr>
+      <tr><td><code>list_vocab</code></td><td><code>query="", tag="", state="", limit=50</code></td><td>list or search saved vocabulary flashcards</td></tr>
+      <tr><td><code>save_vocab</code></td><td><code>word, definition="", translation="", target_lang="", context_sentence="", notes="", tags="", book_id?, cfi=""</code></td><td>save a word or phrase to your Vocabulary deck (merges if existing)</td></tr>
+      <tr><td><code>delete_vocab</code></td><td><code>vocab_id</code></td><td>delete a vocabulary flashcard by id</td></tr>
+      <tr><td><code>get_daily_review</code></td><td>—</td><td>get today's due Daily Review highlights and SM-2 vocabulary cards</td></tr>
+      <tr><td><code>submit_review</code></td><td><code>item_type, item_id, action</code></td><td>submit a Daily Review action for a highlight or vocab flashcard</td></tr>
       <tr><td><code>send_to_kindle</code></td><td><code>book_id, device_id</code></td><td>email a book to one of your Kindle devices</td></tr>
       <tr><td><code>share_book</code></td><td><code>book_id, username</code></td><td>share an owned book with another user</td></tr>
       <tr><td><code>list_book_shares</code></td><td><code>book_id</code></td><td>list users an owned book is shared with</td></tr>

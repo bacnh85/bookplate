@@ -1171,4 +1171,136 @@ async def delete_kindle_device(device_id: int, ctx: Context = None) -> dict:
     )
 
 
+@mcp.tool()
+async def search_notebook(
+    query: str = "",
+    book_id: int | None = None,
+    tag: str = "",
+    source: str = "all",
+    limit: int = 30,
+    ctx: Context = None,
+) -> dict:
+    """Search your Notebook highlights, notes, bookmarks, and external clippings."""
+    return await _call(
+        _lazy_mod("app.routers.notebook", "list_notebook_highlights"),
+        q=query,
+        book_id=book_id,
+        tag=tag,
+        source=source,
+        limit=limit,
+        user=_tool_user(ctx),
+    )
+
+
+@mcp.tool()
+async def list_notebook_tags(ctx: Context = None) -> list[dict]:
+    """List tag counts across your Notebook highlights and vocabulary deck."""
+    return await _call(
+        _lazy_mod("app.routers.notebook", "list_notebook_tags"),
+        user=_tool_user(ctx),
+    )
+
+
+@mcp.tool()
+async def link_external_highlights(
+    source_title: str,
+    book_id: int,
+    source_authors: str = "",
+    ctx: Context = None,
+) -> dict:
+    """Link unlinked external Kindle/Kobo highlights and vocab to a shelf book."""
+    from .routers.notebook import LinkExternalReq
+    return await _call(
+        _lazy_mod("app.routers.notebook", "link_external_highlights"),
+        req=LinkExternalReq(book_id=book_id, source_title=source_title, source_authors=source_authors),
+        user=_tool_user(ctx),
+    )
+
+
+@mcp.tool()
+async def list_vocab(
+    query: str = "",
+    tag: str = "",
+    state: str = "",
+    limit: int = 50,
+    ctx: Context = None,
+) -> dict:
+    """List or search saved vocabulary flashcards."""
+    return await _call(
+        _lazy_mod("app.routers.notebook", "list_vocab"),
+        q=query,
+        tag=tag,
+        state=state,
+        limit=limit,
+        user=_tool_user(ctx),
+    )
+
+
+@mcp.tool()
+async def save_vocab(
+    word: str,
+    definition: str = "",
+    translation: str = "",
+    target_lang: str = "",
+    context_sentence: str = "",
+    notes: str = "",
+    tags: str = "",
+    book_id: int | None = None,
+    cfi: str = "",
+    ctx: Context = None,
+) -> dict:
+    """Save a word or phrase to your Vocabulary deck (merges cleanly if it already exists)."""
+    from .routers.notebook import VocabCreateReq
+    return await _call(
+        _lazy_mod("app.routers.notebook", "save_vocab"),
+        req=VocabCreateReq(
+            word=word,
+            definition=definition,
+            translation=translation,
+            target_lang=target_lang,
+            context_sentence=context_sentence,
+            notes=notes,
+            tags=tags,
+            book_id=book_id,
+            cfi=cfi,
+        ),
+        user=_tool_user(ctx),
+    )
+
+
+@mcp.tool()
+async def delete_vocab(vocab_id: int, ctx: Context = None) -> dict:
+    """Delete a vocabulary card by id."""
+    return await _call(
+        _lazy_mod("app.routers.notebook", "delete_vocab"),
+        vocab_id=vocab_id,
+        user=_tool_user(ctx),
+    )
+
+
+@mcp.tool()
+async def get_daily_review(ctx: Context = None) -> dict:
+    """Get today's due Daily Review highlights and SM-2 vocabulary flashcards."""
+    return await _call(
+        _lazy_mod("app.routers.notebook", "get_daily_review"),
+        user=_tool_user(ctx),
+    )
+
+
+@mcp.tool()
+async def submit_review(
+    item_type: str,
+    item_id: int,
+    action: str,
+    ctx: Context = None,
+) -> dict:
+    """Submit a Daily Review action for a highlight (keep/favorite/snooze/archive) or vocab card (again/hard/good/easy)."""
+    from .routers.notebook import ReviewSubmitReq
+    return await _call(
+        _lazy_mod("app.routers.notebook", "submit_review"),
+        req=ReviewSubmitReq(item_type=item_type, item_id=item_id, action=action),
+        user=_tool_user(ctx),
+    )
+
+
 mcp_app = TokenMiddleware(mcp.streamable_http_app())

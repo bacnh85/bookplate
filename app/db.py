@@ -137,18 +137,72 @@ CREATE TABLE IF NOT EXISTS public_links(
   revoked_at TEXT,
   created_at TEXT DEFAULT (datetime('now'))
 );
--- highlights, underlines, bookmarks (per user per book; CFI from foliate-js)
+-- highlights, underlines, bookmarks (per user; book_id nullable for external imports)
 CREATE TABLE IF NOT EXISTS annotations(
   id INTEGER PRIMARY KEY,
   user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+  book_id INTEGER REFERENCES books(id) ON DELETE CASCADE,
   cfi TEXT NOT NULL,
   text TEXT NOT NULL DEFAULT '',
   note TEXT NOT NULL DEFAULT '',
   color TEXT NOT NULL DEFAULT 'yellow',
   kind TEXT NOT NULL DEFAULT 'highlight',
   shared INTEGER NOT NULL DEFAULT 0,
+  tags TEXT NOT NULL DEFAULT '',
+  source_title TEXT NOT NULL DEFAULT '',
+  source_authors TEXT NOT NULL DEFAULT '',
+  source_kind TEXT NOT NULL DEFAULT 'bookplate',
+  source_location TEXT NOT NULL DEFAULT '',
+  dedup_hash TEXT,
+  favorited INTEGER NOT NULL DEFAULT 0,
+  review_state TEXT NOT NULL DEFAULT 'active',
+  review_count INTEGER NOT NULL DEFAULT 0,
+  review_interval_days REAL NOT NULL DEFAULT 1,
+  next_review_at TEXT,
+  last_reviewed_at TEXT,
   created_at TEXT DEFAULT (datetime('now'))
+);
+CREATE TABLE IF NOT EXISTS vocab_items(
+  id INTEGER PRIMARY KEY,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  book_id INTEGER REFERENCES books(id) ON DELETE SET NULL,
+  cfi TEXT NOT NULL DEFAULT '',
+  word TEXT NOT NULL,
+  norm_word TEXT NOT NULL,
+  definition TEXT NOT NULL DEFAULT '',
+  translation TEXT NOT NULL DEFAULT '',
+  target_lang TEXT NOT NULL DEFAULT '',
+  context_sentence TEXT NOT NULL DEFAULT '',
+  notes TEXT NOT NULL DEFAULT '',
+  tags TEXT NOT NULL DEFAULT '',
+  source_title TEXT NOT NULL DEFAULT '',
+  source_authors TEXT NOT NULL DEFAULT '',
+  source_kind TEXT NOT NULL DEFAULT 'bookplate',
+  ease_factor REAL NOT NULL DEFAULT 2.5,
+  interval_days REAL NOT NULL DEFAULT 0,
+  repetitions INTEGER NOT NULL DEFAULT 0,
+  lapses INTEGER NOT NULL DEFAULT 0,
+  state TEXT NOT NULL DEFAULT 'new',
+  next_review_at TEXT,
+  last_reviewed_at TEXT,
+  created_at TEXT DEFAULT (datetime('now')),
+  updated_at TEXT DEFAULT (datetime('now')),
+  UNIQUE(user_id, norm_word)
+);
+CREATE TABLE IF NOT EXISTS review_settings(
+  user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+  daily_highlights INTEGER NOT NULL DEFAULT 5,
+  daily_vocab INTEGER NOT NULL DEFAULT 10,
+  include_external INTEGER NOT NULL DEFAULT 1,
+  updated_at TEXT DEFAULT (datetime('now'))
+);
+CREATE TABLE IF NOT EXISTS review_logs(
+  id INTEGER PRIMARY KEY,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  item_type TEXT NOT NULL CHECK(item_type IN ('highlight','vocab')),
+  item_id INTEGER NOT NULL,
+  action TEXT NOT NULL,
+  reviewed_at TEXT DEFAULT (datetime('now'))
 );
 -- per-user shelf metadata: read status + rating + journal (nothing = unset)
 CREATE TABLE IF NOT EXISTS user_book_meta(
@@ -350,6 +404,41 @@ CREATE TRIGGER IF NOT EXISTS books_fts_au AFTER UPDATE ON books BEGIN
   INSERT INTO books_fts(rowid, title, authors, categories, isbn, series, description)
   VALUES (new.id, new.title, new.authors, new.categories, new.isbn, COALESCE(new.series, ''), new.description);
 END;
+CREATE VIRTUAL TABLE IF NOT EXISTS annotations_fts USING fts5(
+  text, note, tags, source_title, source_authors, content='annotations', content_rowid='id'
+);
+CREATE TRIGGER IF NOT EXISTS annotations_fts_ai AFTER INSERT ON annotations BEGIN
+  INSERT INTO annotations_fts(rowid, text, note, tags, source_title, source_authors)
+  VALUES (new.id, new.text, new.note, new.tags, new.source_title, new.source_authors);
+END;
+CREATE TRIGGER IF NOT EXISTS annotations_fts_ad AFTER DELETE ON annotations BEGIN
+  INSERT INTO annotations_fts(annotations_fts, rowid, text, note, tags, source_title, source_authors)
+  VALUES('delete', old.id, old.text, old.note, old.tags, old.source_title, old.source_authors);
+END;
+CREATE TRIGGER IF NOT EXISTS annotations_fts_au AFTER UPDATE ON annotations BEGIN
+  INSERT INTO annotations_fts(annotations_fts, rowid, text, note, tags, source_title, source_authors)
+  VALUES('delete', old.id, old.text, old.note, old.tags, old.source_title, old.source_authors);
+  INSERT INTO annotations_fts(rowid, text, note, tags, source_title, source_authors)
+  VALUES (new.id, new.text, new.note, new.tags, new.source_title, new.source_authors);
+END;
+CREATE VIRTUAL TABLE IF NOT EXISTS vocab_fts USING fts5(
+  word, definition, translation, context_sentence, notes, tags, source_title,
+  content='vocab_items', content_rowid='id'
+);
+CREATE TRIGGER IF NOT EXISTS vocab_fts_ai AFTER INSERT ON vocab_items BEGIN
+  INSERT INTO vocab_fts(rowid, word, definition, translation, context_sentence, notes, tags, source_title)
+  VALUES (new.id, new.word, new.definition, new.translation, new.context_sentence, new.notes, new.tags, new.source_title);
+END;
+CREATE TRIGGER IF NOT EXISTS vocab_fts_ad AFTER DELETE ON vocab_items BEGIN
+  INSERT INTO vocab_fts(vocab_fts, rowid, word, definition, translation, context_sentence, notes, tags, source_title)
+  VALUES('delete', old.id, old.word, old.definition, old.translation, old.context_sentence, old.notes, old.tags, old.source_title);
+END;
+CREATE TRIGGER IF NOT EXISTS vocab_fts_au AFTER UPDATE ON vocab_items BEGIN
+  INSERT INTO vocab_fts(vocab_fts, rowid, word, definition, translation, context_sentence, notes, tags, source_title)
+  VALUES('delete', old.id, old.word, old.definition, old.translation, old.context_sentence, old.notes, old.tags, old.source_title);
+  INSERT INTO vocab_fts(rowid, word, definition, translation, context_sentence, notes, tags, source_title)
+  VALUES (new.id, new.word, new.definition, new.translation, new.context_sentence, new.notes, new.tags, new.source_title);
+END;
 """
 
 INDEXES = """
@@ -363,6 +452,11 @@ CREATE INDEX IF NOT EXISTS idx_shares_book ON shares(book_id);
 CREATE INDEX IF NOT EXISTS idx_collection_books_book ON collection_books(book_id);
 CREATE INDEX IF NOT EXISTS idx_annotations_user_book ON annotations(user_id, book_id, id);
 CREATE INDEX IF NOT EXISTS idx_annotations_book_user ON annotations(book_id, user_id);
+CREATE INDEX IF NOT EXISTS idx_annotations_user_review ON annotations(user_id, review_state, next_review_at);
+CREATE INDEX IF NOT EXISTS idx_annotations_user_dedup ON annotations(user_id, dedup_hash);
+CREATE INDEX IF NOT EXISTS idx_vocab_user_review ON vocab_items(user_id, state, next_review_at);
+CREATE INDEX IF NOT EXISTS idx_vocab_user_book ON vocab_items(user_id, book_id);
+CREATE INDEX IF NOT EXISTS idx_review_logs_user_ts ON review_logs(user_id, reviewed_at);
 CREATE INDEX IF NOT EXISTS idx_reading_sessions_user_ts ON reading_sessions(user_id, ts);
 CREATE INDEX IF NOT EXISTS idx_reading_progress_user_updated ON reading_progress(user_id, updated_at);
 CREATE INDEX IF NOT EXISTS idx_download_jobs_status_next ON download_jobs(status, next_attempt_at, updated_at);
@@ -411,6 +505,11 @@ def conn() -> sqlite3.Connection:
 def init() -> None:
     with conn() as c:
         c.execute("PRAGMA journal_mode=WAL")
+        existing_tables = {
+            r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        had_anno_fts = "annotations_fts" in existing_tables
+        had_vocab_fts = "vocab_fts" in existing_tables
         c.executescript(SCHEMA)
         # pre-existing DBs: CREATE TABLE IF NOT EXISTS won't add new columns
         cols = {r["name"] for r in c.execute("PRAGMA table_info(download_jobs)")}
@@ -450,9 +549,82 @@ def init() -> None:
         ubcols = {r["name"] for r in c.execute("PRAGMA table_info(user_books)")}
         if ubcols and "deleted_at" not in ubcols:
             c.execute("ALTER TABLE user_books ADD COLUMN deleted_at TEXT")
-        acols = {r["name"] for r in c.execute("PRAGMA table_info(annotations)")}
+        ainfo = list(c.execute("PRAGMA table_info(annotations)"))
+        acols = {r["name"] for r in ainfo}
         if acols and "shared" not in acols:
             c.execute("ALTER TABLE annotations ADD COLUMN shared INTEGER NOT NULL DEFAULT 0")
+            acols.add("shared")
+        book_id_col = next((r for r in ainfo if r["name"] == "book_id"), None)
+        needs_anno_rebuild = bool(book_id_col and book_id_col["notnull"] == 1)
+        new_anno_cols = {
+            "tags": "TEXT NOT NULL DEFAULT ''",
+            "source_title": "TEXT NOT NULL DEFAULT ''",
+            "source_authors": "TEXT NOT NULL DEFAULT ''",
+            "source_kind": "TEXT NOT NULL DEFAULT 'bookplate'",
+            "source_location": "TEXT NOT NULL DEFAULT ''",
+            "dedup_hash": "TEXT",
+            "favorited": "INTEGER NOT NULL DEFAULT 0",
+            "review_state": "TEXT NOT NULL DEFAULT 'active'",
+            "review_count": "INTEGER NOT NULL DEFAULT 0",
+            "review_interval_days": "REAL NOT NULL DEFAULT 1",
+            "next_review_at": "TEXT",
+            "last_reviewed_at": "TEXT",
+        }
+        rebuild_anno_fts = False
+        if needs_anno_rebuild:
+            c.commit()
+            c.execute("PRAGMA foreign_keys=OFF")
+            try:
+                c.execute("BEGIN")
+                c.execute("DROP TRIGGER IF EXISTS annotations_fts_ai")
+                c.execute("DROP TRIGGER IF EXISTS annotations_fts_ad")
+                c.execute("DROP TRIGGER IF EXISTS annotations_fts_au")
+                c.execute("DROP TABLE IF EXISTS annotations_fts")
+                c.execute("""CREATE TABLE annotations_new(
+                  id INTEGER PRIMARY KEY,
+                  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                  book_id INTEGER REFERENCES books(id) ON DELETE CASCADE,
+                  cfi TEXT NOT NULL,
+                  text TEXT NOT NULL DEFAULT '',
+                  note TEXT NOT NULL DEFAULT '',
+                  color TEXT NOT NULL DEFAULT 'yellow',
+                  kind TEXT NOT NULL DEFAULT 'highlight',
+                  shared INTEGER NOT NULL DEFAULT 0,
+                  tags TEXT NOT NULL DEFAULT '',
+                  source_title TEXT NOT NULL DEFAULT '',
+                  source_authors TEXT NOT NULL DEFAULT '',
+                  source_kind TEXT NOT NULL DEFAULT 'bookplate',
+                  source_location TEXT NOT NULL DEFAULT '',
+                  dedup_hash TEXT,
+                  favorited INTEGER NOT NULL DEFAULT 0,
+                  review_state TEXT NOT NULL DEFAULT 'active',
+                  review_count INTEGER NOT NULL DEFAULT 0,
+                  review_interval_days REAL NOT NULL DEFAULT 1,
+                  next_review_at TEXT,
+                  last_reviewed_at TEXT,
+                  created_at TEXT DEFAULT (datetime('now'))
+                )""")
+                shared_expr = "shared" if "shared" in acols else "0"
+                c.execute(f"""INSERT INTO annotations_new(
+                    id, user_id, book_id, cfi, text, note, color, kind, shared, created_at
+                  )
+                  SELECT id, user_id, book_id, cfi, text, note, color, kind, {shared_expr}, created_at
+                  FROM annotations""")
+                c.execute("DROP TABLE annotations")
+                c.execute("ALTER TABLE annotations_new RENAME TO annotations")
+                c.commit()
+                rebuild_anno_fts = True
+                acols = set(new_anno_cols) | {"id", "user_id", "book_id", "cfi", "text", "note", "color", "kind", "shared", "created_at"}
+            except Exception:
+                c.rollback()
+                raise
+            finally:
+                c.execute("PRAGMA foreign_keys=ON")
+        elif acols:
+            for col_name, col_def in new_anno_cols.items():
+                if col_name not in acols:
+                    c.execute(f"ALTER TABLE annotations ADD COLUMN {col_name} {col_def}")
+                    rebuild_anno_fts = True
         ubm_cols = {r["name"] for r in c.execute("PRAGMA table_info(user_book_meta)")}
         if ubm_cols:
             if "started_at" not in ubm_cols:
@@ -491,6 +663,58 @@ def init() -> None:
                    VALUES (new.id, new.title, new.authors, new.categories, new.isbn,
                            COALESCE(new.series, ''), new.description); END""",
                 "INSERT INTO books_fts(books_fts) VALUES('rebuild')",
+            ):
+                c.execute(stmt)
+        # Ensure annotations_fts exists and stays synced after legacy rebuild/alter
+        afts_cols = {r["name"] for r in c.execute("PRAGMA table_info(annotations_fts)")}
+        expected_afts = {"text", "note", "tags", "source_title", "source_authors"}
+        if not expected_afts.issubset(afts_cols) or rebuild_anno_fts or not had_anno_fts:
+            for stmt in (
+                "DROP TRIGGER IF EXISTS annotations_fts_ai",
+                "DROP TRIGGER IF EXISTS annotations_fts_ad",
+                "DROP TRIGGER IF EXISTS annotations_fts_au",
+                "DROP TABLE IF EXISTS annotations_fts",
+                """CREATE VIRTUAL TABLE annotations_fts USING fts5(
+                   text, note, tags, source_title, source_authors,
+                   content='annotations', content_rowid='id')""",
+                """CREATE TRIGGER annotations_fts_ai AFTER INSERT ON annotations BEGIN
+                   INSERT INTO annotations_fts(rowid, text, note, tags, source_title, source_authors)
+                   VALUES (new.id, new.text, new.note, new.tags, new.source_title, new.source_authors); END""",
+                """CREATE TRIGGER annotations_fts_ad AFTER DELETE ON annotations BEGIN
+                   INSERT INTO annotations_fts(annotations_fts, rowid, text, note, tags, source_title, source_authors)
+                   VALUES('delete', old.id, old.text, old.note, old.tags, old.source_title, old.source_authors); END""",
+                """CREATE TRIGGER annotations_fts_au AFTER UPDATE ON annotations BEGIN
+                   INSERT INTO annotations_fts(annotations_fts, rowid, text, note, tags, source_title, source_authors)
+                   VALUES('delete', old.id, old.text, old.note, old.tags, old.source_title, old.source_authors);
+                   INSERT INTO annotations_fts(rowid, text, note, tags, source_title, source_authors)
+                   VALUES (new.id, new.text, new.note, new.tags, new.source_title, new.source_authors); END""",
+                "INSERT INTO annotations_fts(annotations_fts) VALUES('rebuild')",
+            ):
+                c.execute(stmt)
+        # Ensure vocab_fts exists
+        vfts_cols = {r["name"] for r in c.execute("PRAGMA table_info(vocab_fts)")}
+        expected_vfts = {"word", "definition", "translation", "context_sentence", "notes", "tags", "source_title"}
+        if not expected_vfts.issubset(vfts_cols) or not had_vocab_fts:
+            for stmt in (
+                "DROP TRIGGER IF EXISTS vocab_fts_ai",
+                "DROP TRIGGER IF EXISTS vocab_fts_ad",
+                "DROP TRIGGER IF EXISTS vocab_fts_au",
+                "DROP TABLE IF EXISTS vocab_fts",
+                """CREATE VIRTUAL TABLE vocab_fts USING fts5(
+                   word, definition, translation, context_sentence, notes, tags, source_title,
+                   content='vocab_items', content_rowid='id')""",
+                """CREATE TRIGGER vocab_fts_ai AFTER INSERT ON vocab_items BEGIN
+                   INSERT INTO vocab_fts(rowid, word, definition, translation, context_sentence, notes, tags, source_title)
+                   VALUES (new.id, new.word, new.definition, new.translation, new.context_sentence, new.notes, new.tags, new.source_title); END""",
+                """CREATE TRIGGER vocab_fts_ad AFTER DELETE ON vocab_items BEGIN
+                   INSERT INTO vocab_fts(vocab_fts, rowid, word, definition, translation, context_sentence, notes, tags, source_title)
+                   VALUES('delete', old.id, old.word, old.definition, old.translation, old.context_sentence, old.notes, old.tags, old.source_title); END""",
+                """CREATE TRIGGER vocab_fts_au AFTER UPDATE ON vocab_items BEGIN
+                   INSERT INTO vocab_fts(vocab_fts, rowid, word, definition, translation, context_sentence, notes, tags, source_title)
+                   VALUES('delete', old.id, old.word, old.definition, old.translation, old.context_sentence, old.notes, old.tags, old.source_title);
+                   INSERT INTO vocab_fts(rowid, word, definition, translation, context_sentence, notes, tags, source_title)
+                   VALUES (new.id, new.word, new.definition, new.translation, new.context_sentence, new.notes, new.tags, new.source_title); END""",
+                "INSERT INTO vocab_fts(vocab_fts) VALUES('rebuild')",
             ):
                 c.execute(stmt)
         c.executescript(INDEXES)

@@ -7,7 +7,7 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <title>Reader — Bookplate</title>
 <link rel="manifest" href="/manifest.webmanifest">
-<link rel="stylesheet" href="/app.css?v=25">
+<link rel="stylesheet" href="/app.css?v=26">
 <link rel="preload" href="/fonts/Literata-VF.woff2" as="font" type="font/woff2" crossorigin>
 <style>
   @font-face {
@@ -154,10 +154,18 @@ body:not(.chrome-hidden) #peek { visibility: hidden; }
   #translate-lang { font-size: var(--fs-sm); }
   #cbz-rtl-wrap { display: inline-flex; align-items: center; gap: 4px; cursor: pointer; }
   #profile-status { font-size: var(--fs-sm); color: var(--ink-soft); text-align: right; }
-  #note-text {
+  #note-text, #note-tags {
     width: 100%; box-sizing: border-box; font: inherit; color: var(--ink); background: var(--paper);
-    border: 1px solid var(--line); border-radius: var(--r-sm); padding: 8px; resize: vertical;
+    border: 1px solid var(--line); border-radius: var(--r-sm); padding: 8px;
   }
+  #note-text { resize: vertical; }
+  #note-tags { font-size: var(--fs-sm); padding: 6px 8px; }
+  .anno-tags { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 2px; }
+  .anno-tag { font-size: 0.7rem; color: var(--ink-soft); background: var(--paper); border: 1px solid var(--line);
+    border-radius: 999px; padding: 1px 6px; }
+  .anno-label-wrap { display: flex; flex-direction: column; min-width: 0; flex: 1; }
+  #dict-save-vocab, #translate-save-vocab { color: var(--accent); font-weight: 600; font-size: var(--fs-sm); }
+  #dict-save-vocab:disabled, #translate-save-vocab:disabled { opacity: .65; cursor: default; }
   .pop-row { display: flex; align-items: center; gap: 6px; justify-content: flex-end; flex-wrap: wrap; }
   .pop-head { display: flex; align-items: center; justify-content: space-between; font-size: var(--fs-sm); font-weight: 600; }
   .pop-body { font-size: var(--fs-sm); max-height: 36vh; overflow-y: auto; white-space: pre-wrap; }
@@ -262,6 +270,7 @@ body:not(.chrome-hidden) #peek { visibility: hidden; }
       <button id="note-under" type="button">Underline</button>
     </div>
     <textarea id="note-text" rows="3" placeholder="Add a note…"></textarea>
+    <input id="note-tags" type="text" maxlength="300" placeholder="Tags (comma-separated, e.g. philosophy, quotes)">
     <label class="note-share-row" id="note-shared-wrap"><input id="note-shared" type="checkbox"> Share with household</label>
     <div class="pop-row">
       <button id="note-del" type="button" hidden>Delete</button>
@@ -272,6 +281,9 @@ body:not(.chrome-hidden) #peek { visibility: hidden; }
   <div id="dict-pop" hidden>
     <div class="pop-head"><span id="dict-word"></span><button id="dict-close" type="button" aria-label="Close">×</button></div>
     <div class="pop-body" id="dict-body"></div>
+    <div class="pop-row">
+      <button id="dict-save-vocab" type="button" hidden>+ Save to Vocab</button>
+    </div>
   </div>
   <div id="ai-passage-pop" hidden>
     <div class="pop-head"><span>Ask AI</span><button id="ai-passage-close" type="button" aria-label="Close">×</button></div>
@@ -294,6 +306,7 @@ body:not(.chrome-hidden) #peek { visibility: hidden; }
     </div>
     <div class="pop-body" id="translate-body"></div>
     <div class="pop-row">
+      <button id="translate-save-vocab" type="button" hidden>+ Save to Vocab</button>
       <button id="translate-retry" type="button">Retry</button>
     </div>
   </div>
@@ -414,6 +427,6 @@ body:not(.chrome-hidden) #peek { visibility: hidden; }
   </div>
 </div>
 <div id="peek"><span id="reading-now"></span></div>
-<script type="module" src="/reader.js?v=30"></script>
+<script type="module" src="/reader.js?v=33"></script>
 </body>
 </html>

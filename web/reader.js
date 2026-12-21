@@ -12,7 +12,9 @@ import {
 } from "/js/utils.js?v=2";
 const $ = (s) => document.querySelector(s);
 let Overlayer = null;  // drawn types for annotations — set when foliate loads (openFoliate)
-const rawId = new URLSearchParams(location.search).get("id");
+const urlParams = new URLSearchParams(location.search);
+const rawId = urlParams.get("id");
+const targetCfi = (urlParams.get("cfi") || "").trim();
 if (!rawId || !/^\d+$/.test(rawId)) {
   showOpenError(new Error("invalid book id"));
   throw new Error("invalid book id");
@@ -473,6 +475,28 @@ function redrawAnnotation(a) {  // color/note edits: remove + re-add so the over
    is the plan's fallback: a fixed action pill above the bottom bar (ponytail: position-independent beats iframe rect math) */
 function hideSelPop() { $("#sel-pop").hidden = true; }
 
+function extractContextSentence(sel, selectedText) {
+  try {
+    const raw = (sel.anchorNode?.textContent || sel.focusNode?.textContent || "").replace(/\s+/g, " ").trim();
+    const needle = String(selectedText || "").replace(/\s+/g, " ").trim();
+    if (!raw) return needle.slice(0, 300);
+    if (raw.length <= 300) return raw;
+    const idx = needle ? raw.toLowerCase().indexOf(needle.toLowerCase()) : -1;
+    if (idx < 0) return raw.slice(0, 300);
+    // Expand to nearest sentence boundaries within ~300 chars
+    let start = idx;
+    while (start > 0 && idx - start < 140 && !".!?".includes(raw[start - 1])) start--;
+    let end = idx + needle.length;
+    while (end < raw.length && end - (idx + needle.length) < 140 && !".!?".includes(raw[end])) end++;
+    if (end < raw.length && ".!?".includes(raw[end])) end++;
+    return raw.slice(start, end).trim().slice(0, 320);
+  } catch {
+    return String(selectedText || "").trim().slice(0, 300);
+  }
+}
+
+let selContext = "";
+
 function onSelectionChange() {
   if (ANNO_HIDDEN()) return;
   clearTimeout(selTimer);
@@ -494,6 +518,7 @@ function onSelectionChange() {
         selCfi = view.getCFI(entry.index, range);
       }
       selText = String(sel).slice(0, 2000);
+      selContext = extractContextSentence(sel, selText);
       selRange = range;
       selIndex = entry.index;
     } catch { hideSelPop(); return; }
@@ -552,6 +577,10 @@ function openNotePop(opts) {
   syncNoteKindUI();
   $("#note-text").value = opts.note || "";
   $("#note-text").readOnly = isOther;
+  if ($("#note-tags")) {
+    $("#note-tags").value = noteTarget?.tags || opts.tags || "";
+    $("#note-tags").disabled = isOther;
+  }
   if ($("#note-shared")) $("#note-shared").checked = !!noteTarget?.shared;
   if ($("#note-shared-wrap")) $("#note-shared-wrap").hidden = isOther;
   $("#note-save").hidden = isOther;
@@ -580,22 +609,77 @@ $("#sel-note").onclick = () => {
   if (!selCfi) return;
   openNotePop({ anno: null, color: "yellow", kind: "highlight", note: "" });
 };
+let lastDefine = null;
+let defineGen = 0;
+let defineAbort = null;
+async function saveVocabEntry(payload, btn) {
+  if (!btn) return;
+  btn.disabled = true;
+  btn.textContent = "Saving…";
+  try {
+    const res = await fetch("/api/vocab", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json", "X-Requested-With": "fetch" },
+      body: JSON.stringify(payload),
+    });
+    const out = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(out.detail || res.statusText);
+    btn.textContent = out.merged ? "Updated ✓" : "Saved ✓";
+  } catch (err) {
+    btn.textContent = "+ Save to Vocab";
+    btn.disabled = false;
+    setNoteError("");
+    const bodyEl = btn.closest("#dict-pop, #translate-pop")?.querySelector(".pop-body");
+    if (bodyEl) bodyEl.textContent += `\n\nSave failed: ${err?.message || "error"}`;
+  }
+}
+
 $("#sel-define").onclick = async () => {
   const word = (selText || "").trim().replace(/^[^A-Za-z-]+|[^A-Za-z-]+$/g, "").split(/\s+/)[0];
   if (!word) return;
+  const gen = ++defineGen;
+  defineAbort?.abort();
+  const ac = defineAbort = new AbortController();
   hideSelPop(); hideNotePop(); $("#ai-passage-pop").hidden = true; $("#translate-pop").hidden = true; $("#quote-pop").hidden = true;
   $("#dict-word").textContent = word;
   $("#dict-body").textContent = "Looking up…";
+  const saveBtn = $("#dict-save-vocab");
+  if (saveBtn) { saveBtn.hidden = true; saveBtn.disabled = false; saveBtn.textContent = "+ Save to Vocab"; }
+  lastDefine = { word, definition: "", context_sentence: selContext || selText, cfi: selCfi || "" };
   $("#dict-pop").hidden = false;
   try {
-    const r = await fetch(`/api/define?word=${encodeURIComponent(word)}`, { credentials: "same-origin" });
+    const r = await fetch(`/api/define?word=${encodeURIComponent(word)}`, {
+      credentials: "same-origin",
+      signal: ac.signal,
+    });
+    if (gen !== defineGen) return;
     if (!r.ok) { $("#dict-body").textContent = "No definition found."; return; }
     const data = await r.json();
+    if (gen !== defineGen) return;
     const lines = (data.meanings || []).map((m) => `${m.part ? m.part + ": " : ""}${m.definition}`);
-    $("#dict-body").textContent = lines.length ? lines.join("\n\n") : "No definition found.";
-  } catch { $("#dict-body").textContent = "Dictionary lookup unavailable (offline?)."; }
+    const defText = lines.length ? lines.join("\n\n") : "No definition found.";
+    $("#dict-body").textContent = defText;
+    if (lines.length && lastDefine) {
+      lastDefine.definition = defText;
+      if (saveBtn) saveBtn.hidden = false;
+    }
+  } catch (e) {
+    if (e?.name === "AbortError" || gen !== defineGen) return;
+    $("#dict-body").textContent = "Dictionary lookup unavailable (offline?).";
+  }
 };
-$("#dict-close").onclick = () => { $("#dict-pop").hidden = true; };
+$("#dict-save-vocab")?.addEventListener("click", () => {
+  if (!lastDefine || !lastDefine.definition) return;
+  saveVocabEntry({
+    word: lastDefine.word,
+    definition: lastDefine.definition,
+    context_sentence: lastDefine.context_sentence,
+    book_id: Number(rawId),
+    cfi: lastDefine.cfi,
+  }, $("#dict-save-vocab"));
+});
+$("#dict-close").onclick = () => { defineGen++; defineAbort?.abort(); $("#dict-pop").hidden = true; };
 
 if (book.ai_enabled) {
   $("#sel-ai").hidden = false;
@@ -630,12 +714,18 @@ $("#ai-passage-close").onclick = () => { $("#ai-passage-pop").hidden = true; };
 
 /* ---- inline AI translation ---- */
 let lastTranslateText = "";
+let lastTranslateResult = "";
+let lastTranslateContext = "";
+let lastTranslateCfi = "";
 let translateAbort = null;
 $("#translate-lang").value = lsGet("reader-translate-lang") || "Vietnamese";
 async function runTranslate(text) {
   if (!text) return;
   translateAbort?.abort();
   const ac = translateAbort = new AbortController();
+  const saveBtn = $("#translate-save-vocab");
+  if (saveBtn) { saveBtn.hidden = true; saveBtn.disabled = false; saveBtn.textContent = "+ Save to Vocab"; }
+  lastTranslateResult = "";
   $("#translate-body").textContent = "Translating…";
   try {
     const r = await fetch("/api/translate", {
@@ -651,7 +741,11 @@ async function runTranslate(text) {
     });
     const out = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error(out.detail || r.statusText);
-    if (translateAbort === ac) $("#translate-body").textContent = out.translation || "(empty translation)";
+    if (translateAbort === ac) {
+      lastTranslateResult = out.translation || "";
+      $("#translate-body").textContent = lastTranslateResult || "(empty translation)";
+      if (lastTranslateResult && saveBtn) saveBtn.hidden = false;
+    }
   } catch (e) {
     if (e?.name === "AbortError") return;
     if (translateAbort === ac) $("#translate-body").textContent = `Translation error: ${e.message}`;
@@ -661,10 +755,23 @@ $("#sel-translate").onclick = () => {
   const excerpt = (selText || "").trim().slice(0, 3000);
   if (!excerpt) return;
   lastTranslateText = excerpt;
+  lastTranslateContext = selContext || excerpt;
+  lastTranslateCfi = selCfi || "";
   hideSelPop(); hideNotePop(); $("#dict-pop").hidden = true; $("#ai-passage-pop").hidden = true; $("#quote-pop").hidden = true;
   $("#translate-pop").hidden = false;
   runTranslate(lastTranslateText);
 };
+$("#translate-save-vocab")?.addEventListener("click", () => {
+  if (!lastTranslateText || !lastTranslateResult) return;
+  saveVocabEntry({
+    word: lastTranslateText.slice(0, 200),
+    translation: lastTranslateResult,
+    target_lang: $("#translate-lang").value,
+    context_sentence: lastTranslateContext,
+    book_id: Number(rawId),
+    cfi: lastTranslateCfi,
+  }, $("#translate-save-vocab"));
+});
 $("#translate-lang").onchange = (e) => {
   lsSet("reader-translate-lang", e.target.value);
   if (!$("#translate-pop").hidden && lastTranslateText) runTranslate(lastTranslateText);
@@ -800,17 +907,18 @@ $("#note-del").onclick = async () => {
 };
 $("#note-save").onclick = async () => {
   const note = $("#note-text").value.trim();
+  const tags = ($("#note-tags")?.value || "").trim();
   const shared = !!$("#note-shared")?.checked;
   setNoteError("");
   if (noteTarget) {
     if (noteTarget.is_own === false) { hideNotePop(); return; }
     const a = noteTarget;
-    const patch = { note, color: noteColor, kind: noteKind, shared };
+    const patch = { note, color: noteColor, kind: noteKind, shared, tags };
     $("#note-save").disabled = true;
     try {
       const updated = await annoApi(`/api/annotations/${a.id}`, { method: "PATCH", body: JSON.stringify(patch) });
       if (!updated) throw new Error("Empty response");
-      a.note = updated.note; a.color = updated.color; a.kind = updated.kind; a.shared = updated.shared;
+      a.note = updated.note; a.color = updated.color; a.kind = updated.kind; a.shared = updated.shared; a.tags = updated.tags || "";
       redrawAnnotation(a);
       hideNotePop();
     } catch (err) {
@@ -824,7 +932,7 @@ $("#note-save").onclick = async () => {
   $("#note-save").disabled = true;
   try {
     const a = await annoApi(`/api/books/${id}/annotations`, {
-      method: "POST", body: JSON.stringify({ cfi: selCfi, text: selText, note, kind: noteKind, color: noteColor, shared }),
+      method: "POST", body: JSON.stringify({ cfi: selCfi, text: selText, note, kind: noteKind, color: noteColor, shared, tags }),
     });
     if (!a) throw new Error("Empty response");
     hideNotePop();
@@ -886,12 +994,27 @@ function renderAnnoList() {
     row.className = "anno-row";
     row.tabIndex = 0;
     row.setAttribute("role", "button");
+    const wrap = document.createElement("div");
+    wrap.className = "anno-label-wrap";
     const label = document.createElement("span");
     label.className = "anno-label";
     let txt = a.kind === "bookmark" ? "🔖 Bookmark" : (a.text || a.note || "Highlight");
     if (a.note && a.text) txt = `${a.text.slice(0, 60)} — ${a.note.slice(0, 60)}`;
     label.textContent = txt;
-    row.append(label);
+    wrap.append(label);
+    const tagList = (a.tags || "").split(",").map((t) => t.trim()).filter(Boolean);
+    if (tagList.length) {
+      const tagsBox = document.createElement("div");
+      tagsBox.className = "anno-tags";
+      for (const t of tagList) {
+        const chip = document.createElement("span");
+        chip.className = "anno-tag";
+        chip.textContent = `#${t}`;
+        tagsBox.append(chip);
+      }
+      wrap.append(tagsBox);
+    }
+    row.append(wrap);
     if (a.is_own === false && a.username) {
       const badge = document.createElement("span");
       badge.className = "anno-author";
@@ -1416,15 +1539,18 @@ async function openFoliate(file) {
     ticks.append(t);
   }
 
+  let suppressProgressSave = false;
   view.addEventListener("relocate", (e) => {
     const { cfi, fraction, location, section, tocItem, pageItem } = e.detail;
     const pct = Math.round((fraction ?? 0) * 100);
-    lsSet(progressKey, cfi);  // instant/offline resume cache
-    lsSet(`${progressKey}-pct`, String(pct));
-    lsSet(`${progressKey}-t`, String(Date.now()));
-    pendingPos = { cfi, pct };
-    clearTimeout(putTimer);
-    putTimer = setTimeout(syncProgress, 2000);
+    if (!suppressProgressSave) {
+      lsSet(progressKey, cfi);  // instant/offline resume cache
+      lsSet(`${progressKey}-pct`, String(pct));
+      lsSet(`${progressKey}-t`, String(Date.now()));
+      pendingPos = { cfi, pct };
+      clearTimeout(putTimer);
+      putTimer = setTimeout(syncProgress, 2000);
+    }
     const chap = tocItem?.label?.trim() || "";
     if (view.isFixedLayout) {
       $("#progress").textContent = `Page ${section.current + 1} of ${section.total}`;
@@ -1485,8 +1611,53 @@ async function openFoliate(file) {
   const localCfi = lsGet(progressKey);
   const cfi = serverT >= localT ? (book.progress_cfi || localCfi)
                                 : localCfi || book.progress_cfi;
-  await view.init({ lastLocation: cfi });
-  if (!cfi) view.goToTextStart?.();  // brand-new book: no position anywhere
+  if (targetCfi) {
+    suppressProgressSave = true;
+    const pdfParsed = parsePdfCfi(targetCfi);
+    let jumped = false;
+    try {
+      if (pdfParsed) {
+        const totalPages = view.book?.sections?.length || 0;
+        if (pdfParsed.index >= 0 && pdfParsed.index < totalPages) {
+          await view.init({ lastLocation: cfi });
+          await jumpToAnno(targetCfi);
+          jumped = true;
+        } else {
+          await view.init({ lastLocation: cfi });
+        }
+      } else if (typeof view.resolveNavigation === "function") {
+        let resolved = null;
+        try {
+          resolved = await Promise.resolve(view.resolveNavigation(targetCfi));
+        } catch {
+          resolved = null;
+        }
+        const totalSections = view.book?.sections?.length || 0;
+        const inBounds = resolved && (resolved.index == null || (resolved.index >= 0 && resolved.index < totalSections));
+        if (inBounds) {
+          await view.init({ lastLocation: targetCfi });
+          jumped = true;
+        } else {
+          await view.init({ lastLocation: cfi });
+        }
+      } else {
+        await view.init({ lastLocation: targetCfi });
+        jumped = true;
+      }
+    } catch {
+      try {
+        await view.init({ lastLocation: cfi });
+      } catch {}
+    } finally {
+      if (!jumped) suppressProgressSave = false;
+      else setTimeout(() => { suppressProgressSave = false; }, 600);
+      try { history.replaceState(null, "", `/reader.html?id=${encodeURIComponent(rawId)}`); } catch {}
+    }
+    if (!jumped && !cfi) view.goToTextStart?.();
+  } else {
+    await view.init({ lastLocation: cfi });
+    if (!cfi) view.goToTextStart?.();  // brand-new book: no position anywhere
+  }
 }
 
 addEventListener("pagehide", syncProgress);
