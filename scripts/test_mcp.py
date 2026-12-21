@@ -780,7 +780,7 @@ class McpTests(unittest.TestCase):
         from mcp import ClientSession
         from mcp.client.streamable_http import streamablehttp_client
 
-        expected_68 = {
+        expected_76 = {
             # Original 11
             "search_library", "get_book", "list_collections", "create_collection",
             "add_to_collection", "search_store", "queue_book", "list_queue",
@@ -807,11 +807,15 @@ class McpTests(unittest.TestCase):
             "share_book", "list_book_shares", "revoke_book_share",
             "list_collection_shares", "share_collection", "revoke_collection_share",
             "empty_trash", "add_kindle_device", "delete_kindle_device",
+            # Notebook, Vocabulary & Daily Review (8)
+            "search_notebook", "list_notebook_tags", "link_external_highlights",
+            "list_vocab", "save_vocab", "delete_vocab",
+            "get_daily_review", "submit_review",
         }
-        self.assertEqual(len(expected_68), 68)
+        self.assertEqual(len(expected_76), 76)
 
         docs_src = (pathlib.Path(__file__).resolve().parent.parent / "web" / "docs.html").read_text()
-        for tool_name in sorted(expected_68):
+        for tool_name in sorted(expected_76):
             self.assertIn(f"<code>{tool_name}</code>", docs_src, f"missing {tool_name} in web/docs.html")
 
         with db.conn() as con:
@@ -848,7 +852,7 @@ class McpTests(unittest.TestCase):
                     await s.initialize()
                     tools = await s.list_tools()
                     names = {t.name for t in tools.tools}
-                    self.assertEqual(names, expected_68)
+                    self.assertEqual(names, expected_76)
 
                     # Journal & partial update preservation + field clearing + tags + stats
                     self.assertTrue((await s.call_tool("update_book_journal", {"book_id": p3_bid})).isError)
