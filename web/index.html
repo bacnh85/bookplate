@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <link rel="manifest" href="/manifest.webmanifest">
 <title>Bookplate — your ebook library</title>
-<link rel="stylesheet" href="/app.css?v=28">
+<link rel="stylesheet" href="/app.css?v=31">
 </head>
 <body>
 <script>
@@ -176,35 +176,38 @@ addEventListener("load", () => setTimeout(() => {
         <div id="store-view" hidden>
           <div class="view-head"><h2>Book Store</h2></div>
           <div class="source-cards" id="source-cards"></div>
-          <div class="toolbar" id="store-toolbar">
-            <div class="source-toggle" role="group" aria-label="Search source">
-              <button type="button" id="src-all" class="btn-ghost active">All</button>
-              <button type="button" id="src-zlib" class="btn-ghost">Z-Library</button>
-              <button type="button" id="src-libgen" class="btn-ghost">LibGen</button>
+          <div class="store-sticky-bar" id="store-sticky-bar">
+            <div class="toolbar" id="store-toolbar">
+              <div class="source-toggle" role="group" aria-label="Search source">
+                <button type="button" id="src-all" class="btn-ghost active">All</button>
+                <button type="button" id="src-zlib" class="btn-ghost">Z-Library</button>
+                <button type="button" id="src-libgen" class="btn-ghost">LibGen</button>
+              </div>
+              <input type="text" id="zlib-search" placeholder="Search books…" autocomplete="off" aria-label="Search Book Store">
+              <select id="store-lang" aria-label="Language filter">
+                <option value="">All languages</option>
+                <option value="en">English</option>
+                <option value="vi">Vietnamese</option>
+                <option value="fr">French</option>
+                <option value="de">German</option>
+                <option value="es">Spanish</option>
+                <option value="zh">Chinese</option>
+                <option value="ja">Japanese</option>
+                <option value="ru">Russian</option>
+                <option value="it">Italian</option>
+                <option value="pt">Portuguese</option>
+              </select>
             </div>
-            <input type="text" id="zlib-search" placeholder="Search books…" autocomplete="off">
-            <select id="store-lang" aria-label="Language filter">
-              <option value="">All languages</option>
-              <option value="en">English</option>
-              <option value="vi">Vietnamese</option>
-              <option value="fr">French</option>
-              <option value="de">German</option>
-              <option value="es">Spanish</option>
-              <option value="zh">Chinese</option>
-              <option value="ja">Japanese</option>
-              <option value="ru">Russian</option>
-              <option value="it">Italian</option>
-              <option value="pt">Portuguese</option>
-            </select>
+            <div class="store-subbar">
+              <div class="chips" id="store-chips" role="group" aria-label="Format filter"></div>
+              <span class="result-sub store-status-line" id="store-status" aria-live="polite" aria-atomic="true"></span>
+            </div>
           </div>
-          <div class="error-line" id="zlib-error"></div>
-          <div class="chips" id="store-chips"></div>
+          <div class="error-line" id="zlib-error" role="alert"></div>
           <div class="results" id="zlib-results"></div>
-          <div class="admin-pager" id="store-pager" hidden>
-            <button class="btn-ghost" id="store-prev" type="button">←</button>
-            <span id="store-page" class="result-sub"></span>
-            <button class="btn-ghost" id="store-next" type="button">→</button>
-          </div>
+          <div class="store-feed-footer" id="store-feed-footer" hidden></div>
+          <div id="store-sentinel" class="store-sentinel" aria-hidden="true"></div>
+          <button type="button" class="btn-ghost store-top-btn" id="store-top-btn" aria-label="Back to top" hidden><span aria-hidden="true">↑</span> Top</button>
         </div>
 
         <div id="library-view" hidden>
@@ -1174,6 +1177,6 @@ addEventListener("load", () => setTimeout(() => {
 <div id="transfers" aria-live="polite"></div>
 <div id="toast-region" popover="manual" aria-live="polite" aria-atomic="true"></div>
 
-<script type="module" src="/app.js?v=53"></script>
+<script type="module" src="/app.js?v=55"></script>
 </body>
 </html>
