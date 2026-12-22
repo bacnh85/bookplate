@@ -86,7 +86,7 @@ let me_id = null;
 let adminTab = "devices";
 let docsTab = "api", docsLoaded = false;
 let zhPage = 1, zhTotal = 1;
-let me_sources = { zlib: false, annas: false, zlib_domain: "", annas_base: "" };
+let me_sources = { zlib: false, libgen: false, zlib_domain: "", libgen_mirrors: [] };
 let me_devices = [], me_role = "";
 let me_email = "", me_smtp_ready = false;
 let me_has_password = true, me_oidc_linked = false, me_oidc_enabled = false, me_oidc_name = "Pocket ID";
@@ -619,7 +619,7 @@ async function loadSeriesGroups() {
       btn.textContent = `Find #${nextNum}`;
       btn.setAttribute("aria-label", `Find ${g.series} #${nextNum}`);
       btn.onclick = () => {
-        if (me_sources.zlib || me_sources.annas) {
+        if (me_sources.zlib || me_sources.libgen) {
           const q = `${g.series} ${nextNum}`.trim();
           show("store");
           $("#zlib-search").value = q;
@@ -1290,7 +1290,7 @@ $("#bc-form").onsubmit = async (e) => {
   }
 };
 
-/* ---------- find (z-library / anna's archive) ---------- */
+/* ---------- find (book store: z-library / libgen) ---------- */
 /* ---------- navigation ---------- */
 let currentView = "home";
 let currentCollectionId = null;
@@ -1453,7 +1453,7 @@ $("#author-store-btn").onclick = () => {
   const q = currentAuthorName || $("#library-title").textContent || "";
   $("#zlib-search").value = q;
   show("store");
-  if (q.trim() && (me_sources.zlib || me_sources.annas)) zlibSearch(q.trim(), 1);
+  if (q.trim() && (me_sources.zlib || me_sources.libgen)) zlibSearch(q.trim(), 1);
 };
 
 /* ---------- mobile drawer ---------- */
@@ -2832,40 +2832,54 @@ $("#sd-replace-file")?.addEventListener("change", async (e) => {
 });
 $("#sd-share-add").onclick = () => { if (sdBook) shareBook(sdBook); };
 
-/* rows carry `source: "annas"` from the annas search; absent = z-library.
-   Quota lines are z-lib only — anna's archive has no quota endpoint. */
-const rowSource = (r) => (r && r.source === "annas") ? "annas" : "zlib";
-const SOURCES = {
-  zlib: { search: "/api/zlib/search", queue: "/api/zlib/queue" },
-  annas: { search: "/api/annas/search", queue: "/api/annas/queue" },
+/* rows carry `source` from the pluggable registry ("zlibrary" | "libgen").
+   Quota lines are z-lib only — LibGen has no account or daily quota. */
+const rowSource = (r) => {
+  const s = r && r.source;
+  if (s === "libgen") return "libgen";
+  if (s === "zlibrary" || s === "zlib") return "zlib";
+  return "zlib";
 };
-let findSource = "zlib";
+const SOURCES = {
+  all: { search: "/api/sources/search", label: "All sources" },
+  zlib: { search: "/api/sources/zlibrary/search", queue: "/api/sources/zlibrary/queue", label: "Z-Library", badge: "z-lib" },
+  libgen: { search: "/api/sources/libgen/search", queue: "/api/sources/libgen/queue", label: "LibGen", badge: "LibGen" },
+};
+let findSource = "all";
 function applySourceUI(s) {
+  $("#src-all").classList.toggle("active", s === "all");
   $("#src-zlib").classList.toggle("active", s === "zlib");
-  $("#src-annas").classList.toggle("active", s === "annas");
-  $("#zlib-search").placeholder = s === "annas" ? "Search Anna's Archive…" : "Search Z-Library…";
+  $("#src-libgen").classList.toggle("active", s === "libgen");
+  $("#zlib-search").placeholder = s === "libgen" ? "Search LibGen…"
+    : s === "zlib" ? "Search Z-Library…" : "Search all book sources…";
 }
-function setSource(s) {
+function setSource(s, { search = true, persist = true } = {}) {
   if (findSource === s) return;
   findSource = s;
-  lsSet("findSource", s);  // survive reloads: the toggle used to reset
+  if (persist) lsSet("findSource", s);  // survive reloads: the toggle used to reset
   applySourceUI(s);
   $("#zlib-error").textContent = "";
+  $("#zlib-error").classList.remove("store-warn");
   $("#zlib-results").innerHTML = "";
   $("#store-pager").hidden = true;
-  if (s === "zlib") showQuota();
-  if ($("#zlib-search").value.trim()) zlibSearch($("#zlib-search").value);
+  if (search) {
+    if (s === "zlib" || s === "all") showQuota();
+    if ($("#zlib-search").value.trim()) zlibSearch($("#zlib-search").value);
+  }
 }
+$("#src-all").onclick = () => setSource("all");
 $("#src-zlib").onclick = () => setSource("zlib");
-$("#src-annas").onclick = () => setSource("annas");
-applySourceUI(findSource = lsGet("findSource") === "annas" ? "annas" : "zlib");
+$("#src-libgen").onclick = () => setSource("libgen");
+const _savedSrc = lsGet("findSource");
+applySourceUI(findSource = (_savedSrc === "zlib" || _savedSrc === "libgen" || _savedSrc === "all") ? _savedSrc : "all");
 
 /* ---------- book store ---------- */
 function showStore() {
   $("#zlib-error").textContent = "";
+  $("#zlib-error").classList.remove("store-warn");
   renderSourceCards();
   refreshQueue();  // fresh shelf/download states before results paint
-  if (findSource === "zlib") showQuota();
+  showQuota();
 }
 
 function sourceCard(name, status, extra = "") {
@@ -2878,6 +2892,14 @@ function sourceCard(name, status, extra = "") {
 
 function renderSourceCards() {
   const s = me_sources, admin = me_role === "admin";
+  const mirrors = Array.isArray(s.libgen_mirrors) ? s.libgen_mirrors : [];
+  let primaryHost = "";
+  if (mirrors.length) {
+    try { primaryHost = new URL(mirrors[0]).host; } catch { primaryHost = mirrors[0]; }
+  }
+  const libgenExtra = mirrors.length > 1
+    ? `${primaryHost} (+${mirrors.length - 1} fallback)`
+    : primaryHost;
   $("#source-cards").innerHTML =
     (s.zlib
       ? sourceCard("Z-Library", `Connected${s.zlib_domain ? ` · ${s.zlib_domain}` : ""}`,
@@ -2886,26 +2908,31 @@ function renderSourceCards() {
           `<p class="result-sub">${admin
             ? "Add the shared account under Settings → App settings → Z-Library account."
             : "Ask the admin to add the shared Z-Library account."}</p>`))
-    + (s.annas
-      ? sourceCard("Anna's Archive", `Member key configured${s.annas_base ? ` · ${s.annas_base}` : ""}`,
-          `<p class="result-sub">Free accounts download via slow partner servers automatically.</p>`)
-      : sourceCard("Anna's Archive", "Not configured",
+    + (s.libgen
+      ? sourceCard("LibGen", `Ready${libgenExtra ? ` · ${libgenExtra}` : ""}`,
+          `<p class="result-sub">No account or daily quota required. Automatic mirror failover enabled.</p>`)
+      : sourceCard("LibGen", "Disabled",
           `<p class="result-sub">${admin
-            ? "Add a secret key under Settings → App settings → Anna's Archive — no membership needed; downloads fall back to free partner servers."
-            : "Ask the admin to configure Anna's Archive."}</p>`));
+            ? "Enable LibGen under Settings → App settings → LibGen."
+            : "Ask the admin to enable LibGen."}</p>`));
+  const bothEnabled = !!(s.zlib && s.libgen);
+  $("#src-all").hidden = !bothEnabled;
   $("#src-zlib").hidden = !s.zlib;
-  $("#src-annas").hidden = !s.annas;
-  $("#store-toolbar").hidden = !s.zlib && !s.annas;
-  if (!s[findSource]) setSource(s.zlib ? "zlib" : "annas");  // current source vanished
+  $("#src-libgen").hidden = !s.libgen;
+  $("#store-toolbar").hidden = !s.zlib && !s.libgen;
+  if (!s.zlib && !s.libgen) return;
+  if (findSource === "all" && !bothEnabled) {
+    setSource(s.zlib ? "zlib" : "libgen", { search: false, persist: false });
+  } else if (findSource !== "all" && !s[findSource]) {
+    setSource(bothEnabled ? "all" : (s.zlib ? "zlib" : "libgen"), { search: false, persist: false });
+  }
 }
 
 async function showQuota() {
-  if (findSource !== "zlib") return;
-  const src = findSource;  // the reply may land after the user switched sources
+  if (!me_sources.zlib) return;
   const el = $("#store-zlib-quota");  // hoisted: the catch below clears it too
   try {
     const l = await api("/api/zlib/limits");
-    if (findSource !== src) return;
     if (el) el.textContent = quotaText(l);
   } catch { if (el) el.textContent = ""; /* unconfigured — surfaced on search */ }
 }
@@ -2917,6 +2944,7 @@ const quotaText = (l) => (l.total_allowed != null
 let zlibTimer;
 let zlibSearchSeq = 0;  // discard stale responses from overlapping searches
 let storePage = 1, storePageSize = 20, storeQuery = "";
+let storePageOffsets = [0];
 let queueMap = new Map();  // store id -> queue job (status + in_library), fed by refreshQueue
 const QUEUE_CHIP = {
   queued: "Queued", waiting_quota: "Waiting for quota", downloading: "Downloading…",
@@ -2929,6 +2957,17 @@ function storeStatus(job) {  // chip label for a queue/shelf state, null = none
 }
 const STORE_EXTS = ["epub", "pdf", "mobi", "azw", "azw3", "prc", "fb2", "cbz"];
 let storeExt = lsGet("storeExt") || "";
+let storeLang = lsGet("storeLang") || "";
+const storeLangSel = $("#store-lang");
+if (storeLangSel) {
+  storeLangSel.value = storeLang;
+  storeLang = storeLangSel.value;
+  storeLangSel.onchange = () => {
+    storeLang = storeLangSel.value;
+    lsSet("storeLang", storeLang);
+    if ($("#zlib-search").value.trim()) zlibSearch($("#zlib-search").value);
+  };
+}
 function renderStoreChips() {
   const wrap = $("#store-chips");
   wrap.innerHTML = "";
@@ -2955,35 +2994,50 @@ $("#zlib-search").oninput = (e) => {
 };
 async function zlibSearch(q, page = 1) {
   const seq = ++zlibSearchSeq;
-  $("#zlib-error").textContent = "";
+  const errEl = $("#zlib-error");
+  errEl.textContent = "";
+  errEl.classList.remove("store-warn");
   const box = $("#zlib-results");
   if (!q.trim()) { box.innerHTML = ""; $("#store-pager").hidden = true; return; }
   box.innerHTML = `<div class="skeleton" style="height:84px"></div>`;
   try {
-    const { results, total_pages, has_more } = await api(
-      `${SOURCES[findSource].search}?q=${encodeURIComponent(q)}&page=${page}`
-      + (storeExt ? `&ext=${encodeURIComponent(storeExt)}` : ""));
+    const url = `${SOURCES[findSource].search}?q=${encodeURIComponent(q)}&page=${page}`
+      + (storeExt ? `&ext=${encodeURIComponent(storeExt)}` : "")
+      + (storeLang ? `&lang=${encodeURIComponent(storeLang)}` : "");
+    const { results, total_pages, has_more, errors } = await api(url);
     if (seq !== zlibSearchSeq) return;  // a newer search superseded this one
     storeQuery = q; storePage = page;
-    if (page === 1) storePageSize = results.length || 20;
+    if (page === 1) { storePageSize = results.length || 20; storePageOffsets = [0]; }
     box.innerHTML = "";
+    if (errors && Object.keys(errors).length) {
+      const msgs = Object.entries(errors).map(([k, v]) => {
+        const label = k === "zlibrary" ? "Z-Library" : (SOURCES[k]?.label || k);
+        return `${label}: ${v}`;
+      });
+      errEl.textContent = `Partial results — ${msgs.join(" · ")}`;
+      errEl.classList.add("store-warn");
+    }
     if (!results.length) {
       box.innerHTML = `<div class="empty">${page > 1 ? "No more results." : "No results."}</div>`;
+      storePageOffsets[page] = storePageOffsets[page - 1] ?? (page - 1) * storePageSize;
     } else {
-      const base = (page - 1) * storePageSize;
+      const base = storePageOffsets[page - 1] ?? (page - 1) * storePageSize;
+      storePageOffsets[page] = base + results.length;
       results.forEach((r, i) => box.append(resultRow(r, base + i + 1)));
     }
     renderStorePager(results.length, total_pages, has_more, page);
   } catch (err) {
+    if (seq !== zlibSearchSeq) return;
     box.innerHTML = "";
     $("#store-pager").hidden = true;
-    $("#zlib-error").textContent = err.message;
+    errEl.classList.remove("store-warn");
+    errEl.textContent = err.message;
   }
 }
 
 function renderStorePager(n, totalPages, hasMore, page) {
   const pager = $("#store-pager");
-  pager.hidden = !n && page <= 1;  // keep the way back when a later page came up empty
+  pager.hidden = !n && page <= 1 && !hasMore;  // keep the way back or next when filtered empty
   if (pager.hidden) return;
   $("#store-prev").disabled = page <= 1;
   $("#store-next").disabled = !hasMore;
@@ -2997,6 +3051,13 @@ function ratingLine(r) {
   return `★ ${r.rating || "?"}${r.quality ? ` / ${r.quality}` : ""}`;
 }
 
+const storeCoverSrc = (url, src) => {
+  const safe = safeHttpUrl(url);
+  if (!safe) return "";
+  if (src === "libgen") return `/api/sources/libgen/cover?url=${encodeURIComponent(safe)}`;
+  return safe;
+};
+
 function resultRow(r, rank) {
   const row = document.createElement("div");
   row.className = "result-row";
@@ -3004,7 +3065,9 @@ function resultRow(r, rank) {
   row.setAttribute("role", "button");
   row.dataset.zlibId = String(r.id);
   row.dataset.source = rowSource(r);
-  const coverSrc = safeHttpUrl(r.cover);
+  if (r.in_library) row.dataset.inLibrary = "1";
+  const coverSrc = storeCoverSrc(r.cover, rowSource(r));
+  const badgeLabel = SOURCES[rowSource(r)]?.badge || r.source || "z-lib";
   row.innerHTML = `
     <span class="rank" aria-hidden="true">${rank}</span>
     <img loading="lazy" referrerpolicy="no-referrer" ${coverSrc ? `src="${esc(coverSrc)}"` : ""} alt="">
@@ -3014,7 +3077,7 @@ function resultRow(r, rank) {
       ${r.publisher ? `<div class="result-sub">${esc(r.publisher)}</div>` : ""}
     </div>
     <div class="result-meta">
-      <span class="badge">${r.source === "annas" ? "AA" : "z-lib"}</span>
+      <span class="badge">${esc(badgeLabel)}</span>
       ${r.year ? `<span>Year: ${esc(r.year)}</span>` : ""}
       ${r.language ? `<span>Language: ${esc(r.language)}</span>` : ""}
       <span>File: ${esc((r.extension || "?").toUpperCase())}${r.size ? `, ${esc(r.size)}` : ""}</span>
@@ -3034,7 +3097,10 @@ function resultRow(r, rank) {
       await enqueue(r);
       later.textContent = "Queued ✓";
       later.disabled = true;
-    } catch (err) { $("#zlib-error").textContent = err.message; }
+    } catch (err) {
+      $("#zlib-error").classList.remove("store-warn");
+      $("#zlib-error").textContent = err.message;
+    }
   };
   row.querySelector(".result-meta").append(later);
   paintStoreRow(row, r);
@@ -3045,19 +3111,24 @@ function resultRow(r, rank) {
    marker (accent when on shelf), patched in place by the 3s poller */
 function paintStoreRow(row, r) {
   const job = queueMap.get(String(r.id));
-  const status = storeStatus(job);
+  const onShelf = !!(r.in_library || row.dataset.inLibrary === "1" || job?.in_library);
+  const status = onShelf ? "On shelf ✓" : storeStatus(job);
   const later = row.querySelector(".queue-add");
   if (later) {
     later.textContent = status || "Get later";
     later.disabled = !!status;
-    later.classList.toggle("on-shelf", !!status && (job?.in_library || job?.status === "done"));
+    later.classList.toggle("on-shelf", !!status && (onShelf || job?.status === "done"));
   }
 }
 
 function updateStoreRowStates() {
   if (currentView !== "store") return;
   document.querySelectorAll("#zlib-results .result-row[data-zlib-id]").forEach((row) => {
-    paintStoreRow(row, { id: row.dataset.zlibId, source: row.dataset.source });
+    paintStoreRow(row, {
+      id: row.dataset.zlibId,
+      source: row.dataset.source,
+      in_library: row.dataset.inLibrary === "1",
+    });
   });
 }
 
@@ -3070,17 +3141,23 @@ function openDetail(r) {
   $("#detail-quota").textContent = "";
   const img = $("#detail-cover");
   img.removeAttribute("src");
-  const coverSrc = safeHttpUrl(r.cover);
+  const coverSrc = storeCoverSrc(r.cover, rowSource(r));
   img.hidden = !coverSrc;
   if (coverSrc) { img.referrerPolicy = "no-referrer"; img.src = coverSrc; }
   img.onerror = () => { img.hidden = true; };
   $("#detail-title").textContent = r.name;
   $("#detail-authors").textContent = r.authors || "—";
   const dl = $("#detail-download");
-  dl.disabled = false; dl.textContent = "Get later";
+  const initOnShelf = !!(r.in_library || queueMap.get(String(r.id))?.in_library);
+  dl.disabled = initOnShelf;
+  dl.textContent = initOnShelf ? "On shelf ✓" : "Get later";
   const link = $("#detail-zlib");
   link.hidden = true;  // third-party data: only http(s) becomes clickable
-  if (r.url && /^https?:\/\//i.test(r.url)) { link.href = r.url; link.hidden = false; }
+  if (r.url && /^https?:\/\//i.test(r.url)) {
+    link.href = r.url;
+    link.textContent = `Open on ${SOURCES[rowSource(r)]?.label || "source"}`;
+    link.hidden = false;
+  }
   const facts = $("#detail-facts");
   facts.innerHTML = "";
   const add = (k, v) => {
@@ -3104,7 +3181,7 @@ function openDetail(r) {
   if (rowSource(r) === "zlib") {
     refreshQuota();
   } else {
-    $("#detail-quota").textContent = "";  // anna's archive: no quota endpoint
+    $("#detail-quota").textContent = "";  // LibGen: no account or quota
   }
 }
 
@@ -3142,7 +3219,7 @@ async function loadRelated(r) {
       item.type = "button";
       item.className = "related-item";
       item.title = b.name;
-      const coverSrc = safeHttpUrl(b.cover);
+      const coverSrc = storeCoverSrc(b.cover, rowSource(b));
       item.innerHTML = `
         ${coverSrc ? `<img loading="lazy" referrerpolicy="no-referrer" src="${esc(coverSrc)}" alt="">` : ""}
         <span class="related-name">${esc(b.name)}</span>`;
@@ -3160,7 +3237,9 @@ let queueTimer = null;
 async function enqueue(r) {
   const j = await api(`${SOURCES[rowSource(r)].queue}`, { method: "POST", json: {
     id: r.id, name: r.name, authors: r.authors, cover: r.cover,
-    extension: r.extension, size: r.size } });
+    extension: r.extension, size: r.size,
+    isbn: r.isbn || "", year: r.year || "", language: r.language || "",
+    publisher: r.publisher || "", description: r.description || "" } });
   if (j.status === "failed") await api(`/api/zlib/queue/${j.id}/retry`, { method: "POST" });
   queueMap.set(String(j.zlib_id), j);  // instant row feedback; poller refines
   refreshQueue();
@@ -3214,13 +3293,13 @@ function renderQueue(jobs) {
     const el = document.createElement("div");
     el.className = "queue-row";
     const initial = esc(((j.title || "?").trim()[0] || "?").toUpperCase());
-    const coverSrc = safeHttpUrl(j.cover_url);
+    const coverSrc = storeCoverSrc(j.cover_url, j.source === "libgen" ? "libgen" : "zlib");
     el.innerHTML = `
       ${coverSrc
         ? `<img class="queue-cover" loading="lazy" referrerpolicy="no-referrer" src="${esc(coverSrc)}" alt="">`
         : `<div class="queue-cover generated" aria-hidden="true">${initial}</div>`}
       <div class="queue-main">
-        <div class="queue-title">${j.source === "annas" ? '<span class="badge">AA</span> ' : ""}${esc(j.title || j.zlib_id)}</div>
+        <div class="queue-title">${j.source === "libgen" ? '<span class="badge">LibGen</span> ' : (j.source === "annas" ? '<span class="badge">AA (retired)</span> ' : "")}${esc(j.title || j.zlib_id)}</div>
         ${j.authors ? `<div class="result-sub">${esc(j.authors)}</div>` : ""}
         <div class="bar ${j.status === "downloading" && !j.bytes_total ? "indeterminate" : ""}${j.status === "processing" ? " indeterminate" : ""}"><div class="bar-fill" style="width:${barWidth(j)}%"></div></div>
         <div class="queue-state ${j.status === "failed" ? "failed" : ""}">${esc(jobStatusLine(j))}</div>
@@ -3228,7 +3307,7 @@ function renderQueue(jobs) {
       <div class="queue-actions"></div>`;
     const actions = el.querySelector(".queue-actions");
     el.querySelector("img.queue-cover")?.addEventListener("error", (e) => e.currentTarget.remove());
-    if (j.status === "failed") {
+    if (j.status === "failed" && j.source !== "annas") {
       const retry = document.createElement("button");
       retry.className = "btn-ghost"; retry.type = "button"; retry.textContent = "Retry";
       retry.onclick = async () => { await api(`/api/zlib/queue/${j.id}/retry`, { method: "POST" }); refreshQueue(); };
@@ -3251,6 +3330,7 @@ function renderQueue(jobs) {
 /* quota lines: search header + detail/dialog lines share one refresh.
    Writing while hidden is harmless — skip visibility checks (ponytail). */
 function refreshQuota() {
+  if (!me_sources.zlib) { $("#downloads-quota").textContent = ""; return; }
   api("/api/zlib/limits").then((l) => {
     const q = quotaText(l);
     const t = $("#store-zlib-quota"); if (t) t.textContent = q;
@@ -3263,6 +3343,11 @@ function mirrorDetail(jobs) {
   if (!detailBook || !$("#detail-dialog").open) return;
   const btn = $("#detail-download");
   const j = jobs.find((x) => x.zlib_id === String(detailBook.id));
+  if (detailBook.in_library || j?.in_library) {
+    btn.textContent = "On shelf ✓";
+    btn.disabled = true;
+    return;
+  }
   if (!j) { btn.textContent = "Get later"; btn.disabled = false; return; }
   btn.textContent = {
     queued: "Queued", waiting_quota: "Waiting for quota", downloading: "Downloading…",
@@ -3499,7 +3584,8 @@ function aiActionCard(a) {
   dismiss.onclick = () => row.remove();
 
   if (a.type === "queue") {
-    const src = a.source === "annas" ? "annas" : "zlib";
+    const src = a.source === "libgen" ? "libgen" : (a.source === "zlibrary" || a.source === "zlib" ? "zlib" : a.source);
+    const queueUrl = SOURCES[src]?.queue || `/api/sources/${encodeURIComponent(a.source)}/queue`;
     main.innerHTML = `
       <div class="ai-action-title">${esc(a.name || a.id)}</div>
       <div class="result-sub">${esc([a.authors, (a.extension || "").toUpperCase(), a.size].filter(Boolean).join(" · "))}</div>`;
@@ -3507,9 +3593,11 @@ function aiActionCard(a) {
     apply.onclick = async () => {
       apply.disabled = true;
       try {
-        let j = await api(SOURCES[src].queue, { method: "POST", json: {
+        let j = await api(queueUrl, { method: "POST", json: {
           id: a.id, name: a.name, authors: a.authors, cover: a.cover,
-          extension: a.extension, size: a.size } });
+          extension: a.extension, size: a.size,
+          isbn: a.isbn || "", year: a.year || "", language: a.language || "",
+          publisher: a.publisher || "", description: a.description || "" } });
         if (j.status === "failed") {  // same as the manual Get-later path
           j = await api(`/api/zlib/queue/${j.id}/retry`, { method: "POST" });
         }
@@ -3655,7 +3743,7 @@ async function loadHome() {
   const books = await api("/api/books");
   const total = books.length;
   const bytes = books.reduce((s, b) => s + (b.size || 0), 0);
-  const fromStore = books.filter((b) => b.source === "zlibrary" || b.source === "annas-archive").length;
+  const fromStore = books.filter((b) => b.source === "zlibrary" || b.source === "libgen" || b.source === "annas-archive").length;
   const shared = books.filter((b) => b.shared_by).length;
   const stats = [
     ["Books on shelf", String(total)],
@@ -3847,7 +3935,7 @@ async function loadWishlist() {
       const q = `${it.title || ""} ${it.authors || ""}`.trim();
       $("#zlib-search").value = q;
       show("store");
-      if (q && (me_sources.zlib || me_sources.annas)) zlibSearch(q, 1);
+      if (q && (me_sources.zlib || me_sources.libgen)) zlibSearch(q, 1);
     };
     const rmBtn = document.createElement("button");
     rmBtn.type = "button";
@@ -4374,7 +4462,6 @@ $("#admin-user-form").onsubmit = async (e) => {
 
 /* ----- settings tab ----- */
 const SECRET_FIELDS = {
-  "annas.secret_key": "#set-annas-key",
   "ai.api_key": "#set-ai-key",
   "tts.api_key": "#set-tts-key",
   "hardcover.api_key": "#set-hardcover-key",
@@ -4410,6 +4497,29 @@ $("#oidc-test-btn").onclick = async () => {
   $("#oidc-test-btn").disabled = false;
 };
 
+$("#libgen-test-btn").onclick = async () => {
+  const resEl = $("#libgen-test-result");
+  resEl.textContent = "Testing mirrors…";
+  $("#libgen-test-btn").disabled = true;
+  try {
+    const out = await api("/api/admin/sources/libgen/test", {
+      method: "POST",
+      json: { mirrors: $("#set-libgen-mirrors").value.trim() },
+    });
+    const rows = out.results || [];
+    const ok = rows.filter((r) => r.ok);
+    const parts = rows.map((r) => {
+      let host = r.mirror;
+      try { host = new URL(r.mirror).host; } catch {}
+      return r.ok ? `${host} OK (${r.latency_ms}ms)` : `${host} FAIL (${r.error || r.status || "err"})`;
+    });
+    resEl.textContent = `${ok.length}/${rows.length} healthy — ${parts.join(" · ")}`;
+  } catch (e) {
+    resEl.textContent = `Failed: ${e.message}`;
+  }
+  $("#libgen-test-btn").disabled = false;
+};
+
 let settingsLoaded = false;
 async function loadAdminSettings() {
   let s;
@@ -4421,7 +4531,9 @@ async function loadAdminSettings() {
   }
   settingsLoaded = true;
   $("#settings-save").disabled = false;
-  $("#set-annas-base").value = s["annas.base_url"] || "";
+  $("#set-libgen-enabled").checked = s["libgen.enabled"] !== "0";
+  $("#set-libgen-mirrors").value = s["libgen.mirrors"] || "";
+  $("#libgen-test-result").textContent = "";
   $("#set-ai-base").value = s["ai.base_url"] || "";
   $("#set-ai-model").value = s["ai.model"] || "";
   $("#set-tts-enabled").checked = s["tts.enabled"] === "1";
@@ -4454,8 +4566,7 @@ async function loadAdminSettings() {
   loadAdminFonts();
   for (const [key, sel] of Object.entries(SECRET_FIELDS)) {
     const v = s[key];
-    $(sel).placeholder = v?.set ? `saved (…${v.hint.slice(-4)}) — type to replace` : sel.includes("annas") ? "secret key"
-      : sel.includes("tts") ? "API key (optional if AI key set)"
+    $(sel).placeholder = v?.set ? `saved (…${v.hint.slice(-4)}) — type to replace` : sel.includes("tts") ? "API key (optional if AI key set)"
       : sel.includes("hardcover") ? "API key (Bearer token)"
       : sel.includes("kindle") ? "SMTP password"
       : sel.includes("oidc") ? "client secret (optional for public PKCE clients)" : "API key";
@@ -4469,7 +4580,8 @@ $("#admin-settings-form").onsubmit = async (e) => {
   e.preventDefault();
   if (!settingsLoaded) return adminFail(new Error("settings not loaded — nothing to save"));
   const values = {
-    "annas.base_url": $("#set-annas-base").value.trim(),
+    "libgen.enabled": $("#set-libgen-enabled").checked ? "1" : "0",
+    "libgen.mirrors": $("#set-libgen-mirrors").value.trim(),
     "ai.base_url": $("#set-ai-base").value.trim(),
     "ai.model": $("#set-ai-model").value.trim(),
     "tts.enabled": $("#set-tts-enabled").checked ? "1" : "0",

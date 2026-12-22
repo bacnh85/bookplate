@@ -5,6 +5,7 @@
 # uses HTTP basic auth, so credentials cross the network in cleartext; fine for
 # a trusted home LAN, use a TLS reverse proxy for anything wider.
 cd "$(dirname "$0")/.." || exit 1
+export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
 UV=".venv/bin/uvicorn"
 HOST="${HOST:-127.0.0.1}"
 LOG="data/server.log"

@@ -86,21 +86,21 @@ curl -H "Authorization: Bearer bp_YOUR_TOKEN" \
     </tbody>
   </table>
 
-  <h5>Book Store (Z-Library &amp; Anna's Archive)</h5>
+  <h5>Book Store (Z-Library &amp; LibGen)</h5>
   <table>
     <thead><tr><th>Method</th><th>Path</th><th>Purpose</th></tr></thead>
     <tbody>
-      <tr><td><code>GET</code></td><td><code>/api/zlib/search?q=&page=&ext=</code></td><td>search Z-Library (pool accounts, configured server-wide); optional <code>ext</code> format filter; returns <code>{results, page, total_pages, has_more}</code></td></tr>
-      <tr><td><code>GET</code></td><td><code>/api/zlib/limits</code></td><td>daily quota state (aggregate: <code>{total_remaining, total_allowed, accounts:[…]}</code> when a pool exists)</td></tr>
-      <tr><td><code>POST</code></td><td><code>/api/zlib/queue</code></td><td><code>{id, name, authors, cover, extension, size}</code> — queue a download (fields from search results)</td></tr>
-      <tr><td><code>GET</code></td><td><code>/api/zlib/queue</code></td><td>queue + job statuses</td></tr>
-      <tr><td><code>DELETE</code></td><td><code>/api/zlib/queue/{job_id}</code></td><td>cancel/remove a job</td></tr>
-      <tr><td><code>POST</code></td><td><code>/api/zlib/queue/{job_id}/retry</code></td><td>retry a failed job</td></tr>
-      <tr><td><code>GET</code></td><td><code>/api/annas/search?q=&page=&ext=</code></td><td>search Anna's Archive (50 results per page; optional <code>ext</code> filter, enforced client-side; same response shape)</td></tr>
-      <tr><td><code>POST</code></td><td><code>/api/annas/queue</code></td><td>queue an Anna's Archive download (same body shape)</td></tr>
-      <tr><td><code>GET</code></td><td><code>/api/annas/queue</code></td><td>queue + statuses</td></tr>
-      <tr><td><code>DELETE</code></td><td><code>/api/annas/queue/{job_id}</code></td><td>cancel/remove</td></tr>
-      <tr><td><code>POST</code></td><td><code>/api/annas/queue/{job_id}/retry</code></td><td>retry a failed job</td></tr>
+      <tr><td><code>GET</code></td><td><code>/api/sources</code></td><td>list registered book sources and status</td></tr>
+      <tr><td><code>GET</code></td><td><code>/api/sources/search?q=&page=&ext=&lang=</code></td><td>search all enabled sources in parallel (merged &amp; deduplicated, partial-failure tolerant)</td></tr>
+      <tr><td><code>GET</code></td><td><code>/api/sources/{source}/search?q=&page=&ext=&lang=</code></td><td>search a specific source (<code>zlibrary</code> / <code>libgen</code>) with native pagination</td></tr>
+      <tr><td><code>POST</code></td><td><code>/api/sources/{source}/queue</code></td><td><code>{id, name, authors, cover, extension, size, isbn?, year?, language?, publisher?, description?}</code> — queue a download</td></tr>
+      <tr><td><code>GET</code></td><td><code>/api/sources/queue</code></td><td>queue + job statuses (with cross-source <code>in_library</code> via MD5/zlib_id)</td></tr>
+      <tr><td><code>DELETE</code></td><td><code>/api/sources/queue/{job_id}</code></td><td>cancel/remove a job</td></tr>
+      <tr><td><code>POST</code></td><td><code>/api/sources/queue/{job_id}/retry</code></td><td>retry a failed job</td></tr>
+      <tr><td><code>GET</code></td><td><code>/api/zlib/search?q=&page=&ext=&lang=</code></td><td>backwards-compatible Z-Library search</td></tr>
+      <tr><td><code>GET</code></td><td><code>/api/zlib/limits</code></td><td>daily Z-Library quota state (aggregate: <code>{total_remaining, total_allowed, accounts:[…]}</code>)</td></tr>
+      <tr><td><code>POST/GET/DELETE</code></td><td><code>/api/zlib/queue</code></td><td>backwards-compatible Z-Library queue endpoints</td></tr>
+      <tr><td><code>POST</code></td><td><code>/api/zlib/queue/{job_id}/retry</code></td><td>backwards-compatible retry endpoint for failed jobs</td></tr>
     </tbody>
   </table>
   <p class="result-sub">All users share the Z-Library account pool and its daily quota —
@@ -140,6 +140,7 @@ curl -H "Authorization: Bearer bp_YOUR_TOKEN" \
       <tr><td><code>POST</code></td><td><code>/api/admin/users/{uid}/set-role</code></td><td><code>{role}</code> — last active admin is protected (409)</td></tr>
       <tr><td><code>POST</code></td><td><code>/api/admin/users/{uid}/reset-password</code></td><td><code>{password}</code></td></tr>
       <tr><td><code>GET</code> / <code>PUT</code></td><td><code>/api/admin/settings</code></td><td>server settings (<code>{values: {key: value}}</code>); secrets are masked on read</td></tr>
+      <tr><td><code>POST</code></td><td><code>/api/admin/sources/libgen/test</code></td><td>probe configured (or override <code>{mirrors}</code>) LibGen mirrors for health and latency</td></tr>
       <tr><td><code>GET</code> / <code>POST</code></td><td><code>/api/admin/zlib/accounts</code></td><td>list / add pool accounts (<code>{label, email, password, domain}</code>; added accounts are logged in once immediately)</td></tr>
       <tr><td><code>PATCH</code> / <code>DELETE</code></td><td><code>/api/admin/zlib/accounts/{id}</code></td><td>edit label/email/password/domain/enabled, or remove (session dir deleted)</td></tr>
       <tr><td><code>POST</code></td><td><code>/api/admin/zlib/accounts/{id}/verify</code></td><td>one-time login + quota probe (health report)</td></tr>
@@ -224,7 +225,7 @@ curl -H "Authorization: Bearer bp_YOUR_TOKEN" -H "Content-Type: application/json
       <tr><td><code>delete_collection</code></td><td><code>collection_id</code></td><td>delete one of your collections</td></tr>
       <tr><td><code>add_to_collection</code></td><td><code>collection_id, book_ids</code></td><td>add books to an existing collection</td></tr>
       <tr><td><code>remove_from_collection</code></td><td><code>collection_id, book_ids</code></td><td>remove books from an editable collection</td></tr>
-      <tr><td><code>search_store</code></td><td><code>query, source?, ext?</code></td><td>search Z-Library or Anna's Archive (<code>"zlibrary"</code>/<code>"annas"</code>, default: whichever is configured)</td></tr>
+      <tr><td><code>search_store</code></td><td><code>query, source?, ext?, lang?</code></td><td>search Z-Library, LibGen, or all enabled sources (<code>"zlibrary"</code>/<code>"libgen"</code>/<code>"all"</code>, default: whichever is configured)</td></tr>
       <tr><td><code>queue_book</code></td><td><code>source, id, name?, …</code></td><td>queue a store result for download (fields come from <code>search_store</code> rows)</td></tr>
       <tr><td><code>list_queue</code></td><td>—</td><td>your download jobs with statuses</td></tr>
       <tr><td><code>retry_queue_job</code></td><td><code>job_id</code></td><td>retry a failed download job</td></tr>
@@ -412,7 +413,7 @@ docker compose up -d
   <code>BOOKPLATE_ADMIN_PASS</code>, or one is <strong>generated</strong> and printed once
   to the container log and saved to <code>data/initial_admin_password</code> — read it,
   sign in, then delete the file. After first login, configure everything in the UI under
-  <em>Admin → Settings</em> (Z-Library, Anna's Archive, AI, SMTP, registration) — values
+  <em>Admin → Settings</em> (Z-Library, LibGen, AI, SMTP, registration) — values
   live in the database; no provider env vars, no restarts.</p>
 
   <h4>Environment variables (all optional)</h4>
@@ -476,11 +477,10 @@ docker compose up -d
     remembers the winner <em>for that account</em>. Transient failures still retry via the
     3-attempt / 5-30 min backoff ladder; when every account is exhausted the pool cools down
     until the daily reset instead of hammering the mirrors.</li>
-    <li><strong>Anna's Archive</strong> — member secret key + mirror. Downloads work with
-    or without a membership (members get the fast API path; free accounts automatically
-    use the slow partner servers, waitlists included). If search starts failing with a bot
-    check, open the mirror once in a normal browser <em>on the server's network</em> — the
-    DDoS-Guard clearance is per-IP.</li>
+    <li><strong>LibGen (Library Genesis)</strong> — enabled by default with no account or
+    daily quota required. Configure comma-separated mirror URLs and use <em>Test mirrors</em>
+    to verify connectivity and latency; Bookplate automatically fails over across healthy
+    mirrors during search and downloads.</li>
     <li><strong>AI assist</strong> — enable, then set an API key for any OpenAI-compatible
     endpoint. Defaults expect z.ai: base URL
     <code>https://api.z.ai/api/paas/v4</code>, model <code>glm-4.6</code>. A wrong base
@@ -544,10 +544,11 @@ docker compose up -d
   in-app reader (<code>?reader=1</code>), so first pages appear faster — the original file
   is never modified and downloads/Kindle sends always use it.</p>
 
-  <h4>Anna's Archive search suddenly fails</h4>
-  <p>Usually the DDoS-Guard bot check: decisions are per-IP, so if your server's IP is
-  flagged, complete the checkbox once in a normal browser on the same network. Mirrors
-  also rotate — if the default dies, set a current mirror in <em>Admin → App settings</em>.</p>
+  <h4>LibGen search fails or mirrors time out</h4>
+  <p>LibGen mirrors occasionally hit database connection limits or rotate domains. Open
+  <em>Admin → App settings → LibGen</em> and click <strong>Test mirrors</strong> to see
+  which mirrors are healthy and adjust the comma-separated mirror list if needed;
+  Bookplate fails over automatically across configured mirrors.</p>
 
   <h4>“AI endpoint returned junk {404_NOT_FOUND}”</h4>
   <p>The AI base URL is wrong (every request 404s, which looks like a model problem).

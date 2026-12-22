@@ -250,6 +250,10 @@ class McpTests(unittest.TestCase):
                         "queue_book", {"source": "unknown", "id": "123"}
                     )
                     self.assertTrue(bad_q.isError)
+                    retired_q = await s.call_tool(
+                        "queue_book", {"source": "annas", "id": "0" * 32}
+                    )
+                    self.assertTrue(retired_q.isError)
         asyncio.run(run())
 
     def test_upload_replace_cover_and_trash_lifecycle(self):
@@ -893,6 +897,7 @@ class McpTests(unittest.TestCase):
                     )
                     self.assertEqual(c_with_books["book_count"], 1)
                     self.assertTrue((await s.call_tool("search_store", {"query": "test", "source": "bogus"})).isError)
+                    self.assertTrue((await s.call_tool("search_store", {"query": "test", "source": "annas"})).isError)
                     self.assertTrue((await s.call_tool("search_store", {"query": "test", "ext": "exe"})).isError)
 
                     tags = _tool_payload(await s.call_tool("list_tags", {}))

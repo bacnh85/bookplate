@@ -144,7 +144,7 @@ class CollectionTests(unittest.TestCase):
         u = admin()
         src = main.me(u)["sources"]
         self.assertEqual(src["zlib"], False)
-        self.assertEqual(src["annas"], False)
+        self.assertEqual(src["libgen"], True)
         # pool: a configured enabled account (seeded from the legacy settings keys)
         settings.set("zlib.email", "a@b.c")
         settings.set("zlib.password", "pw")
@@ -154,8 +154,10 @@ class CollectionTests(unittest.TestCase):
         with db.conn() as con:  # disabled account = not configured
             con.execute("UPDATE zlib_accounts SET enabled=0")
         self.assertEqual(main.me(u)["sources"]["zlib"], False)
-        settings.set("annas.secret_key", "k")
-        self.assertEqual(main.me(u)["sources"]["annas"], True)
+        settings.set("libgen.enabled", "0")
+        self.assertEqual(main.me(u)["sources"]["libgen"], False)
+        settings.set("libgen.enabled", "1")
+        self.assertEqual(main.me(u)["sources"]["libgen"], True)
 
     def test_remove_book_drops_memberships(self):
         # two owners: removing the book from one shelf must not leave stale

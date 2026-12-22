@@ -259,9 +259,36 @@ class ExtsTests(unittest.TestCase):
         for ext in ("djvu", "cbr", "docx", "txt", "rtf", "lit", "zip"):
             self.assertNotIn(ext, metadata.EXTS)
 
-    def test_annas_whitelist_matches(self):
-        from app import annas_client
-        self.assertEqual(annas_client._GOOD_FILE_EXTS, metadata.EXTS)
+    def test_libgen_uses_metadata_exts(self):
+        import asyncio
+        from unittest import mock
+        import httpx
+        from app.sources.libgen import LibGenSource
+
+        sample_html = """
+        <table id="tablelibgen">
+          <thead><tr><th>Title</th><th>Author(s)</th><th>Ext.</th><th>Mirrors</th></tr></thead>
+          <tbody>
+            <tr><td><a href="edition.php?id=1">Good Book</a></td><td>A</td><td>epub</td>
+                <td><a href="ads.php?md5=0123456789abcdef0123456789abcdef">[1]</a></td></tr>
+            <tr><td><a href="edition.php?id=2">Bad Format</a></td><td>B</td><td>djvu</td>
+                <td><a href="ads.php?md5=fedcba9876543210fedcba9876543210">[1]</a></td></tr>
+            <tr><td><a href="edition.php?id=3">Good PDF</a></td><td>C</td><td>pdf</td>
+                <td><a href="ads.php?md5=11111111111111111111111111111111">[1]</a></td></tr>
+          </tbody>
+        </table>
+        """
+        src = LibGenSource()
+
+        async def fake_get(mirror, path, timeout=20.0):
+            return httpx.Response(200, text=sample_html, headers={"content-type": "text/html"})
+
+        with mock.patch("app.sources.libgen.settings.get", side_effect=lambda k, d="": "1" if k == "libgen.enabled" else d), \
+             mock.patch.object(src, "_get_mirror_page", fake_get):
+            res = asyncio.run(src.search_page("book"))
+        exts = {r["extension"] for r in res["results"]}
+        self.assertEqual(exts, {"epub", "pdf"})
+        self.assertNotIn("djvu", exts)
 
 
 if __name__ == "__main__":

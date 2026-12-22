@@ -33,7 +33,7 @@ const globals = {
   esc: null, aiActionCard: null,
   document: { createElement: (t) => new El(t), createDocumentFragment: () => new El("#frag") },
   $: () => new El("#err"),
-  SOURCES: { zlib: { queue: "/api/zlib/queue" }, annas: { queue: "/api/annas/queue" } },
+  SOURCES: { zlib: { queue: "/api/sources/zlibrary/queue" }, libgen: { queue: "/api/sources/libgen/queue" } },
   api,
   refreshQueue: () => {}, loadCollections: () => {},
 };
@@ -60,13 +60,32 @@ script = [{ ok: { status: "failed", id: 9, error: "quota exhausted" } },
   check("failed job was retried once", calls.some((c) => c.path.endsWith("/retry")));
 }
 
-// 2. queue POST resolves failed → retry requeues: success state, retry called
+// 2. queue POST resolves failed → retry requeues: success state, retry called, enriched metadata forwarded
 script = [{ ok: { status: "failed", id: 9, error: "x" } }, { ok: { status: "queued", id: 9 } }];
 {
-  const { apply, main } = card({ type: "queue", source: "annas", id: "md5", name: "B" });
+  const { apply, main } = card({
+    type: "queue", source: "libgen", id: "md5", name: "B",
+    isbn: "9780441172719", year: "1965", language: "English",
+    publisher: "Ace", description: "Classic",
+  });
   await apply.onclick();
   check("retry-then-queued shows Queued ✓", main.innerHTML.includes("Queued ✓"));
-  check("annas card hits the annas queue", calls[0].path === "/api/annas/queue");
+  check("libgen card hits the libgen queue", calls[0].path === "/api/sources/libgen/queue");
+  check("enriched metadata forwarded in queue POST",
+    calls[0].json?.isbn === "9780441172719"
+    && calls[0].json?.year === "1965"
+    && calls[0].json?.language === "English"
+    && calls[0].json?.publisher === "Ace"
+    && calls[0].json?.description === "Classic");
+}
+
+// 2b. future/unlisted source falls back to generic /api/sources/<source>/queue route
+script = [{ ok: { status: "queued", id: 10 } }];
+{
+  const { apply, main } = card({ type: "queue", source: "custom", id: "abc", name: "Custom Book" });
+  await apply.onclick();
+  check("custom source uses generic queue endpoint", calls[0].path === "/api/sources/custom/queue");
+  check("custom source queued state", main.innerHTML.includes("Queued ✓"));
 }
 
 // 3. collection_create 409 (name exists) → resolve existing id, add books, complete

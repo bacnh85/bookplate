@@ -27,11 +27,11 @@ assert.ok(readerJs.includes('e.key === "Escape"'), "Escape must close reader pop
 assert.ok(readerJs.includes("firstInSection"), "search must label first hit per section");
 assert.ok(readerJs.includes("sel.value = tocItem.href") || readerJs.includes("if (!sel.hidden"), "relocate must sync TOC dropdown");
 
-// 2. App status/rating, Anna's queue paint, series state, refreshMe, Saved indicator, offline toggle, dialogs, localStorage
+// 2. App status/rating, store queue paint, series state, refreshMe, Saved indicator, offline toggle, dialogs, localStorage
 assert.ok(!appJs.includes("{ status: null, rating: null }"), "clearing status must not wipe rating");
 assert.ok(appJs.includes("Number.isFinite(parsed)") && appJs.includes("Math.round(parsed * 2) !== parsed * 2"),
   "rateBook must validate 0.5-step ratings");
-assert.ok(!appJs.includes('rowSource(r) === "annas" ? null :'), "paintStoreRow must not skip Anna's jobs");
+assert.ok(!appJs.includes('rowSource(r) === "libgen" ? null :'), "paintStoreRow must not skip LibGen jobs");
 assert.ok(appJs.includes("refreshMe()"), "devices/settings changes should call refreshMe()");
 assert.ok(appJs.includes('"Saved ✓"'), "settings save should give visual confirmation");
 assert.ok(appJs.includes("Save for offline") && appJs.includes("Remove offline copy"), "bookMenuItems must expose offline toggle");

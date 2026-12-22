@@ -60,7 +60,7 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(settings.get("zlib.email", "dft"), "dft")
 
     def test_default_when_missing(self):
-        self.assertEqual(settings.get("annas.base_url", "dft"), "dft")
+        self.assertEqual(settings.get("libgen.mirrors", "dft"), "dft")
 
     def test_registration_default_approval(self):
         self.assertEqual(settings.get("registration", "approval"), "approval")
@@ -370,11 +370,11 @@ class SeedLegacyEnvTests(unittest.TestCase):
 
     def test_seeds_never_configured_keys_from_legacy_env(self):
         with mock.patch.dict(os.environ, {"ZLIB_EMAIL": "env@x",
-                                          "ANNAS_ARCHIVE_SECRET_KEY": "k5"}):
+                                          "ZAI_API_KEY": "k5"}):
             with db.conn() as con:
                 settings.seed_legacy_env(con)
         self.assertEqual(settings.get("zlib.email"), "env@x")
-        self.assertEqual(settings.get("annas.secret_key"), "k5")
+        self.assertEqual(settings.get("ai.api_key"), "k5")
 
     def test_never_overwrites_existing_values(self):
         settings.set("zlib.email", "db@x")
@@ -391,6 +391,22 @@ class SeedLegacyEnvTests(unittest.TestCase):
             with db.conn() as con:
                 settings.seed_legacy_env(con)   # a later boot must not resurrect env
         self.assertEqual(settings.get("zlib.email", ""), "")
+
+    def test_libgen_settings_validation(self):
+        from fastapi import HTTPException
+        admin = {"id": 1, "username": "root", "role": "admin"}
+        main.admin_put_settings(
+            main.SettingsReq(values={"libgen.enabled": "0", "libgen.mirrors": "https://libgen.li, https://libgen.vg"}),
+            admin=admin,
+        )
+        self.assertEqual(settings.get("libgen.enabled"), "0")
+        self.assertEqual(settings.get("libgen.mirrors"), "https://libgen.li, https://libgen.vg")
+        with self.assertRaises(HTTPException) as cm:
+            main.admin_put_settings(main.SettingsReq(values={"libgen.enabled": "maybe"}), admin=admin)
+        self.assertEqual(cm.exception.status_code, 400)
+        with self.assertRaises(HTTPException) as cm:
+            main.admin_put_settings(main.SettingsReq(values={"libgen.mirrors": "ftp://bad.mirror"}), admin=admin)
+        self.assertEqual(cm.exception.status_code, 400)
 
 
 class BasicAuthTests(unittest.TestCase):

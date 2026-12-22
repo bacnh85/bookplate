@@ -25,7 +25,8 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 
 from . import ai, broadcast, db, epub_tools, ingest_watch, metadata, oidc, opds, services, settings
-from .annas_client import AnnasConfigError, AnnasUnavailable, annas
+from .sources import SourceConfigError, SourceUnavailable, libgen_source, registry, zlib_source
+from .sources.libgen import DEFAULT_MIRRORS as LIBGEN_DEFAULT_MIRRORS, validate_mirror_urls
 from .auth import (
     AdminDep,
     UserDep,
@@ -457,10 +458,11 @@ def me(user=UserDep):
             "smtp_ready": smtp_ready(),
             "kindle": bool(smtp_ready() and devices), "devices": devices,
             "sources": {"zlib": zlib_accounts.configured(),
-                        "annas": bool(settings.get("annas.secret_key")),
+                        "libgen": libgen_source.enabled,
                         "zlib_domain": settings.get("zlib.domain"),
-                        "annas_base": settings.get("annas.base_url"),
-                        "ai": ai.ai_enabled()}}
+                        "libgen_mirrors": libgen_source.mirrors(),
+                        "ai": ai.ai_enabled(),
+                        "items": registry.describe()}}
 
 
 class EmailReq(BaseModel):
@@ -1146,10 +1148,24 @@ async def _ingest(tmp: Path, orig_name: str, source: str, user_id: int,
             meta["categories"] = str(fallback["categories"]).split("-")[-1].strip()
         if not meta["description"] and fallback.get("description"):
             meta["description"] = str(fallback["description"])
+        if not meta["isbn"] and fallback.get("isbn"):
+            meta["isbn"] = str(fallback["isbn"]).strip()[:32]
+        if not meta["language"] and fallback.get("language"):
+            meta["language"] = str(fallback["language"]).strip()[:64]
+        if not meta["year"] and fallback.get("year"):
+            ym = re.search(r"\b(1[5-9]\d{2}|20\d{2})\b", str(fallback["year"]))
+            if ym:
+                meta["year"] = int(ym.group(1))
         if not meta["cover"] and fallback.get("cover"):
-            img = await _fetch_bytes(fallback["cover"])
-            if img and (img_ext := metadata._image_kind(img)):
-                meta["cover"], meta["cover_ext"] = img, img_ext
+            fb_cover = str(fallback["cover"])
+            if libgen_source.is_mirror_url(fb_cover):
+                fetched = await libgen_source.fetch_cover(fb_cover, prefer_full=True)
+                if fetched:
+                    meta["cover"], meta["cover_ext"] = fetched
+            else:
+                img = await _fetch_bytes(fb_cover)
+                if img and (img_ext := metadata._image_kind(img)):
+                    meta["cover"], meta["cover_ext"] = img, img_ext
     if not meta["cover"]:  # guaranteed thumbnail: deterministic generated cover
         meta["cover"] = metadata.generated_cover(meta["title"], meta["authors"], sha)
         meta["cover_ext"] = "svg"
@@ -1927,16 +1943,138 @@ def send_to_kindle(book_id: int, req: KindleSendReq, user=UserDep):
     return {"ok": True}
 
 
-# ---------- z-library (env-gated) ----------
+# ---------- book store sources (Z-Library, LibGen, pluggable registry) ----------
+
+def _mark_shelf_rows(user_id: int, results: list[dict]) -> list[dict]:
+    """Cross-check visible library books by zlib_id OR lowercase md5 so results
+    already on the user's shelf from any source show 'On shelf ✓'."""
+    if not results:
+        return results
+    raw_ids = list({str(r.get("id") or "").strip() for r in results if str(r.get("id") or "").strip()})
+    if not raw_ids:
+        return results
+    lower_md5s = [i.lower() for i in raw_ids if re.fullmatch(r"[a-fA-F0-9]{32}", i)]
+    params: dict = {"uid": user_id}
+    clauses = []
+    id_ph = []
+    for idx, rid in enumerate(raw_ids):
+        k = f"id_{idx}"
+        params[k] = rid
+        id_ph.append(f":{k}")
+    clauses.append(f"b.zlib_id IN ({', '.join(id_ph)})")
+    if lower_md5s:
+        m_ph = []
+        for idx, m in enumerate(lower_md5s):
+            k = f"m_{idx}"
+            params[k] = m
+            m_ph.append(f":{k}")
+        clauses.append(f"(b.md5 IS NOT NULL AND b.md5 != '' AND b.md5 IN ({', '.join(m_ph)}))")
+    by_zid: dict[str, int] = {}
+    by_md5: dict[str, int] = {}
+    with db.conn() as con:
+        rows = con.execute(
+            f"""SELECT b.id, b.zlib_id, b.md5 FROM books b
+               WHERE b.id IN ({services.visible_book_ids_sql(':uid')})
+                 AND ({' OR '.join(clauses)})""",
+            params,
+        ).fetchall()
+    for row in rows:
+        if row["zlib_id"]:
+            by_zid.setdefault(str(row["zlib_id"]), row["id"])
+        if row["md5"]:
+            by_md5.setdefault(str(row["md5"]).lower(), row["id"])
+    for r in results:
+        rid = str(r.get("id") or "").strip()
+        bid = by_zid.get(rid) or by_md5.get(rid.lower())
+        if bid is not None:
+            r["in_library"] = True
+            r["book_id"] = bid
+    return results
+
+
+@app.get("/api/sources")
+def list_sources(user=UserDep):
+    return {"sources": registry.describe(), "default": registry.default_id()}
+
+
+@app.get("/api/sources/search")
+async def sources_search_all(q: str, page: int = 1, ext: str = "", lang: str = "", user=UserDep):
+    eff_ext = _check_queue_ext(ext)
+    try:
+        j = await registry.search_all(q, count=25, page=page, ext=eff_ext, lang=lang.strip())
+    except SourceConfigError as e:
+        raise HTTPException(400, str(e))
+    except SourceUnavailable as e:
+        raise HTTPException(503, str(e))
+    j["results"] = _mark_shelf_rows(user["id"], j["results"])
+    return j
+
+
+@app.get("/api/sources/queue")
+def sources_queue_list(user=UserDep):
+    return zlib_queue(user=user)
+
+
+@app.delete("/api/sources/queue/{job_id}")
+def sources_queue_remove(job_id: int, user=UserDep):
+    return zlib_queue_remove(job_id, user=user)
+
+
+@app.post("/api/sources/queue/{job_id}/retry")
+def sources_queue_retry(job_id: int, user=UserDep):
+    return zlib_queue_retry(job_id, user=user)
+
+
+@app.get("/api/sources/libgen/cover")
+async def libgen_cover_proxy(url: str, user=UserDep):
+    """Proxy LibGen cover images with the required Referer header (LibGen serves
+    HTTP 200 Content-Length: 0 to hotlinked browser requests). Host-restricted to
+    configured/default LibGen mirrors."""
+    fetched = await libgen_source.fetch_cover(url)
+    if not fetched:
+        raise HTTPException(404, "cover not available")
+    data, ext = fetched
+    mime_map = {"jpg": "image/jpeg", "jpeg": "image/jpeg", "png": "image/png",
+                "webp": "image/webp", "gif": "image/gif"}
+    return Response(
+        data,
+        media_type=mime_map.get(ext.lower(), "image/jpeg"),
+        headers={
+            "Cache-Control": "private, max-age=86400",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
+@app.get("/api/sources/{source_id}/search")
+async def source_search(source_id: str, q: str, page: int = 1, ext: str = "", lang: str = "", user=UserDep):
+    adapter = registry.get(source_id)
+    if adapter is None:
+        raise HTTPException(404, f"unknown source '{source_id}'")
+    eff_ext = _check_queue_ext(ext)
+    count = 50 if adapter.id == "libgen" else 20
+    try:
+        j = await adapter.search_page(q, count=count, page=page, ext=eff_ext, lang=lang.strip())
+    except SourceConfigError as e:
+        raise HTTPException(400, str(e))
+    except SourceUnavailable as e:
+        raise HTTPException(503, str(e))
+    j["results"] = _mark_shelf_rows(user["id"], j["results"])
+    return j
+
 
 @app.get("/api/zlib/search")
-async def zlib_search(q: str, page: int = 1, ext: str = "", user=UserDep):
+async def zlib_search(q: str, page: int = 1, ext: str = "", lang: str = "", user=UserDep):
     try:
-        j = await _account_search_page(q, page=page,
-                                       ext=_check_queue_ext(ext))
-    except ZlibUnavailable as e:
+        j = await zlib_source.search_page(
+            q, count=20, page=page, ext=_check_queue_ext(ext), lang=lang.strip()
+        )
+    except SourceConfigError as e:
+        raise HTTPException(400, str(e))
+    except (ZlibUnavailable, SourceUnavailable) as e:
         raise HTTPException(503, str(e))
-    return {**j, "has_more": j["page"] < (j["total_pages"] or 1)}
+    j["results"] = _mark_shelf_rows(user["id"], j["results"])
+    return j
 
 
 @app.get("/api/zlib/limits")
@@ -1974,6 +2112,14 @@ class ZlibQueueReq(BaseModel):
     cover: str = ""
     extension: str = ""
     size: str = ""
+    isbn: str = ""
+    year: str = ""
+    language: str = ""
+    publisher: str = ""
+    description: str = ""
+
+
+QueueReq = ZlibQueueReq
 
 
 def _check_queue_ext(ext: str) -> str:
@@ -1986,22 +2132,60 @@ def _check_queue_ext(ext: str) -> str:
     return ext
 
 
-@app.post("/api/zlib/queue")
-def zlib_enqueue(req: ZlibQueueReq, user=UserDep):
-    bid = (req.id or "").strip()
-    if not bid or bid.startswith("-") or re.search(r"[\s\x00-\x1f]", bid):
-        raise HTTPException(400, "invalid z-lib book id")
+def _pack_job_meta(req: ZlibQueueReq) -> str:
+    extra = {}
+    for k in ("isbn", "year", "language", "publisher", "description"):
+        val = (getattr(req, k, "") or "").strip()
+        if val:
+            extra[k] = val[:1000 if k == "description" else 200]
+    return json.dumps(extra) if extra else ""
+
+
+def _enqueue_for_source(source_id: str, req: ZlibQueueReq, user) -> dict:
+    adapter = registry.get(source_id)
+    if adapter is None:
+        raise HTTPException(404, f"unknown source '{source_id}'")
+    try:
+        bid = adapter.validate_id(req.id)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
     ext = _check_queue_ext(req.extension)
+    meta_json = _pack_job_meta(req)
     with db.conn() as con:
         con.execute(
             """INSERT OR IGNORE INTO download_jobs
-               (user_id, zlib_id, title, authors, cover_url, ext, size_text)
-               VALUES(?,?,?,?,?,?,?)""",
+               (user_id, zlib_id, title, authors, cover_url, ext, size_text, source, meta_json)
+               VALUES(?,?,?,?,?,?,?,?,?)""",
             (user["id"], bid, req.name, req.authors, req.cover,
-             ext, req.size))
+             ext, req.size, adapter.id, meta_json))
         row = con.execute("SELECT * FROM download_jobs WHERE user_id=? AND zlib_id=?",
                           (user["id"], bid)).fetchone()
+        if (
+            row
+            and row["status"] not in ("downloading", "processing")
+            and (row["source"] != adapter.id or registry.get(row["source"]) is None)
+        ):
+            con.execute(
+                """UPDATE download_jobs
+                   SET source=?, title=?, authors=?, cover_url=?, ext=?, size_text=?, meta_json=?,
+                       status='queued', error='', attempts=0, bytes_done=NULL, bytes_total=NULL,
+                       next_attempt_at=NULL, updated_at=?
+                   WHERE id=?""",
+                (adapter.id, req.name, req.authors, req.cover, ext, req.size, meta_json,
+                 _now_str(), row["id"]),
+            )
+            row = con.execute("SELECT * FROM download_jobs WHERE id=?", (row["id"],)).fetchone()
     return dict(row)
+
+
+@app.post("/api/sources/{source_id}/queue")
+def source_enqueue(source_id: str, req: ZlibQueueReq, user=UserDep):
+    return _enqueue_for_source(source_id, req, user)
+
+
+@app.post("/api/zlib/queue")
+def zlib_enqueue(req: ZlibQueueReq, user=UserDep):
+    return _enqueue_for_source("zlibrary", req, user)
 
 
 @app.get("/api/zlib/queue")
@@ -2010,17 +2194,23 @@ def zlib_queue(user=UserDep):
     # dialog open — calling the zlib CLI on every 3s poll would spawn a process
     # per poll.
     # in_library/book_id: did this store item already land on the user's shelf?
-    # (books.zlib_id is stamped at ingest) — the store UI marks those rows.
+    # Cross-check both books.zlib_id and books.md5.
     with db.conn() as con:
         jobs = [dict(r) for r in con.execute(
-            """SELECT j.*, b.id AS book_id,
-                      CASE WHEN b.id IS NOT NULL THEN 1 ELSE 0 END AS in_library
+            """SELECT j.*,
+                      (SELECT b.id FROM books b
+                       WHERE (
+                           b.zlib_id = j.zlib_id
+                           OR (b.md5 IS NOT NULL AND b.md5 != '' AND b.md5 = LOWER(j.zlib_id))
+                       )
+                       AND EXISTS (SELECT 1 FROM user_books ub
+                                   WHERE ub.user_id = j.user_id AND ub.book_id = b.id AND ub.deleted_at IS NULL)
+                       LIMIT 1) AS book_id
                FROM download_jobs j
-               LEFT JOIN books b ON b.zlib_id = j.zlib_id
-                    AND EXISTS (SELECT 1 FROM user_books ub
-                                WHERE ub.user_id = j.user_id AND ub.book_id = b.id AND ub.deleted_at IS NULL)
                WHERE j.user_id=? ORDER BY j.id DESC LIMIT 200""",
             (user["id"],))]
+    for j in jobs:
+        j["in_library"] = 1 if j.get("book_id") is not None else 0
     return {"jobs": jobs}
 
 
@@ -2041,7 +2231,6 @@ def zlib_queue_remove(job_id: int, user=UserDep):
 
 
 @app.post("/api/zlib/queue/{job_id}/retry")
-@app.post("/api/annas/queue/{job_id}/retry")  # retry is source-agnostic; alias for symmetry
 def zlib_queue_retry(job_id: int, user=UserDep):
     with db.conn() as con:
         row = con.execute("SELECT status FROM download_jobs WHERE id=? AND user_id=?",
@@ -2054,50 +2243,6 @@ def zlib_queue_retry(job_id: int, user=UserDep):
                     "bytes_done=NULL, bytes_total=NULL, next_attempt_at=NULL, updated_at=? "
                     "WHERE id=?", (_now_str(), job_id))
     return {"ok": True}
-
-
-# ---------- anna's archive (env-gated, member secret key) ----------
-
-@app.get("/api/annas/search")
-async def annas_search(q: str, page: int = 1, ext: str = "", user=UserDep):
-    try:
-        # 50 = the natural AA page size; slicing it to 20 would hide 30 rows/page
-        j = await annas.search_page(q, count=50, page=page,
-                                    ext=_check_queue_ext(ext))
-    except AnnasConfigError as e:
-        raise HTTPException(400, str(e))  # permanent: missing/rejected key
-    except AnnasUnavailable as e:
-        raise HTTPException(503, str(e))
-    return {**j, "has_more": len(j["results"]) >= 50}
-
-
-@app.get("/api/annas/queue")
-def annas_queue_list(user=UserDep):
-    # alias: one shared queue table; clients of either source can list it
-    return zlib_queue(user=user)
-
-
-@app.post("/api/annas/queue")
-def annas_enqueue(req: ZlibQueueReq, user=UserDep):
-    # id is the book's md5 from the search page — validate before it reaches URLs
-    if not re.fullmatch(r"[a-f0-9]{32}", req.id or ""):
-        raise HTTPException(400, "anna's archive md5 required")
-    ext = _check_queue_ext(req.extension)
-    with db.conn() as con:
-        con.execute(
-            """INSERT OR IGNORE INTO download_jobs
-               (user_id, zlib_id, title, authors, cover_url, ext, size_text, source)
-               VALUES(?,?,?,?,?,?,?, 'annas')""",
-            (user["id"], req.id, req.name, req.authors, req.cover,
-             ext, req.size))
-        row = con.execute("SELECT * FROM download_jobs WHERE user_id=? AND zlib_id=?",
-                          (user["id"], req.id)).fetchone()
-    return dict(row)
-
-
-@app.delete("/api/annas/queue/{job_id}")
-def annas_queue_remove(job_id: int, user=UserDep):
-    return zlib_queue_remove(job_id, user=user)
 
 
 # ---------- AI assistant chat ----------
@@ -2173,15 +2318,17 @@ def _library_context(user_id: int) -> str:
 def _build_ai_chat_inputs(req: ChatReq, user_id: int):
     async def search_store(query: str, source: str | None = None,
                            ext: str = "") -> list[dict]:
-        from .zlib_accounts import configured
-        src = source or ("zlibrary" if configured() else "annas")
-        if src == "zlibrary":
-            return (await _account_search_page(query, page=1, ext=ext, count=8))["results"]
-        return await annas.search(query, count=8, ext=ext)
+        src_id = source or registry.default_id()
+        adapter = registry.get(src_id)
+        if adapter is None:
+            raise SourceConfigError(f"unknown source '{src_id}'")
+        return await adapter.search(query, count=8, ext=ext)
 
     def search_notebook(query: str, kind: str = "all") -> dict:
         return notebook_router.search_notebook_for_ai(user_id, query, kind=kind, limit=8)
 
+    src_enum = "|".join(f'"{s}"' for s in registry.ids())
+    src_labels = " / ".join(s.label for s in registry.all())
     system = (
         "You are the librarian of Bookplate, a self-hosted ebook library. Today is "
         f"{datetime.now().strftime('%Y-%m-%d')}. "
@@ -2190,7 +2337,7 @@ def _build_ai_chat_inputs(req: ChatReq, user_id: int):
         "context below — never invent book ids.\n\n"
         + _library_context(user_id)
         + "\n\nTools:\n"
-        "- search_store queries the real download stores (Z-Library / Anna's Archive) "
+        f"- search_store queries the real download stores ({src_labels}) "
         "for books the user could add to their download queue. Use it whenever the user "
         "wants NEW books, not for questions about their shelf.\n"
         "- search_notebook searches the user's personal Notebook (book highlights, notes, "
@@ -2198,8 +2345,8 @@ def _build_ai_chat_inputs(req: ChatReq, user_id: int):
         "learned, or read about a topic.\n"
         "Actions: when the user's request implies concrete actions, END your reply with "
         "a fenced ```actions code block containing a JSON array. Supported types:\n"
-        '- {"type":"queue","source":"zlibrary"|"annas","id":"<store id from search_store>",'
-        '"name":"","authors":"","cover":"","extension":"","size":""} — propose queueing '
+        f'- {{"type":"queue","source":{src_enum},"id":"<store id from search_store>",'
+        '"name":"","authors":"","cover":"","extension":"","size":"","isbn":"","year":"","language":"","publisher":""} — propose queueing '
         "search results (copy fields verbatim from the tool rows; source is REQUIRED "
         "and must be the store you searched — never queue an id without it).\n"
         '- {"type":"collection_create","name":"<new collection>","book_ids":[<shelf ids>]}\n'
@@ -2439,7 +2586,6 @@ async def admin_oidc_test(req: OidcTestReq | None = None, admin=AdminDep):
 
 SECRET_SETTINGS = {
     "zlib.password",
-    "annas.secret_key",
     "ai.api_key",
     "tts.api_key",
     "hardcover.api_key",
@@ -2449,6 +2595,8 @@ SECRET_SETTINGS = {
 
 _SETTING_DEFAULTS = {
     "registration": "approval",
+    "libgen.enabled": "1",
+    "libgen.mirrors": ", ".join(LIBGEN_DEFAULT_MIRRORS),
     "tts.enabled": "0",
     "tts.model": "tts-1",
     "tts.voice": "alloy",
@@ -2489,8 +2637,13 @@ def admin_put_settings(req: SettingsReq, admin=AdminDep):
             raise HTTPException(400, "kindle.smtp_security must be starttls, ssl or none")
         if k == "kindle.smtp_port" and v and not v.isdigit():
             raise HTTPException(400, "kindle.smtp_port must be a number")
-        if k in ("oidc.enabled", "oidc.disable_local_login", "ingest.enabled", "tts.enabled") and v not in ("", "0", "1"):
+        if k in ("oidc.enabled", "oidc.disable_local_login", "ingest.enabled", "tts.enabled", "libgen.enabled") and v not in ("", "0", "1"):
             raise HTTPException(400, f"{k} must be '0' or '1'")
+        if k == "libgen.mirrors" and v.strip():
+            try:
+                validate_mirror_urls(v)
+            except ValueError as e:
+                raise HTTPException(400, str(e))
         if k == "ingest.user_id" and v.strip() and not v.strip().isdigit():
             raise HTTPException(400, "ingest.user_id must be numeric")
         if k == "oidc.provision_mode" and v not in ("", "auto", "approval", "existing_only"):
@@ -2521,6 +2674,8 @@ def admin_put_settings(req: SettingsReq, admin=AdminDep):
         settings.set(k, v)
     if any(k.startswith("oidc.") for k in req.values):
         oidc.clear_cache()
+    if any(k.startswith("libgen.") for k in req.values):
+        libgen_source.clear_cache()
     services.log_audit(admin, "admin.settings.update", detail=", ".join(sorted(req.values)))
     return {"ok": True}
 
@@ -2582,6 +2737,25 @@ async def _account_search_page(q: str, page: int = 1, ext: str = "", count: int 
     ctx = _account_ctx(a)
     async with zlib_accounts.POOL_LOCK:
         return await with_account(ctx, zlib.search_page, q, count=count, page=page, ext=ext)
+
+
+zlib_source.set_search_fn(_account_search_page)
+
+
+class LibgenTestReq(BaseModel):
+    mirrors: str = ""
+
+
+@app.post("/api/admin/sources/libgen/test")
+async def admin_test_libgen_mirrors(req: LibgenTestReq = Body(default=LibgenTestReq()), admin=AdminDep):
+    override: list[str] | None = None
+    if req.mirrors.strip():
+        try:
+            override = validate_mirror_urls(req.mirrors)
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+    results = await libgen_source.test_mirrors(override)
+    return {"results": results}
 
 
 @app.get("/api/admin/zlib/accounts")
@@ -2860,20 +3034,31 @@ class _StopJob(Exception):
 
 async def _run_job(job: dict) -> None:
     jid = job["id"]
+    src_id = (job.get("source") or "zlibrary").strip().lower()
+    adapter = registry.get(src_id)
     try:
-        if job.get("source") == "annas":
-            data, meta = await annas.download(
+        if src_id in ("zlibrary", "zlib"):
+            data, meta = await _zlib_download(job, jid)
+        elif adapter is None:
+            _job_update(
+                jid,
+                status="failed",
+                error=f"source '{src_id}' is no longer available",
+                next_attempt_at=None,
+            )
+            return
+        else:
+            data, meta = await adapter.download(
                 job["zlib_id"],
                 on_progress=_make_progress_cb(jid),
-                expected_size=parse_size(job["size_text"]))
-        else:
-            data, meta = await _zlib_download(job, jid)
-    except (ZlibConfigError, AnnasConfigError) as e:
+                expected_size=parse_size(job["size_text"]),
+            )
+    except (ZlibConfigError, SourceConfigError) as e:
         _job_update(jid, status="failed", error=str(e)[:300], next_attempt_at=None)
         return
     except _StopJob:
         return  # job state (waiting_quota) already recorded by the pool logic
-    except (ZlibUnavailable, AnnasUnavailable) as e:
+    except (ZlibUnavailable, SourceUnavailable) as e:
         _job_backoff(jid, job, e)
         return
     _job_update(jid, status="processing", bytes_done=None, bytes_total=None)
@@ -2886,16 +3071,38 @@ async def _run_job(job: dict) -> None:
                           f"(allowed: {', '.join(sorted(metadata.EXTS))})",
                     next_attempt_at=None)
         return
+    extra_meta: dict = {}
+    if job.get("meta_json"):
+        try:
+            parsed = json.loads(job["meta_json"])
+            if isinstance(parsed, dict):
+                extra_meta = parsed
+        except ValueError:
+            extra_meta = {}
+    fallback = {
+        "name": job["title"],
+        "authors": job["authors"],
+        "cover": job["cover_url"],
+        **extra_meta,
+    }
+    book_src_tag = adapter.book_source_tag if adapter is not None else src_id
     fd, name = tempfile.mkstemp(dir=TMP_DIR, suffix=f".{ext}")
     os.close(fd)  # mkstemp leaks an fd if the int is discarded
     tmp = Path(name)
     try:
         await asyncio.to_thread(tmp.write_bytes, data)
+        if not await asyncio.to_thread(metadata.validate_file_magic, tmp, ext):
+            _job_update(
+                jid,
+                status="failed",
+                error=f"downloaded file does not match expected format '{ext}'",
+                next_attempt_at=None,
+            )
+            return
         await _ingest(tmp, meta["_filename"],
-                      "annas-archive" if job.get("source") == "annas" else "zlibrary",
+                      book_src_tag,
                       job["user_id"],
-                      fallback={"name": job["title"], "authors": job["authors"],
-                                "cover": job["cover_url"]},
+                      fallback=fallback,
                       store_id=str(job["zlib_id"]))
     finally:
         tmp.unlink(missing_ok=True)

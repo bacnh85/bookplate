@@ -109,12 +109,19 @@ class SplitActionsTests(unittest.TestCase):
         self.assertEqual(ai.split_actions("Just prose."), ("Just prose.", []))
 
     def test_array_block(self):
-        text = 'Look:\n```actions\n[{"type":"queue","source":"annas","id":" md5 ","extension":"EPUB"}]\n```'
+        text = (
+            'Look:\n```actions\n[{"type":"queue","source":"libgen","id":" md5 ",'
+            '"extension":"EPUB","isbn":"9780441172719","year":"1965",'
+            '"language":"English","publisher":"Ace","description":"Classic"}]\n```'
+        )
         clean, acts = ai.split_actions(text)
         self.assertEqual(clean, "Look:")
-        self.assertEqual(acts, [{"type": "queue", "source": "annas", "id": "md5",
+        self.assertEqual(acts, [{"type": "queue", "source": "libgen", "id": "md5",
                                  "name": "", "authors": "", "cover": "",
-                                 "extension": "epub", "size": ""}])
+                                 "extension": "epub", "size": "",
+                                 "isbn": "9780441172719", "year": "1965",
+                                 "language": "English", "publisher": "Ace",
+                                 "description": "Classic"}])
 
     def test_object_block_and_last_wins(self):
         text = ('```actions\n[{"type":"queue","id":"a"}]\n```\n'
@@ -342,24 +349,26 @@ class EndpointTests(unittest.TestCase):
 
     def test_sourceless_search_prefers_configured_store(self):
         import unittest.mock as mock
-        # zlib creds unset (even though the CLI binary exists on this machine)
+        # zlib creds and pool accounts unset (even though the CLI binary exists on this machine)
         settings.set("zlib.email", "")
-        settings.set("annas.secret_key", "aa-key")
+        with db.conn() as con:
+            con.execute("DELETE FROM zlib_accounts")
+        settings.set("libgen.enabled", "1")
         self.stub.steps = [{"tool": {"query": "anything"}}]  # model omits source
         calls = []
 
-        async def fake_annas_search(q, count=20, ext=""):
-            calls.append(("annas", q))
+        async def fake_libgen_search(q, count=20, page=1, ext="", lang=""):
+            calls.append(("libgen", q))
             return []
 
-        async def fail_zlib_search(q, count=20, ext=""):
+        async def fail_zlib_search(q, count=20, page=1, ext="", lang=""):
             calls.append(("zlib", q))
             return []
 
-        with mock.patch.object(main.annas, "search", fake_annas_search), \
-             mock.patch.object(main.zlib, "search", fail_zlib_search):
+        with mock.patch.object(main.libgen_source, "search", fake_libgen_search), \
+             mock.patch.object(main.zlib_source, "search", fail_zlib_search):
             self._chat("find anything")
-        self.assertEqual(calls, [("annas", "anything")])
+        self.assertEqual(calls, [("libgen", "anything")])
 
 
 class MetadataEndpointTests(unittest.TestCase):

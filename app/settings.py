@@ -1,6 +1,6 @@
 """App-managed settings (DB) — the DB is the only source, no env fallback.
 
-Secrets (z-lib password, Anna's Archive key, AI api key) sit verbatim in
+Secrets (z-lib password, AI api key) sit verbatim in
 data/ebook.db — the same on-disk trust boundary .env.local had. They must be
 replayable to third-party services, so they are stored as-is and only masked
 in the admin API (main.py SECRET_SETTINGS/_mask).
@@ -14,8 +14,8 @@ KEYS = (
     "zlib.email",
     "zlib.password",
     "zlib.domain",
-    "annas.secret_key",
-    "annas.base_url",
+    "libgen.enabled",
+    "libgen.mirrors",
     "ai.enabled",
     "ai.api_key",
     "ai.base_url",
@@ -57,8 +57,6 @@ LEGACY_ENV = {
     "zlib.email": "ZLIB_EMAIL",
     "zlib.password": "ZLIB_PASSWORD",
     "zlib.domain": "ZLIB_DOMAIN",
-    "annas.secret_key": "ANNAS_ARCHIVE_SECRET_KEY",
-    "annas.base_url": "ANNAS_BASE_URL",
     "ai.enabled": "ZAI_ENABLED",
     "ai.api_key": "ZAI_API_KEY",
     "ai.base_url": "ZAI_BASE_URL",
@@ -69,7 +67,7 @@ LEGACY_ENV = {
 def seed_legacy_env(con) -> None:
     """One-time import for deployments upgrading from the env-fallback era: a set
     legacy env var fills settings keys that have NEVER been configured, so
-    z-lib/AA/AI keep working after the upgrade. Keys with a row (including an
+    z-lib/AI keep working after the upgrade. Keys with a row (including an
     explicit "" from a UI "clear") are left alone; afterwards the DB is the sole
     source and env is never re-read. Runs on db.init()'s connection — WAL allows
     one writer, so a second connection would deadlock against the schema txn."""

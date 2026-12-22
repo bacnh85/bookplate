@@ -1,8 +1,8 @@
 # Bookplate — self-hosted ebook library
 
 Self-hosted multi-user ebook library: upload with auto-metadata, hash dedup,
-in-browser reading, z-library search/download (optional), Anna's Archive
-search/download (optional, member key), user-to-user sharing,
+in-browser reading, z-library search/download (optional), LibGen
+search/download (enabled by default, no account required), user-to-user sharing,
 OPDS for iOS reader apps, AI metadata fallback (optional).
 
 ![Home — library stats and recently added](docs/images/home.png)
@@ -112,15 +112,15 @@ OPDS for iOS reader apps, AI metadata fallback (optional).
 ![Web Reader — shareable quote cards, Book Club highlights, and Obsidian export](docs/images/reader-powerups.png)
 
 **Book Store (integrations)**
-- Source status cards show at a glance whether Z-Library / Anna's Archive are
-  configured (connected account, daily quota) — with setup guidance right on
-  the card when they're not.
+- Source status cards show at a glance whether Z-Library / LibGen are
+  enabled (connected account, daily quota, active LibGen mirrors) — with setup
+  guidance right on the card when they're not.
 - **Z-Library** via the bundled `zlib` CLI: search, results with covers/ratings/
   year/language/file size, and one-click *Get later* into the download queue.
   Auto-login from your account, automatic session renewal, configurable mirror.
-- **Anna's Archive**: search (member key) and downloads that work both for members
-  (fast API path) and free accounts (automatic slow partner-server fallback with
-  waitlist handling).
+- **LibGen (Library Genesis)**: enabled by default with no account or daily quota
+  required; searches books, fiction, and comics with automatic mirror failover,
+  MD5 verification, cover proxying, and a **Test mirrors** probe in Admin settings.
 - **Format filter**: search chips narrow results to one format — epub, pdf,
   mobi, azw, azw3, prc, fb2, cbz — on both sources.
 - **Download queue**: shared, sequential, quota-aware. It respects the Z-Library
@@ -165,8 +165,7 @@ OPDS for iOS reader apps, AI metadata fallback (optional).
 - **Users**: create, approve, enable/disable, set role, reset password.
 - **Settings** (DB-backed, configured entirely in the UI): every user manages their
   own Kindle devices; admins additionally configure Z-Library account + mirror,
-  Anna's Archive
-  key + mirror, AI assist (enable/key/base/model), Send to Kindle SMTP
+  LibGen enabled flag + mirrors (with **Test mirrors**), AI assist (enable/key/base/model), Send to Kindle SMTP
   (host/port/security/credentials, sender address), registration mode. Secrets
   are stored in the database (same on-disk trust boundary the old `.env.local` had)
   and masked in the API.
@@ -235,8 +234,8 @@ container crash-loops.
 ### Configuration
 
 Everything is configured in the app — **no provider env vars, no `.env.local`**.
-After first boot, sign in as the admin and set the Z-Library account, Anna's Archive
-key and AI key under **Admin → Settings**. Values live in `data/ebook.db` (masked in
+After first boot, sign in as the admin and set the Z-Library account and AI key
+(LibGen is enabled by default) under **Admin → Settings**. Values live in `data/ebook.db` (masked in
 reads, never echoed back; the "clear" link empties a field).
 
 The only optional env keys are the admin bootstrap (see below) and the infra-level
@@ -254,7 +253,7 @@ On an **empty** users table the app creates the admin account itself:
 Bootstrap runs only while the users table is empty — it never touches existing
 accounts. Already deployed? Existing users keep working; the column rename
 (`email` → `username`) is automatic and email-shaped usernames keep working.
-Legacy provider env vars (`ZLIB_*`, `ANNAS_*`, `ZAI_*`) are imported into the
+Legacy provider env vars (`ZLIB_*`, `ZAI_*`) are imported into the
 settings table **once** on the first boot after upgrading (only keys never set
 in the UI); after that env is ignored entirely.
 
@@ -318,7 +317,7 @@ this one folder as a volume — nothing else needs copying.
 | `BOOKPLATE_ADMIN_PASS` | Bootstrap admin password — if unset, generated (logged + `data/initial_admin_password`) |
 | `BOOKPLATE_DATA_DIR` | Data directory override (tests, non-default volume mounts) |
 
-Z-Library / Anna's Archive / AI keys are set in **Admin → Settings** after first
+Z-Library / LibGen / AI settings are configured in **Admin → Settings** after first
 login, no restart needed. Z-Library uses the `zlib` CLI (EAPI mobile-app API,
 auto-solves the DiamWall proof-of-work that walls raw HTTP clients); the app
 auto-logins from the configured account and re-logins when a session expires.
@@ -332,32 +331,18 @@ zlib login --eapi --email you@x --password ... --domain https://z-lib.gd
 If the configured mirror dies later, the app re-runs `zlib doctor --eapi`, retries
 login on a different healthy domain, and remembers it in Admin → Settings.
 
-### Anna's Archive (member key + free slow downloads)
+### LibGen (Library Genesis — no account required)
 
-Anna's Archive has one official member API — fast downloads — and no search API:
-search scrapes the site's HTML with your key's session (which also skips the
-DDoS-Guard bot check that anonymous visitors get). Downloads use the guard-exempt
-`/dyn/api/fast_download.json` endpoint.
+Bookplate ships with a pluggable book-source registry (`app/sources/`) supporting
+Z-Library and **LibGen** (`libgen.li`-family mirrors). LibGen requires no account,
+API key, or daily quota and is enabled by default.
 
-Downloads work with OR without a membership:
-
-- **Member account** → instant fast downloads via the official API.
-- **Free account** → the app automatically falls back to AA's free "slow partner
-  servers" (the same ones the website offers). One is usually immediate; others
-  have a waitlist of up to ~10 minutes that the queue waits out for you. No
-  membership needed — no account is even required for this path.
-
-Practical notes:
-
-- The secret key authenticates search; it is stored in **Admin → Settings**, never
-  in git; the derived session
-  cookie is kept in server RAM only.
-- DDoS-Guard decisions are per-IP: if your server's IP is flagged, search (and
-  the slow-download pages) get a bot check the server can't pass. Fix: open the
-  mirror in a normal browser **on the same network** and complete the checkbox
-  once — the clearance is IP-wide; member fast downloads are unaffected by the guard.
-- AA rotates domains; if the default mirror dies, point `ANNAS_BASE_URL` at a
-  current one (mirrors are listed on the AA site/FAQ).
+- Manage **Enabled** and the comma-separated **Mirrors** list in **Admin → Settings → LibGen**.
+- Use **Test mirrors** in Admin → Settings to check reachability and latency.
+- Search automatically queries books, fiction, and comics, filters to Bookplate's
+  supported reader formats, and fails over to the next mirror on timeout/block.
+- Downloads resolve `ads.php` → `get.php` with SSRF-pinned hops, MD5 verification,
+  and cross-source `"On shelf ✓"` detection via `books.md5`.
 
 Add keys via **Admin → Settings** — no restart needed.
 
@@ -371,7 +356,7 @@ Add keys via **Admin → Settings** — no restart needed.
 .venv/bin/python scripts/test_mcp.py      # MCP server round-trip (live local server)
 node scripts/test_ai_ui.mjs               # AI action cards (behavioral, no browser)
 .venv/bin/python scripts/test_zlib.py     # z-lib adapter + EAPI probe (offline)
-.venv/bin/python scripts/test_annas.py    # Anna's Archive adapter (offline)
+.venv/bin/python scripts/test_libgen.py    # LibGen adapter + source registry (offline)
 .venv/bin/python scripts/test_annotations.py  # highlights/notes/bookmarks API (offline)
 .venv/bin/python scripts/test_stats.py    # reading-stats funnel + aggregation (offline)
 .venv/bin/python scripts/test_meta.py     # read status + ratings API (offline)
@@ -397,7 +382,7 @@ so the suite can approve its test users. In both modes registrations land as
 - `app/` — FastAPI: `db.py` (SQLite+FTS5, migrations), `auth.py` (JWT + roles),
   `settings.py` (DB-backed settings), `storage.py` (SHA-256 store),
   `metadata.py` (extraction chain), `ai.py`, `zlib_client.py`, `zlib_eapi.py`
-  (z-lib admin: history/library), `annas_client.py`,
+  (z-lib admin: history/library), `sources/` (pluggable registry + Z-Library & LibGen adapters),
   `webfetch.py` (SSRF-pinned fetches), `opds.py`, `main.py`
 - `web/` — vanilla JS SPA + vendored `foliate-js` (no build step)
 - `scripts/` — `serve.sh` (local keepalive server), e2e + unit test suites,

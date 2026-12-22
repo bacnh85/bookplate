@@ -69,26 +69,36 @@ async def ai_extract(filename: str, sample_text: str) -> dict | None:
 
 # Read-only tools only: search stores or the user's personal Notebook.
 # Mutations are NEVER tools — they come back as ```actions proposals the user confirms.
-TOOLS = [
-    {
-        "type": "function",
-        "function": {
-            "name": "search_store",
-            "description": "Search a configured ebook store (Z-Library or Anna's Archive) "
-                           "for real downloadable books. Returns rows: id, name, authors, "
-                           "year, extension, size, cover, language, rating.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "query": {"type": "string", "description": "title, author, or topic"},
-                    "source": {"type": "string", "enum": ["zlibrary", "annas"],
-                               "description": "which store; omit for the default"},
+def _source_ids() -> list[str]:
+    from .sources import registry
+    return registry.ids()
+
+
+def _tools_schema() -> list[dict]:
+    from .sources import registry
+    srcs = registry.enabled_ids()
+    tools: list[dict] = []
+    if srcs:
+        src_labels = " / ".join(srcs)
+        tools.append({
+            "type": "function",
+            "function": {
+                "name": "search_store",
+                "description": f"Search a configured ebook store ({src_labels}) "
+                               "for real downloadable books. Returns rows: id, name, authors, "
+                               "year, extension, size, cover, language, rating, publisher, isbn.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string", "description": "title, author, or topic"},
+                        "source": {"type": "string", "enum": srcs,
+                                   "description": "which store; omit for the default"},
+                    },
+                    "required": ["query"],
                 },
-                "required": ["query"],
             },
-        },
-    },
-    {
+        })
+    tools.append({
         "type": "function",
         "function": {
             "name": "search_notebook",
@@ -105,8 +115,8 @@ TOOLS = [
                 "required": ["query"],
             },
         },
-    },
-]
+    })
+    return tools
 
 
 async def _complete(cx: httpx.AsyncClient, url: str, headers: dict, model: str,
@@ -114,7 +124,7 @@ async def _complete(cx: httpx.AsyncClient, url: str, headers: dict, model: str,
     """One chat/completions call → the assistant message dict."""
     body = {"model": model, "messages": msgs, "temperature": 0.4}
     if tools:
-        body["tools"] = TOOLS
+        body["tools"] = _tools_schema()
     r = await cx.post(url, headers=headers, json=body)
     if r.status_code != 200:
         raise AIUnavailable(f"AI endpoint HTTP {r.status_code}: {(r.text or '')[:300]}",
@@ -139,7 +149,9 @@ async def _run_tool(search_store, args: dict, name: str = "search_store",
             return json.dumps(res)
         if name != "search_store":
             return json.dumps({"error": f"unknown tool: {name}"})
-        source = args.get("source") if args.get("source") in ("zlibrary", "annas") else None
+        allowed = set(_source_ids())
+        raw_src = args.get("source")
+        source = raw_src if raw_src in allowed else None
         rows = await search_store(str(args.get("query") or "")[:200], source)
         if not isinstance(rows, list):
             rows = [str(rows)[:500]]
@@ -170,13 +182,17 @@ def _valid_action(a) -> dict | None:
     if t == "queue":
         # source is required: defaulting an unknown id to a store would queue a
         # doomed job that burns a real download attempt
-        if not _str(a.get("id")) or a.get("source") not in ("zlibrary", "annas"):
+        if not _str(a.get("id")) or a.get("source") not in _source_ids():
             return None
-        return {"type": "queue",
-                "source": a.get("source"),
-                "id": _str(a.get("id")), "name": _str(a.get("name")),
-                "authors": _str(a.get("authors")), "cover": _str(a.get("cover")),
-                "extension": _str(a.get("extension")).lower(), "size": _str(a.get("size"))}
+        out = {"type": "queue",
+               "source": a.get("source"),
+               "id": _str(a.get("id")), "name": _str(a.get("name")),
+               "authors": _str(a.get("authors")), "cover": _str(a.get("cover")),
+               "extension": _str(a.get("extension")).lower(), "size": _str(a.get("size"))}
+        for extra_k in ("isbn", "year", "language", "publisher", "description"):
+            if _str(a.get(extra_k)):
+                out[extra_k] = _str(a.get(extra_k))
+        return out
     if t == "collection_create":
         if not _str(a.get("name")):
             return None
@@ -326,7 +342,7 @@ async def ai_chat_stream(system: str, messages: list[dict], search_store,
     async def stream_once(cx: httpx.AsyncClient, use_tools: bool):
         body = {"model": model, "messages": msgs, "temperature": 0.4, "stream": True}
         if use_tools:
-            body["tools"] = TOOLS
+            body["tools"] = _tools_schema()
         acc = ""
         sent = 0
         tool_calls: dict[int, dict] = {}

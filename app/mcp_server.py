@@ -244,34 +244,48 @@ async def add_to_collection(collection_id: int, book_ids: list[int],
 
 
 @mcp.tool()
-async def search_store(query: str, source: str = "", ext: str = "") -> list[dict]:
-    """Search a download store (Z-Library or Anna's Archive) for books to queue.
-    source: 'zlibrary', 'annas', or '' for whichever is configured.
-    ext: optional format filter (pdf, epub, mobi, azw, azw3, prc, fb2, cbz)."""
-    if source not in ("", "zlibrary", "annas"):
-        raise ValueError("source must be 'zlibrary', 'annas', or ''")
+async def search_store(query: str, source: str = "", ext: str = "", lang: str = "") -> list[dict]:
+    """Search a configured download store (e.g. Z-Library or LibGen) for books to queue.
+    source: a registered source id ('zlibrary', 'libgen'), 'all', or '' for whichever is default.
+    ext: optional format filter (pdf, epub, mobi, azw, azw3, prc, fb2, cbz).
+    lang: optional language filter (e.g. 'en' or 'English')."""
+    from .sources import registry
+    if source not in ("", "all"):
+        adapter = registry.get(source)
+        if adapter is None:
+            valid = ", ".join(repr(s) for s in (*registry.ids(), "all", ""))
+            raise ValueError(f"source must be one of {valid}")
+    else:
+        adapter = None
     eff_ext = _lazy("_check_queue_ext")(ext)
-    from .zlib_accounts import configured
-    src = source or ("zlibrary" if configured() else "annas")
-    annas = _lazy("annas")
-    if src == "zlibrary":
-        j = await _lazy("_account_search_page")(query, page=1, ext=eff_ext, count=8)
-        return j["results"]
-    return await annas.search(query, count=8, ext=eff_ext)
+    if source == "all":
+        res = await registry.search_all(query, count=8, page=1, ext=eff_ext, lang=lang)
+        return res["results"]
+    if adapter is None:
+        src_id = registry.default_id()
+        adapter = registry.get(src_id)
+        if adapter is None:
+            raise ValueError(f"unknown source {src_id!r}")
+    return await adapter.search(query, count=8, ext=eff_ext, lang=lang)
 
 
 @mcp.tool()
 async def queue_book(source: str, id: str, name: str = "", authors: str = "",
                      cover: str = "", extension: str = "", size: str = "",
+                     isbn: str = "", year: str = "", language: str = "",
+                     publisher: str = "", description: str = "",
                      ctx: Context = None) -> dict:
     """Queue a store result for download (fields come from search_store rows)."""
-    if source not in ("zlibrary", "annas"):
-        raise ValueError("source must be 'zlibrary' or 'annas'")
+    from .sources import registry
+    adapter = registry.get(source)
+    if adapter is None:
+        valid = ", ".join(repr(s) for s in registry.ids())
+        raise ValueError(f"source must be one of {valid}")
     from .main import ZlibQueueReq
     req = ZlibQueueReq(id=id, name=name, authors=authors, cover=cover,
-                       extension=extension, size=size)
-    fn = _lazy("zlib_enqueue") if source == "zlibrary" else _lazy("annas_enqueue")
-    return await _call(fn, req, user=_tool_user(ctx))
+                       extension=extension, size=size, isbn=isbn, year=year,
+                       language=language, publisher=publisher, description=description)
+    return await _call(_lazy("_enqueue_for_source"), adapter.id, req, user=_tool_user(ctx))
 
 
 @mcp.tool()

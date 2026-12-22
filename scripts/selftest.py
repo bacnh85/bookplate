@@ -453,37 +453,55 @@ def main():
     for jid in pair_ids:
         cx.delete(f"{BASE}/api/zlib/queue/{jid}", headers={"Authorization": f"Bearer {t_alice}"})
 
-    # 15c. anna's archive routes: same hermeticity story as z-lib — CI has no key
-    # so search 503s and jobs fail fast with a readable error. The id is md5-validated
-    # at the door; a fake-but-wellformed md5 keeps the probe inert even where a real
-    # member key exists (upstream answers "Invalid md5").
+    # 15c. pluggable book source routes (LibGen): md5-validated at the door,
+    # retired /api/annas/* endpoints must 404.
     r = cx.get(f"{BASE}/api/annas/search", params={"q": "x"}, headers={"Authorization": f"Bearer {t_alice}"})
-    check("annas no-500 invariant", r.status_code in (200, 400, 503), str(r.status_code))
-    r = cx.post(f"{BASE}/api/annas/queue", json={"id": "not-an-md5", "name": "x"},
+    check("retired annas search returns 404", r.status_code == 404, str(r.status_code))
+    r = cx.get(f"{BASE}/api/sources", headers={"Authorization": f"Bearer {t_alice}"})
+    check("sources list ok", r.status_code == 200 and any(s["id"] == "libgen" for s in r.json().get("sources", [])), str(r.status_code))
+    r = cx.post(f"{BASE}/api/sources/libgen/queue", json={"id": "not-an-md5", "name": "x"},
                 headers={"Authorization": f"Bearer {t_alice}"})
-    check("annas queue rejects non-md5", r.status_code == 400, r.text[:120])
-    ajob = cx.post(f"{BASE}/api/annas/queue",
-                   json={"id": "0" * 32, "name": "Annas Probe", "authors": "A. Archive",
-                         "extension": "epub", "size": "1 MB"},
-                   headers={"Authorization": f"Bearer {t_alice}"}).json()
-    check("annas enqueue tags source", bool(ajob.get("id")) and ajob.get("source") == "annas",
-          str(ajob)[:200])
-    jobs = cx.get(f"{BASE}/api/annas/queue", headers={"Authorization": f"Bearer {t_alice}"}).json()["jobs"]
-    check("annas queue list alias", any(j["id"] == ajob["id"] for j in jobs))
-    handled = None
-    for _ in range(30):  # config errors fail fast; upstream errors show attempts>=1
-        jobs = cx.get(f"{BASE}/api/zlib/queue", headers={"Authorization": f"Bearer {t_alice}"}).json()["jobs"]
-        handled = next((j for j in jobs if j["id"] == ajob["id"]), None)
-        if handled and (handled["status"] == "failed" or handled["attempts"] >= 1):
-            break
-        time.sleep(1)
-    check("annas job records readable error", handled is not None and bool(handled["error"]),
-          str(handled)[:200] if handled else "job missing")
-    if handled and handled["status"] == "failed":
-        r = cx.post(f"{BASE}/api/annas/queue/{ajob['id']}/retry", headers={"Authorization": f"Bearer {t_alice}"})
-        check("annas retry", r.status_code == 200, r.text[:200])
-    r = cx.delete(f"{BASE}/api/zlib/queue/{ajob['id']}", headers={"Authorization": f"Bearer {t_alice}"})
-    check("annas delete", r.status_code == 200, r.text[:200])
+    check("libgen queue rejects non-md5", r.status_code == 400, r.text[:120])
+    orig_lg_enabled = None
+    if t_super:
+        cur_s = cx.get("/api/admin/settings", headers=auth_super).json()
+        orig_lg_enabled = cur_s.get("libgen.enabled", "1")
+        cx.put("/api/admin/settings", headers=auth_super, json={"values": {"libgen.enabled": "0"}})
+    try:
+        ljob = cx.post(f"{BASE}/api/sources/libgen/queue",
+                       json={"id": "0" * 32, "name": "LibGen Probe", "authors": "L. Gen",
+                             "extension": "epub", "size": "1 MB", "language": "English"},
+                       headers={"Authorization": f"Bearer {t_alice}"}).json()
+        check("libgen enqueue tags source", bool(ljob.get("id")) and ljob.get("source") == "libgen",
+              str(ljob)[:200])
+        jobs = cx.get(f"{BASE}/api/sources/queue", headers={"Authorization": f"Bearer {t_alice}"}).json()["jobs"]
+        check("sources queue list alias", any(j["id"] == ljob["id"] for j in jobs))
+        if t_super:
+            failed = False
+            for _ in range(15):
+                cur_jobs = cx.get(f"{BASE}/api/sources/queue", headers={"Authorization": f"Bearer {t_alice}"}).json()["jobs"]
+                match = next((j for j in cur_jobs if j["id"] == ljob["id"]), None)
+                if match and match["status"] == "failed":
+                    failed = True
+                    break
+                time.sleep(1)
+            check("disabled libgen job fails fast", failed, str(match)[:160] if match else "missing")
+            if failed:
+                rr = cx.post(f"{BASE}/api/sources/queue/{ljob['id']}/retry",
+                             headers={"Authorization": f"Bearer {t_alice}"})
+                check("sources queue retry alias", rr.status_code == 200, rr.text[:120])
+                for _ in range(15):
+                    cur_jobs = cx.get(f"{BASE}/api/sources/queue", headers={"Authorization": f"Bearer {t_alice}"}).json()["jobs"]
+                    match = next((j for j in cur_jobs if j["id"] == ljob["id"]), None)
+                    if match and match["status"] == "failed":
+                        break
+                    time.sleep(1)
+        r = cx.delete(f"{BASE}/api/sources/queue/{ljob['id']}", headers={"Authorization": f"Bearer {t_alice}"})
+        check("libgen queue delete", r.status_code in (200, 409), r.text[:200])
+    finally:
+        if t_super and orig_lg_enabled is not None:
+            cx.put("/api/admin/settings", headers=auth_super,
+                   json={"values": {"libgen.enabled": orig_lg_enabled}})
 
     # 15. admin: RBAC, settings API, z-lib admin endpoints
     r = cx.get("/api/admin/users", headers=auth_b)

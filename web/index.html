@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <link rel="manifest" href="/manifest.webmanifest">
 <title>Bookplate — your ebook library</title>
-<link rel="stylesheet" href="/app.css?v=26">
+<link rel="stylesheet" href="/app.css?v=28">
 </head>
 <body>
 <script>
@@ -170,7 +170,7 @@ addEventListener("load", () => setTimeout(() => {
             <h3>Recently added</h3>
             <div class="strip" id="recent-strip"></div>
           </section>
-          <div class="empty" id="home-empty" hidden>Your shelf is empty.<small>Add books, or use the Book Store to pull them from Z-Library.</small></div>
+          <div class="empty" id="home-empty" hidden>Your shelf is empty.<small>Add books, or use the Book Store to pull them from Z-Library or LibGen.</small></div>
         </div>
 
         <div id="store-view" hidden>
@@ -178,10 +178,24 @@ addEventListener("load", () => setTimeout(() => {
           <div class="source-cards" id="source-cards"></div>
           <div class="toolbar" id="store-toolbar">
             <div class="source-toggle" role="group" aria-label="Search source">
-              <button type="button" id="src-zlib" class="btn-ghost active">Z-Library</button>
-              <button type="button" id="src-annas" class="btn-ghost">Anna's Archive</button>
+              <button type="button" id="src-all" class="btn-ghost active">All</button>
+              <button type="button" id="src-zlib" class="btn-ghost">Z-Library</button>
+              <button type="button" id="src-libgen" class="btn-ghost">LibGen</button>
             </div>
-            <input type="text" id="zlib-search" placeholder="Search Z-Library…" autocomplete="off">
+            <input type="text" id="zlib-search" placeholder="Search books…" autocomplete="off">
+            <select id="store-lang" aria-label="Language filter">
+              <option value="">All languages</option>
+              <option value="en">English</option>
+              <option value="vi">Vietnamese</option>
+              <option value="fr">French</option>
+              <option value="de">German</option>
+              <option value="es">Spanish</option>
+              <option value="zh">Chinese</option>
+              <option value="ja">Japanese</option>
+              <option value="ru">Russian</option>
+              <option value="it">Italian</option>
+              <option value="pt">Portuguese</option>
+            </select>
           </div>
           <div class="error-line" id="zlib-error"></div>
           <div class="chips" id="store-chips"></div>
@@ -446,10 +460,14 @@ addEventListener("load", () => setTimeout(() => {
             <form id="admin-settings-form">
               <h3>Z-Library</h3>
               <p class="result-sub">Accounts are managed under <button type="button" class="btn-ghost link admin-tab" data-tab="zlib">Z-Library</button> — the pool there rotates daily free quotas (10 books/day each). Legacy values below were migrated automatically.</p>
-              <h3>Anna's Archive</h3>
-              <div class="secret-row"><input type="password" id="set-annas-key" placeholder="secret key" autocomplete="new-password">
-                <button type="button" class="btn-ghost link" data-clear="annas.secret_key">clear</button></div>
-              <input type="url" id="set-annas-base" placeholder="mirror, e.g. https://annas-archive.gd">
+              <h3>LibGen (Library Genesis)</h3>
+              <label class="check-row"><input type="checkbox" id="set-libgen-enabled"> enabled</label>
+              <input type="text" id="set-libgen-mirrors" placeholder="mirrors (comma-separated), e.g. https://libgen.li, https://libgen.vg">
+              <div class="secret-row">
+                <button type="button" class="btn-ghost" id="libgen-test-btn">Test mirrors</button>
+                <span class="result-sub" id="libgen-test-result"></span>
+              </div>
+              <p class="result-sub">No account or daily quota needed. Bookplate automatically fails over across configured mirrors.</p>
               <h3>AI metadata assist</h3>
               <label class="check-row"><input type="checkbox" id="set-ai-enabled"> enabled</label>
               <div class="secret-row"><input type="password" id="set-ai-key" placeholder="API key" autocomplete="new-password">
@@ -1156,6 +1174,6 @@ addEventListener("load", () => setTimeout(() => {
 <div id="transfers" aria-live="polite"></div>
 <div id="toast-region" popover="manual" aria-live="polite" aria-atomic="true"></div>
 
-<script type="module" src="/app.js?v=49"></script>
+<script type="module" src="/app.js?v=53"></script>
 </body>
 </html>

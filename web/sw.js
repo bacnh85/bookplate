@@ -4,7 +4,7 @@
    Book files: cached whole on first full-body fetch; Range requests are
    answered by slicing the cached body (206 + Content-Range synthesized).
    Never cached: anything but GET, auth/admin/store endpoints, /api/me. */
-const VERSION = "bookplate-v10";
+const VERSION = "bookplate-v14";
 const SHELL = [
   "/", "/index.html", "/reader.html", "/app.css", "/app.js", "/reader.js",
   "/js/utils.js", "/js/markdown.js", "/js/notebook.js",
@@ -61,7 +61,7 @@ self.addEventListener("fetch", (e) => {
   if (e.request.method !== "GET") return;
   // never touch auth/admin/store/koreader/kobo/health/trash or sensitive user endpoints
   if (path.startsWith("/kobo/") || path.startsWith("/s/")) return;
-  if (/^\/api\/(auth|admin|zlib|annas|me|tokens|mcp|kindle|kobo|integrations|oidc|ai|downloads|health|koreader|trash|translate|tts|public-links|notebook|vocab|review|annotations\/export\.(?:md|json))/.test(path) || path === "/mcp") return;
+  if (/^\/api\/(auth|admin|zlib|sources|me|tokens|mcp|kindle|kobo|integrations|oidc|ai|downloads|health|koreader|trash|translate|tts|public-links|notebook|vocab|review|annotations\/export\.(?:md|json))/.test(path) || path === "/mcp") return;
 
   // book files: serve Range requests from the cache; cache whole bodies
   if (isBookFile(url)) {

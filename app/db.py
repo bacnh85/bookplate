@@ -82,6 +82,7 @@ CREATE TABLE IF NOT EXISTS download_jobs(
   bytes_total INTEGER,
   next_attempt_at TEXT,
   source TEXT NOT NULL DEFAULT 'zlibrary',
+  meta_json TEXT NOT NULL DEFAULT '',
   created_at TEXT DEFAULT (datetime('now')),
   updated_at TEXT DEFAULT (datetime('now')),
   UNIQUE(user_id, zlib_id)
@@ -515,6 +516,8 @@ def init() -> None:
         cols = {r["name"] for r in c.execute("PRAGMA table_info(download_jobs)")}
         if "source" not in cols:
             c.execute("ALTER TABLE download_jobs ADD COLUMN source TEXT NOT NULL DEFAULT 'zlibrary'")
+        if "meta_json" not in cols:
+            c.execute("ALTER TABLE download_jobs ADD COLUMN meta_json TEXT NOT NULL DEFAULT ''")
         ucols = {r["name"] for r in c.execute("PRAGMA table_info(users)")}
         if "email" in ucols and "username" not in ucols:
             c.execute("ALTER TABLE users RENAME COLUMN email TO username")
@@ -534,7 +537,7 @@ def init() -> None:
             c.execute("ALTER TABLE books ADD COLUMN series TEXT")
         if "series_index" not in bcols:
             c.execute("ALTER TABLE books ADD COLUMN series_index REAL")
-        # store origin id (z-lib book id / annas md5) — links shelf books back to
+        # store origin id (z-lib book id / libgen md5) — links shelf books back to
         # store search results so the UI can show "On shelf ✓"
         if "zlib_id" not in bcols:
             c.execute("ALTER TABLE books ADD COLUMN zlib_id TEXT")
