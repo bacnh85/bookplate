@@ -199,17 +199,22 @@ class JournalAndImportTests(unittest.TestCase):
         self.assertEqual(len(rl_list.json()), 1)
         self.assertEqual(rl_list.json()[0]["notes"], "2nd pass")
 
-        # Non-visible user gets 404
+        # Non-visible user gets 404 on list and create
         self.assertEqual(self.client.get(f"/api/books/{bid}/reads", headers=self.h2).status_code, 404)
+        self.assertEqual(
+            self.client.post(f"/api/books/{bid}/reads", headers=self.h2, json={"notes": "nope"}).status_code,
+            404,
+        )
 
-        # Delete log decrements reread_count back to 0
+        # Delete log decrements reread_count back to 0; deleting again returns 404
         self.assertEqual(self.client.delete(f"/api/books/{bid}/reads/{log_id}", headers=self.h1).status_code, 200)
+        self.assertEqual(self.client.delete(f"/api/books/{bid}/reads/{log_id}", headers=self.h1).status_code, 404)
         self.assertEqual(self.client.get(f"/api/books/{bid}", headers=self.h1).json()["reread_count"], 0)
 
     def test_multi_format_grouping_and_list_collapse(self):
         b_pdf = _seed_book(self.u1["id"], "sha-grp-pdf", title="Hyperion", ext="pdf", size=5000, authors="Dan Simmons")
         b_epub = _seed_book(self.u1["id"], "sha-grp-epub", title="Hyperion", ext="epub", size=1200, authors="Dan Simmons")
-        b_other = _seed_book(self.u1["id"], "sha-other", title="Solaris", ext="epub", size=900, authors="Stanislaw Lem")
+        _seed_book(self.u1["id"], "sha-other", title="Solaris", ext="epub", size=900, authors="Stanislaw Lem")
 
         # Self-group rejected
         self.assertEqual(
@@ -390,6 +395,43 @@ class JournalAndImportTests(unittest.TestCase):
         )
         self.assertEqual(r_nan.status_code, 200)
         self.assertEqual(self.client.get(f"/api/books/{b2}", headers=self.h1).json()["rating"], 4.5)
+
+        # Historical 'read' row missing Date Read does NOT auto-fill today's finished_at,
+        # and a no-op re-import leaves updated_at untouched (updated == 0).
+        b3 = _seed_book(self.u1["id"], "sha-gr-hist", title="Snow Crash", authors="Neal Stephenson")
+        hist_csv = (
+            "Title,Author,My Rating,Date Read,Exclusive Shelf\n"
+            "Snow Crash,Neal Stephenson,4,,read\n"
+        ).encode("utf-8")
+        r_hist = self.client.post(
+            "/api/import/goodreads",
+            headers=self.h1,
+            files={"file": ("hist.csv", hist_csv, "text/csv")},
+        )
+        self.assertEqual(r_hist.status_code, 200)
+        self.assertEqual(r_hist.json()["updated"], 1)
+        d3 = self.client.get(f"/api/books/{b3}", headers=self.h1).json()
+        self.assertEqual(d3["status"], "read")
+        self.assertIsNone(d3["finished_at"])
+
+        with db.conn() as con:
+            con.execute(
+                "UPDATE user_book_meta SET updated_at='2020-01-01 00:00:00' WHERE user_id=? AND book_id=?",
+                (self.u1["id"], b3),
+            )
+        r_hist_again = self.client.post(
+            "/api/import/goodreads",
+            headers=self.h1,
+            files={"file": ("hist.csv", hist_csv, "text/csv")},
+        )
+        self.assertEqual(r_hist_again.status_code, 200)
+        self.assertEqual(r_hist_again.json()["updated"], 0)
+        with db.conn() as con:
+            ts = con.execute(
+                "SELECT updated_at FROM user_book_meta WHERE user_id=? AND book_id=?",
+                (self.u1["id"], b3),
+            ).fetchone()["updated_at"]
+        self.assertEqual(ts, "2020-01-01 00:00:00")
 
     def test_calibre_db_import_and_rejection(self):
         b_match = _seed_book(

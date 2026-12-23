@@ -24,7 +24,7 @@ from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Resp
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 
-from . import ai, broadcast, db, epub_tools, ingest_watch, metadata, oidc, opds, services, settings
+from . import ai, broadcast, db, epub_tools, ingest_watch, metadata, oidc, opds, reading_activity, services, settings
 from .sources import SourceConfigError, SourceError, SourceQuotaExhausted, SourceUnavailable, libgen_source, parse_size, registry, zlib_source
 from .sources.libgen import DEFAULT_MIRRORS as LIBGEN_DEFAULT_MIRRORS, validate_mirror_urls
 from .auth import (
@@ -669,97 +669,33 @@ class ProgressReq(BaseModel):
 
 
 @app.put("/api/books/{book_id}/progress")
-def put_progress(book_id: int, req: ProgressReq, user=UserDep):
+def put_progress(
+    book_id: int,
+    req: ProgressReq,
+    user=UserDep,
+    background_tasks: BackgroundTasks = None,
+):
     """Reading position sync from the reader. Per-user; upsert. A forward jump
-    also logs a reading session — the single funnel all clients flow through."""
-    pct = max(0, min(100, req.pct))
-    with db.conn() as con:
-        if not _book_visible(con, user["id"], book_id):
-            raise HTTPException(404, "not found")
-        prev = con.execute("SELECT pct, updated_at FROM reading_progress WHERE user_id=? AND book_id=?",
-                           (user["id"], book_id)).fetchone()
-        con.execute(
-            """INSERT INTO reading_progress(user_id, book_id, cfi, pct, updated_at)
-               VALUES(?,?,?,?,datetime('now'))
-               ON CONFLICT(user_id, book_id)
-               DO UPDATE SET cfi=excluded.cfi, pct=excluded.pct,
-                             updated_at=datetime('now')""",
-            (user["id"], book_id, req.cfi, pct))
-        # honest estimate: only forward progress earns time, capped at 30 min
-        # (idle-open tabs would otherwise log hours); first-ever progress has no
-        # baseline, so no session row.
-        if prev and pct > prev["pct"]:
-            minutes = min(30.0, max(0.0, (time.time() - _parse_ts(prev["updated_at"])) / 60))
-            con.execute(
-                """INSERT INTO reading_sessions(user_id, book_id, pct_from, pct_to, minutes)
-                   VALUES(?,?,?,?,?)""",
-                (user["id"], book_id, prev["pct"], pct, round(minutes, 2)))
-        # auto read-status: first movement marks 'reading', completion marks
-        # 'read' — but never overrides an explicit choice ('want'/'dnf'/'read')
-        if pct > 0:
-            new_status = "read" if pct >= 100 else "reading"
-            con.execute(
-                """INSERT INTO user_book_meta(user_id, book_id, status) VALUES(?,?,?)
-                   ON CONFLICT(user_id, book_id) DO UPDATE SET status=excluded.status,
-                     updated_at=datetime('now')
-                   WHERE user_book_meta.status IS NULL
-                      OR (user_book_meta.status='reading' AND excluded.status='read')""",
-                (user["id"], book_id, new_status))
-        # server timestamp returned so clients can anchor their clock (skew-proof resume)
-        ts = con.execute("SELECT updated_at FROM reading_progress WHERE user_id=? AND book_id=?",
-                         (user["id"], book_id)).fetchone()["updated_at"]
-    return {"ok": True, "updated_at": ts}
-
-
-def _parse_ts(ts: str) -> float:
-    """SQLite datetime('now') is UTC 'YYYY-MM-DD HH:MM:SS' -> epoch seconds."""
+    also logs a reading session — delegated to reading_activity."""
     try:
-        return datetime.strptime(ts, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc).timestamp()
-    except (TypeError, ValueError):
-        return time.time()  # unknown format: treat as just-now (no phantom minutes)
+        result = reading_activity.record_progress(
+            user["id"],
+            book_id,
+            req.pct,
+            cfi=req.cfi,
+            locator_mode="replace",
+        )
+    except reading_activity.BookNotVisibleError as exc:
+        raise HTTPException(404, "not found") from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    journal_router.schedule_scrobble(background_tasks, result.scrobble)
+    return {"ok": True, "updated_at": result.updated_at}
 
 
 @app.get("/api/stats")
 def get_stats(user=UserDep):
-    with db.conn() as con:
-        minutes_month = con.execute(
-            """SELECT COALESCE(SUM(minutes),0) m FROM reading_sessions
-               WHERE user_id=? AND ts >= datetime('now', 'start of month')""",
-            (user["id"],)).fetchone()["m"]
-        minutes_total = con.execute(
-            "SELECT COALESCE(SUM(minutes),0) m FROM reading_sessions WHERE user_id=?",
-            (user["id"],)).fetchone()["m"]
-        days = {r["d"]: r["m"] or 0 for r in con.execute(
-            """SELECT date(ts) d, SUM(minutes) m FROM reading_sessions
-               WHERE user_id=? AND date(ts) >= date('now', '-29 days')
-               GROUP BY date(ts)""", (user["id"],))}
-        all_days = {r["d"] for r in con.execute(
-            "SELECT DISTINCT date(ts) d FROM reading_sessions WHERE user_id=?",
-            (user["id"],))}
-        streak = 0
-        today = datetime.now(timezone.utc).date()
-        probe = today
-        if probe.isoformat() not in all_days:  # streak may end yesterday (today not read yet)
-            probe -= timedelta(days=1)
-        while probe.isoformat() in all_days:
-            streak += 1
-            probe -= timedelta(days=1)
-        finished_year = con.execute(
-            """SELECT COUNT(*) c FROM reading_progress rp
-               WHERE rp.user_id=? AND rp.pct>=100 AND rp.updated_at >= datetime('now', 'start of year')""",
-            (user["id"],)).fetchone()["c"]
-        top_books = [dict(r) for r in con.execute(
-            """SELECT b.id, b.title, ROUND(SUM(s.minutes),0) minutes
-               FROM reading_sessions s JOIN books b ON b.id=s.book_id
-               WHERE s.user_id=? GROUP BY s.book_id ORDER BY minutes DESC LIMIT 5""",
-            (user["id"],))]
-    # contiguous last-30-days UTC series matching sqlite date(ts)
-    day_list = [{"date": (today - timedelta(days=29 - i)).isoformat(),
-                 "minutes": round(days.get((today - timedelta(days=29 - i)).isoformat(), 0), 1)}
-                for i in range(30)]
-    return {"minutes_month": round(minutes_month), "minutes_total": round(minutes_total),
-            "streak_days": streak, "finished_year": finished_year,
-            "days": day_list, "top_books": top_books}
+    return reading_activity.get_reading_stats(user["id"])
 
 
 class AnnotationReq(BaseModel):
@@ -1035,82 +971,23 @@ def put_book_meta(
 ):
     """Per-user read status, rating, and journal fields. Updates only fields
     explicitly passed so clients can clear fields independently."""
-    allowed = {"status", "rating", "started_at", "finished_at", "review", "tags", "reread_count"}
+    allowed = set(reading_activity.META_FIELDS)
     fields = req.model_fields_set & allowed
     if not fields:
         raise HTTPException(400, "nothing to update")
-    with db.conn() as con:
-        if not _book_visible(con, user["id"], book_id):
-            raise HTTPException(404, "not found")
-        book_row = con.execute("SELECT id, title, authors, isbn FROM books WHERE id=?", (book_id,)).fetchone()
-        cur_row = con.execute(
-            """SELECT status, rating, started_at, finished_at, review, tags, reread_count
-               FROM user_book_meta WHERE user_id=? AND book_id=?""",
-            (user["id"], book_id)).fetchone()
-        cur_status = cur_row["status"] if cur_row else None
-        new_status = req.status if "status" in fields else cur_status
-        new_rating = (
-            (None if req.rating == 0 else services.normalize_rating(req.rating))
-            if "rating" in fields
-            else (services.normalize_rating(cur_row["rating"]) if cur_row else None)
-        )
-        new_started = req.started_at if "started_at" in fields else (cur_row["started_at"] if cur_row else None)
-        new_finished = req.finished_at if "finished_at" in fields else (cur_row["finished_at"] if cur_row else None)
-        new_review = (req.review or "") if "review" in fields else (cur_row["review"] if cur_row else "")
-        new_tags = services.normalize_tags(req.tags) if "tags" in fields else (cur_row["tags"] if cur_row else "")
-        new_reread = (
-            (0 if req.reread_count is None else req.reread_count)
-            if "reread_count" in fields
-            else (cur_row["reread_count"] if cur_row else 0)
-        )
-        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-        if "status" in fields and new_status == "reading" and cur_status != "reading" and "started_at" not in fields and not new_started:
-            new_started = today
-        if "status" in fields and new_status == "read" and cur_status != "read" and "finished_at" not in fields and not new_finished:
-            new_finished = today
-        con.execute(
-            """INSERT INTO user_book_meta(
-                 user_id, book_id, status, rating, started_at, finished_at, review, tags, reread_count
-               )
-               VALUES(?,?,?,?,?,?,?,?,?)
-               ON CONFLICT(user_id, book_id) DO UPDATE SET
-                 status=excluded.status,
-                 rating=excluded.rating,
-                 started_at=excluded.started_at,
-                 finished_at=excluded.finished_at,
-                 review=excluded.review,
-                 tags=excluded.tags,
-                 reread_count=excluded.reread_count,
-                 updated_at=datetime('now')""",
-            (user["id"], book_id, new_status, new_rating, new_started, new_finished, new_review, new_tags, new_reread))
-        row = con.execute(
-            """SELECT status, rating, started_at, finished_at, review, tags, reread_count
-               FROM user_book_meta WHERE user_id=? AND book_id=?""",
-            (user["id"], book_id)).fetchone()
-    norm_rating = services.normalize_rating(row["rating"])
-    if background_tasks is not None and book_row:
-        background_tasks.add_task(
-            journal_router.scrobble_to_hardcover,
-            user["id"],
-            dict(book_row),
-            {
-                "status": row["status"],
-                "rating": norm_rating,
-                "started_at": row["started_at"],
-                "finished_at": row["finished_at"],
-            },
-        )
+    kwargs = {f: getattr(req, f) for f in fields}
+    try:
+        res = reading_activity.update_book_meta(user["id"], book_id, **kwargs)
+    except reading_activity.BookNotVisibleError as exc:
+        raise HTTPException(404, "not found") from exc
+    except reading_activity.EmptyUpdateError as exc:
+        raise HTTPException(400, "nothing to update") from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    journal_router.schedule_scrobble(background_tasks, res.scrobble)
     if req.model_fields_set <= {"status", "rating"}:
-        return {"status": row["status"], "rating": norm_rating}
-    return {
-        "status": row["status"],
-        "rating": norm_rating,
-        "started_at": row["started_at"],
-        "finished_at": row["finished_at"],
-        "review": row["review"],
-        "tags": row["tags"],
-        "reread_count": row["reread_count"],
-    }
+        return {"status": res.meta["status"], "rating": res.meta["rating"]}
+    return res.meta
 
 
 async def _ingest(tmp: Path, orig_name: str, source: str, user_id: int,
@@ -1524,9 +1401,14 @@ class BulkBooksReq(BaseModel):
 
 
 @app.post("/api/books/bulk")
-def bulk_books(req: BulkBooksReq, user=UserDep):
+def bulk_books(
+    req: BulkBooksReq,
+    user=UserDep,
+    background_tasks: BackgroundTasks = None,
+):
     ids = list(dict.fromkeys(req.book_ids))
     unlink_targets: list[Path] = []
+    scrobbles: list[reading_activity.ScrobblePayload] = []
     affected = 0
     with db.conn() as con:
         col = None
@@ -1535,31 +1417,40 @@ def bulk_books(req: BulkBooksReq, user=UserDep):
                 raise HTTPException(400, "collection_id is required")
             col = _editable_collection(con, req.collection_id, user["id"])
         for bid in ids:
-            if not _book_visible(con, user["id"], bid):
-                continue
-            if req.action == "collection_add" and col["user_id"] != user["id"] and not _book_visible(con, col["user_id"], bid):
-                raise HTTPException(403, "only books accessible to the collection owner can be added")
-            affected += 1
             if req.action == "status":
-                cur_row = con.execute(
-                    "SELECT rating FROM user_book_meta WHERE user_id=? AND book_id=?",
-                    (user["id"], bid)).fetchone()
-                con.execute(
-                    """INSERT INTO user_book_meta(user_id, book_id, status, rating)
-                       VALUES(?,?,?,?)
-                       ON CONFLICT(user_id, book_id) DO UPDATE SET
-                         status=excluded.status, updated_at=datetime('now')""",
-                    (user["id"], bid, req.status, cur_row["rating"] if cur_row else None))
+                try:
+                    res = reading_activity.update_book_meta(
+                        user["id"], bid, status=req.status, con=con
+                    )
+                except reading_activity.BookNotVisibleError:
+                    continue
+                except ValueError as exc:
+                    raise HTTPException(400, str(exc)) from exc
+                affected += 1
+                if res.scrobble is not None:
+                    scrobbles.append(res.scrobble)
             elif req.action == "collection_add":
+                if not _book_visible(con, user["id"], bid):
+                    continue
+                if col["user_id"] != user["id"] and not _book_visible(con, col["user_id"], bid):
+                    raise HTTPException(403, "only books accessible to the collection owner can be added")
                 con.execute("INSERT OR IGNORE INTO collection_books(collection_id, book_id) VALUES(?,?)",
                             (req.collection_id, bid))
+                affected += 1
             elif req.action == "delete":
-                con.execute("DELETE FROM user_books WHERE user_id=? AND book_id=?", (user["id"], bid))
-                con.execute("DELETE FROM shares WHERE to_user=? AND book_id=?", (user["id"], bid))
-                services.prune_book_collection_memberships(con, bid, user["id"])
-                unlink_targets.extend(services.cleanup_unreferenced_books(con, [bid]))
+                try:
+                    unlink_targets.extend(
+                        services.soft_or_hard_remove_book(con, bid, user["id"], trash=False)
+                    )
+                except HTTPException as exc:
+                    if exc.status_code == 404:
+                        continue
+                    raise
+                affected += 1
     for p in unlink_targets:
         p.unlink(missing_ok=True)
+    for sc in scrobbles:
+        journal_router.schedule_scrobble(background_tasks, sc)
     return {"ok": True, "affected": affected}
 
 

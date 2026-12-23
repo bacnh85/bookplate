@@ -15,16 +15,35 @@ for arg in "$@"; do
   esac
 done
 
-if [[ -x "$ROOT/.venv/bin/python" ]]; then
-  PYTHON="$ROOT/.venv/bin/python"
+VENV_DIR="$ROOT/.venv"
+if [[ ! -d "$VENV_DIR" ]]; then
+  # Resolve shared .venv for linked git worktrees (supports sandboxed runs without git config access).
+  GIT_COMMON_DIR="$(git -C "$ROOT" rev-parse --git-common-dir 2>/dev/null || true)"
+  if [[ -z "$GIT_COMMON_DIR" && -f "$ROOT/.git" ]]; then
+    GITDIR_LINE="$(head -n1 "$ROOT/.git")"
+    GITDIR_PATH="${GITDIR_LINE#gitdir: }"
+    if [[ "$GITDIR_PATH" == */worktrees/* ]]; then
+      GIT_COMMON_DIR="${GITDIR_PATH%/worktrees/*}"
+    fi
+  fi
+  if [[ -n "$GIT_COMMON_DIR" ]]; then
+    COMMON_VENV="$(cd "$ROOT" && cd "$GIT_COMMON_DIR/.." && pwd)/.venv"
+    if [[ -d "$COMMON_VENV" ]]; then
+      VENV_DIR="$COMMON_VENV"
+    fi
+  fi
+fi
+
+if [[ -x "$VENV_DIR/bin/python" ]]; then
+  PYTHON="$VENV_DIR/bin/python"
 elif command -v python3 >/dev/null 2>&1; then
   PYTHON="$(command -v python3)"
 else
   PYTHON="$(command -v python)"
 fi
 
-if [[ -x "$ROOT/.venv/bin/ruff" ]]; then
-  RUFF="$ROOT/.venv/bin/ruff"
+if [[ -x "$VENV_DIR/bin/ruff" ]]; then
+  RUFF="$VENV_DIR/bin/ruff"
 elif command -v ruff >/dev/null 2>&1; then
   RUFF="$(command -v ruff)"
 else

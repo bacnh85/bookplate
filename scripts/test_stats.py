@@ -61,7 +61,7 @@ class StatsTests(unittest.TestCase):
 
     def tearDown(self):
         with db.conn() as con:
-            for t in ("reading_sessions", "reading_progress", "user_books", "books", "users"):
+            for t in ("user_book_meta", "reading_sessions", "reading_progress", "user_books", "books", "users"):
                 con.execute(f"DELETE FROM {t}")
 
     def test_first_progress_no_session(self):
@@ -127,6 +127,20 @@ class StatsTests(unittest.TestCase):
         backdate_progress(self.u1, self.b1, minutes_ago=3, pct=95)
         main.put_progress(self.b1, main.ProgressReq(cfi="c", pct=100), {"id": self.u1})
         self.assertEqual(main.get_stats({"id": self.u1})["finished_year"], 1)
+
+    def test_finished_year_includes_manual_read_and_deduplicates(self):
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        # b1 has BOTH 100% progress this year and status='read' with finished_at today -> counts once
+        backdate_progress(self.u1, self.b1, minutes_ago=3, pct=95)
+        main.put_progress(self.b1, main.ProgressReq(cfi="c", pct=100), {"id": self.u1})
+        main.put_book_meta(self.b1, main.BookMetaReq(status="read", finished_at=today), {"id": self.u1})
+        # b2 is only marked status='read' with finished_at today -> counts as +1
+        b2 = mk_book("Manual Read", self.u1, f"sha-{self.u1}-2")
+        main.put_book_meta(b2, main.BookMetaReq(status="read", finished_at=today), {"id": self.u1})
+        # b3 was read in a previous year -> excluded
+        b3 = mk_book("Old Read", self.u1, f"sha-{self.u1}-3")
+        main.put_book_meta(b3, main.BookMetaReq(status="read", finished_at="2020-05-01"), {"id": self.u1})
+        self.assertEqual(main.get_stats({"id": self.u1})["finished_year"], 2)
 
 
 if __name__ == "__main__":

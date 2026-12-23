@@ -12,6 +12,10 @@ Uses the five default triage role strings (`needs-triage`, `needs-info`, `ready-
 
 Single-context layout (`GLOSSARY.md` and `docs/adr/` at the repo root). See `docs/agents/domain.md`.
 
+### Architecture
+
+Non-obvious cross-cutting couplings (MCP direct handler calls, FastAPI import boundaries): see `docs/agents/architecture.md`.
+
 ## Verification
 
 - Tests live in `scripts/test_*.py` and `scripts/test_*.mjs` (e2e in `scripts/selftest.py`) and run under `.venv/bin/python`.

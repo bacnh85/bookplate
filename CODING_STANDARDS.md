@@ -10,6 +10,10 @@ Translate driver and transport exceptions (`sqlite3.IntegrityError`, `httpx.HTTP
 
 Serialize destructive mutations (`patch`, `delete`) on pooled or cached state with the same lock held by in-flight async operations. When a workflow releases a lock between steps, re-read authoritative database state after re-acquiring the lock before mutating or continuing.
 
+## Transport-Edge Side Effects
+
+Keep domain modules free of `fastapi.BackgroundTasks` and HTTP clients; return structured side-effect payloads (such as `ScrobblePayload`) and schedule them after transaction commit at the HTTP edge. Centralize repeated post-commit dispatch in one shared router helper (e.g. `journal_router.schedule_scrobble`) rather than duplicating `background_tasks.add_task(...)` blocks across handlers.
+
 ## Seam-Level Testing
 
-Exercise behavior through public interfaces and injected seams (transport adapters, fake `BookSource` registrations, `httpx.MockTransport`, temporary SQLite databases) instead of monkeypatching private module internals.
+Exercise behavior through public interfaces and injected seams (transport adapters, fake `BookSource` registrations, `httpx.MockTransport`, temporary SQLite databases) instead of monkeypatching private module internals. Patching a public sibling-router function (e.g. `journal_router.scrobble_to_hardcover`) is acceptable only when verifying background-task scheduling at the HTTP edge.

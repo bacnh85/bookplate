@@ -12,13 +12,14 @@ import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, BackgroundTasks, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel
 
-from .. import auth, db, epub_tools, oidc, services, settings
+from .. import auth, db, epub_tools, oidc, reading_activity, services, settings
 from ..auth import UserDep
 from ..storage import book_path, cover_path
+from . import journal as journal_router
 from .smart_shelves import evaluate_smart_shelf
 
 router = APIRouter()
@@ -666,13 +667,18 @@ def kobo_get_reading_state(token: str, book_uuid: str, request: Request):
 
 
 @router.put("/kobo/{token}/v1/library/{book_uuid}/state")
-async def kobo_put_reading_state(token: str, book_uuid: str, request: Request):
+async def kobo_put_reading_state(
+    token: str,
+    book_uuid: str,
+    request: Request,
+    background_tasks: BackgroundTasks = None,
+):
     cfg = _kobo_auth(token, request)
     user_id = cfg["user_id"]
     try:
         body = await request.json()
-    except Exception:
-        raise HTTPException(400, "invalid JSON")
+    except Exception as exc:
+        raise HTTPException(400, "invalid JSON") from exc
 
     states = body.get("ReadingStates") if isinstance(body, dict) else body
     if isinstance(states, dict):
@@ -687,6 +693,7 @@ async def kobo_put_reading_state(token: str, book_uuid: str, request: Request):
 
     raw_pct = bookmark.get("ProgressPercent")
     kobo_status = str(status_info.get("Status") or "")
+    status_hint = kobo_status if kobo_status in reading_activity.VALID_STATUS_HINTS else None
     loc_val = str(loc.get("Value") or loc.get("Source") or "").strip()[:512]
 
     with db.conn() as con:
@@ -695,75 +702,32 @@ async def kobo_put_reading_state(token: str, book_uuid: str, request: Request):
             raise HTTPException(404, "not found")
         bid = b["id"]
         buuid = _book_uuid(bid)
-
-        existing_rp = con.execute(
-            "SELECT cfi, pct FROM reading_progress WHERE user_id=? AND book_id=?",
-            (user_id, bid),
-        ).fetchone()
+        pct_val: float | None = None
         if raw_pct is not None:
+            if isinstance(raw_pct, bool):
+                raise HTTPException(400, "invalid ProgressPercent")
             try:
                 pct_val = float(raw_pct)
                 if not math.isfinite(pct_val):
                     raise ValueError("non-finite ProgressPercent")
-                pct = max(0, min(100, round(pct_val)))
-            except (TypeError, ValueError, OverflowError):
-                raise HTTPException(400, "invalid ProgressPercent")
-        elif kobo_status == "Finished":
-            pct = 100
-        else:
-            pct = existing_rp["pct"] if existing_rp else 0
-
-        existing_cfi = existing_rp["cfi"] if existing_rp else ""
-        if loc_val and (not existing_cfi or not existing_cfi.startswith("epubcfi(")):
-            new_cfi = loc_val
-        else:
-            new_cfi = existing_cfi
-
-        con.execute(
-            """INSERT INTO reading_progress(user_id, book_id, cfi, pct, updated_at)
-               VALUES(?, ?, ?, ?, datetime('now'))
-               ON CONFLICT(user_id, book_id) DO UPDATE SET
-                 cfi=excluded.cfi, pct=excluded.pct, updated_at=datetime('now')""",
-            (user_id, bid, new_cfi, pct),
-        )
-
-        cur_meta = con.execute(
-            "SELECT status, rating, tags FROM user_book_meta WHERE user_id=? AND book_id=?",
-            (user_id, bid),
-        ).fetchone()
-        cur_status = cur_meta["status"] if cur_meta else None
-
-        # Match put_progress explicit-choice rule: never overwrite 'dnf' or 'read'
-        # on progress syncs, only set 'want' on ReadyToRead when status is NULL,
-        # and only transition 'want' -> 'read' on explicit Finished.
-        mapped_status: str | None = None
-        if kobo_status == "Finished":
-            if cur_status in (None, "reading", "want"):
-                mapped_status = "read"
-        elif pct >= 100:
-            if cur_status in (None, "reading"):
-                mapped_status = "read"
-        elif kobo_status == "Reading" or 0 < pct < 100:
-            if cur_status is None:
-                mapped_status = "reading"
-        elif kobo_status == "ReadyToRead":
-            if cur_status is None:
-                mapped_status = "want"
-
-        if mapped_status is not None:
-            con.execute(
-                """INSERT INTO user_book_meta(user_id, book_id, status, rating, tags, updated_at)
-                   VALUES(?, ?, ?, ?, ?, datetime('now'))
-                   ON CONFLICT(user_id, book_id) DO UPDATE SET
-                     status=excluded.status, updated_at=datetime('now')""",
-                (
-                    user_id,
-                    bid,
-                    mapped_status,
-                    cur_meta["rating"] if cur_meta else None,
-                    cur_meta["tags"] if cur_meta else "",
-                ),
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise HTTPException(400, "invalid ProgressPercent") from exc
+        try:
+            result = reading_activity.record_progress(
+                user_id,
+                bid,
+                pct_val,
+                cfi=loc_val,
+                locator_mode="preserve_epub_cfi",
+                status_hint=status_hint,
+                con=con,
             )
+        except reading_activity.BookNotVisibleError as exc:
+            raise HTTPException(404, "not found") from exc
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    journal_router.schedule_scrobble(background_tasks, result.scrobble)
 
     return {
         "RequestResult": "Success",

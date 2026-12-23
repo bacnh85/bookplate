@@ -25,11 +25,14 @@ import os  # noqa: E402
 os.environ["BOOKPLATE_ADMIN_USER"] = "rootadmin"
 os.environ["BOOKPLATE_ADMIN_PASS"] = "bootpass1"
 
-from fastapi import HTTPException  # noqa: E402
+from unittest import mock
+
+from fastapi import BackgroundTasks, HTTPException  # noqa: E402
 from pydantic import ValidationError  # noqa: E402
 
 from app import main  # noqa: E402  (runs db.init on the temp dir)
 from app.auth import hash_password  # noqa: E402
+from app.routers import journal as journal_router  # noqa: E402
 
 
 def mk_user(username):
@@ -109,6 +112,53 @@ class ProgressTests(unittest.TestCase):
         left = db.conn().execute(
             "SELECT COUNT(*) c FROM reading_progress WHERE book_id=?", (bid,)).fetchone()["c"]
         self.assertEqual(left, 0)
+
+    def test_progress_autofills_dates_and_dispatches_scrobble(self):
+        from datetime import datetime, timezone
+
+        bid = mk_book("Hyperion", self.u1, "sha-scr" + "0" * 32)
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+        calls = []
+
+        def fake_scrobble(user_id, book, meta):
+            calls.append((user_id, book, meta))
+
+        with mock.patch.object(journal_router, "scrobble_to_hardcover", fake_scrobble):
+            bg1 = BackgroundTasks()
+            resp1 = main.put_progress(bid, main.ProgressReq(cfi="c1", pct=15), {"id": self.u1}, bg1)
+            self.assertEqual(resp1["ok"], True)
+            self.assertTrue(resp1["updated_at"])
+            self.assertEqual(len(bg1.tasks), 1)
+            bg1.tasks[0].func(*bg1.tasks[0].args, **bg1.tasks[0].kwargs)
+
+            # Same status transition (reading -> reading) must not scrobble
+            bg2 = BackgroundTasks()
+            main.put_progress(bid, main.ProgressReq(cfi="c2", pct=50), {"id": self.u1}, bg2)
+            self.assertEqual(len(bg2.tasks), 0)
+
+            # Completion (reading -> read) fills finished_at and scrobbles
+            bg3 = BackgroundTasks()
+            main.put_progress(bid, main.ProgressReq(cfi="c3", pct=100), {"id": self.u1}, bg3)
+            self.assertEqual(len(bg3.tasks), 1)
+            bg3.tasks[0].func(*bg3.tasks[0].args, **bg3.tasks[0].kwargs)
+
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0][0], self.u1)
+        self.assertEqual(calls[0][1]["id"], bid)
+        self.assertEqual(calls[0][1]["title"], "Hyperion")
+        self.assertEqual(calls[0][2]["status"], "reading")
+        self.assertEqual(calls[0][2]["started_at"], today)
+        self.assertIsNone(calls[0][2]["finished_at"])
+
+        self.assertEqual(calls[1][2]["status"], "read")
+        self.assertEqual(calls[1][2]["started_at"], today)
+        self.assertEqual(calls[1][2]["finished_at"], today)
+
+        book = main.get_book(bid, user={"id": self.u1})
+        self.assertEqual(book["status"], "read")
+        self.assertEqual(book["started_at"], today)
+        self.assertEqual(book["finished_at"], today)
 
 
 if __name__ == "__main__":

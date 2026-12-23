@@ -18,7 +18,7 @@ import httpx
 from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 from pydantic import BaseModel, Field, field_validator
 
-from .. import db, services
+from .. import db, reading_activity, services
 from ..auth import UserDep
 
 router = APIRouter(prefix="/api")
@@ -56,93 +56,35 @@ class ReadLogReq(BaseModel):
 
 @router.get("/books/{book_id}/reads")
 def list_read_logs(book_id: int, user=UserDep):
-    with db.conn() as con:
-        if not services.book_visible(con, user["id"], book_id):
-            raise HTTPException(404, "not found")
-        rows = con.execute(
-            """SELECT id, user_id, book_id, started_at, finished_at, rating, notes, created_at
-               FROM reading_log
-               WHERE user_id=? AND book_id=?
-               ORDER BY COALESCE(finished_at, started_at, created_at) DESC, id DESC""",
-            (user["id"], book_id),
-        ).fetchall()
-    out = []
-    for r in rows:
-        d = dict(r)
-        d["rating"] = services.normalize_rating(d.get("rating"))
-        out.append(d)
-    return out
+    try:
+        return reading_activity.list_read_logs(user["id"], book_id)
+    except reading_activity.BookNotVisibleError as exc:
+        raise HTTPException(404, "not found") from exc
 
 
 @router.post("/books/{book_id}/reads", status_code=201)
 def create_read_log(book_id: int, req: ReadLogReq, user=UserDep):
-    with db.conn() as con:
-        if not services.book_visible(con, user["id"], book_id):
-            raise HTTPException(404, "not found")
-        existing_count = con.execute(
-            "SELECT COUNT(*) c FROM reading_log WHERE user_id=? AND book_id=?",
-            (user["id"], book_id),
-        ).fetchone()["c"]
-        meta_row = con.execute(
-            "SELECT status, reread_count FROM user_book_meta WHERE user_id=? AND book_id=?",
-            (user["id"], book_id),
-        ).fetchone()
-        norm_rating = services.normalize_rating(req.rating)
-        cur = con.execute(
-            """INSERT INTO reading_log(user_id, book_id, started_at, finished_at, rating, notes)
-               VALUES(?,?,?,?,?,?)""",
-            (user["id"], book_id, req.started_at, req.finished_at, norm_rating, req.notes.strip()),
+    try:
+        return reading_activity.create_read_log(
+            user["id"],
+            book_id,
+            started_at=req.started_at,
+            finished_at=req.finished_at,
+            rating=req.rating,
+            notes=req.notes,
         )
-        cur_status = meta_row["status"] if meta_row else None
-        cur_reread = (meta_row["reread_count"] or 0) if meta_row else 0
-        if existing_count >= 1 or cur_status == "read":
-            new_reread = cur_reread + 1
-            con.execute(
-                """INSERT INTO user_book_meta(user_id, book_id, reread_count, updated_at)
-                   VALUES(?,?,?,datetime('now'))
-                   ON CONFLICT(user_id, book_id) DO UPDATE SET
-                     reread_count=excluded.reread_count,
-                     updated_at=datetime('now')""",
-                (user["id"], book_id, new_reread),
-            )
-        else:
-            new_reread = cur_reread
-        row = con.execute(
-            """SELECT id, user_id, book_id, started_at, finished_at, rating, notes, created_at
-               FROM reading_log WHERE id=?""",
-            (cur.lastrowid,),
-        ).fetchone()
-    out = dict(row)
-    out["rating"] = services.normalize_rating(out.get("rating"))
-    out["reread_count"] = new_reread
-    return out
+    except reading_activity.BookNotVisibleError as exc:
+        raise HTTPException(404, "not found") from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
 
 
 @router.delete("/books/{book_id}/reads/{log_id}")
 def delete_read_log(book_id: int, log_id: int, user=UserDep):
-    with db.conn() as con:
-        row = con.execute(
-            "SELECT id FROM reading_log WHERE id=? AND book_id=? AND user_id=?",
-            (log_id, book_id, user["id"]),
-        ).fetchone()
-        if not row:
-            raise HTTPException(404, "not found")
-        con.execute("DELETE FROM reading_log WHERE id=?", (log_id,))
-        remaining = con.execute(
-            "SELECT COUNT(*) c FROM reading_log WHERE user_id=? AND book_id=?",
-            (user["id"], book_id),
-        ).fetchone()["c"]
-        meta_row = con.execute(
-            "SELECT status, reread_count FROM user_book_meta WHERE user_id=? AND book_id=?",
-            (user["id"], book_id),
-        ).fetchone()
-        if meta_row and (meta_row["reread_count"] or 0) > 0:
-            if remaining >= 1 or meta_row["status"] == "read" or meta_row["reread_count"] > remaining:
-                new_reread = max(0, (meta_row["reread_count"] or 0) - 1)
-                con.execute(
-                    "UPDATE user_book_meta SET reread_count=?, updated_at=datetime('now') WHERE user_id=? AND book_id=?",
-                    (new_reread, user["id"], book_id),
-                )
+    try:
+        reading_activity.delete_read_log(user["id"], book_id, log_id)
+    except reading_activity.ReadLogNotFoundError as exc:
+        raise HTTPException(404, "not found") from exc
     return {"ok": True}
 
 
@@ -510,79 +452,6 @@ def _parse_half_rating(raw: Any) -> float | int | None:
     return services.normalize_rating(v)
 
 
-def _merge_user_book_meta(
-    con: sqlite3.Connection,
-    user_id: int,
-    book_id: int,
-    *,
-    status: str | None = None,
-    rating: float | int | None = None,
-    started_at: str | None = None,
-    finished_at: str | None = None,
-    review: str = "",
-    tags: str = "",
-    reread_count: int = 0,
-) -> bool:
-    cur = con.execute(
-        """SELECT status, rating, started_at, finished_at, review, tags, reread_count
-           FROM user_book_meta WHERE user_id=? AND book_id=?""",
-        (user_id, book_id),
-    ).fetchone()
-    old_status = cur["status"] if cur else None
-    old_rating = services.normalize_rating(cur["rating"]) if cur else None
-    old_started = cur["started_at"] if cur else None
-    old_finished = cur["finished_at"] if cur else None
-    old_review = (cur["review"] or "") if cur else ""
-    old_tags = (cur["tags"] or "") if cur else ""
-    old_reread = (cur["reread_count"] or 0) if cur else 0
-
-    new_status = status if status is not None else old_status
-    new_rating = rating if rating is not None else old_rating
-    new_started = started_at if started_at is not None else old_started
-    new_finished = finished_at if finished_at is not None else old_finished
-    new_review = review.strip()[:8000] if review.strip() else old_review
-    merged_tags = services.normalize_tags(f"{old_tags}, {tags}") if tags.strip() else old_tags
-    new_reread = max(old_reread, reread_count)
-
-    changed = (
-        cur is None
-        or new_status != old_status
-        or new_rating != old_rating
-        or new_started != old_started
-        or new_finished != old_finished
-        or new_review != old_review
-        or merged_tags != old_tags
-        or new_reread != old_reread
-    )
-    con.execute(
-        """INSERT INTO user_book_meta(
-             user_id, book_id, status, rating, started_at, finished_at,
-             review, tags, reread_count, updated_at
-           ) VALUES(?,?,?,?,?,?,?,?,?,datetime('now'))
-           ON CONFLICT(user_id, book_id) DO UPDATE SET
-             status=excluded.status,
-             rating=excluded.rating,
-             started_at=excluded.started_at,
-             finished_at=excluded.finished_at,
-             review=excluded.review,
-             tags=excluded.tags,
-             reread_count=excluded.reread_count,
-             updated_at=datetime('now')""",
-        (
-            user_id,
-            book_id,
-            new_status,
-            new_rating,
-            new_started,
-            new_finished,
-            new_review,
-            merged_tags,
-            new_reread,
-        ),
-    )
-    return changed
-
-
 def _detect_csv_format(headers: set[str]) -> str | None:
     if "Title" not in headers:
         return None
@@ -702,8 +571,7 @@ async def import_goodreads_or_storygraph(
             )
             if book:
                 matched += 1
-                if _merge_user_book_meta(
-                    con,
+                if reading_activity.merge_imported_meta(
                     user["id"],
                     book["id"],
                     status=status,
@@ -713,6 +581,7 @@ async def import_goodreads_or_storygraph(
                     review=review,
                     tags=tags,
                     reread_count=reread_count,
+                    con=con,
                 ):
                     updated += 1
             elif add_unmatched_to_wishlist:
@@ -910,13 +779,13 @@ async def import_calibre_db(
             )
             if book:
                 matched += 1
-                meta_changed = _merge_user_book_meta(
-                    con,
+                meta_changed = reading_activity.merge_imported_meta(
                     user["id"],
                     book["id"],
                     rating=cb["rating"],
                     review=cb["comment"],
                     tags=cb["tags"],
+                    con=con,
                 )
                 book_changed = False
                 can_edit = book["added_by"] == user["id"] or user["role"] == "admin"
@@ -1038,6 +907,17 @@ def delete_hardcover_integration(user=UserDep):
             (user["id"],),
         )
     return {"ok": True}
+
+
+def schedule_scrobble(background_tasks, scrobble) -> None:
+    """Enqueue a Hardcover scrobble task when both task runner and payload are present."""
+    if scrobble is not None and background_tasks is not None:
+        background_tasks.add_task(
+            scrobble_to_hardcover,
+            scrobble.user_id,
+            scrobble.book,
+            scrobble.meta,
+        )
 
 
 async def scrobble_to_hardcover(user_id: int, book: dict, meta: dict) -> bool:

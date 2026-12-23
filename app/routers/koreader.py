@@ -3,10 +3,11 @@ import hashlib
 import time
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
-from .. import auth, db, services
+from .. import auth, db, reading_activity, services
+from . import journal as journal_router
 
 router = APIRouter(prefix="/api/koreader")
 
@@ -56,8 +57,13 @@ def ko_users_auth(user=KoUserDep):
 
 
 @router.put("/syncs/progress")
-def ko_put_progress(req: KoProgressReq, user=KoUserDep):
+def ko_put_progress(
+    req: KoProgressReq,
+    user=KoUserDep,
+    background_tasks: BackgroundTasks = None,
+):
     ts = int(time.time())
+    scrobble = None
     with db.conn() as con:
         con.execute(
             """INSERT INTO koreader_progress(user_id, document, progress, percentage, device, device_id, updated_at)
@@ -76,14 +82,22 @@ def ko_put_progress(req: KoProgressReq, user=KoUserDep):
             (req.document, req.document, user["id"], user["id"], user["id"]),
         ).fetchone()
         if book:
-            pct = max(0, min(100, round(req.percentage * 100)))
-            con.execute(
-                """INSERT INTO reading_progress(user_id, book_id, cfi, pct, updated_at)
-                   VALUES(?,?,?,?,datetime('now'))
-                   ON CONFLICT(user_id, book_id) DO UPDATE SET
-                     pct=excluded.pct, updated_at=datetime('now')""",
-                (user["id"], book["id"], "", pct),
-            )
+            pct = round(req.percentage * 100)
+            try:
+                result = reading_activity.record_progress(
+                    user["id"],
+                    book["id"],
+                    pct,
+                    cfi="",
+                    locator_mode="keep_existing",
+                    con=con,
+                )
+            except reading_activity.BookNotVisibleError as exc:
+                raise HTTPException(404, "not found") from exc
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from exc
+            scrobble = result.scrobble
+    journal_router.schedule_scrobble(background_tasks, scrobble)
     return {"document": req.document, "timestamp": ts}
 
 

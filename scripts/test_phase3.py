@@ -22,7 +22,8 @@ os.environ["BOOKPLATE_ADMIN_PASS"] = "bootpass1"
 
 from app import ai, main, settings, storage  # noqa: E402
 from app.auth import hash_password, make_token, session_user, verify_password  # noqa: E402
-from fastapi import HTTPException, Response, UploadFile  # noqa: E402
+from app.routers import journal as journal_router  # noqa: E402
+from fastapi import BackgroundTasks, HTTPException, Response, UploadFile  # noqa: E402
 from starlette.requests import Request  # noqa: E402
 
 _PNG_1X1 = (
@@ -149,22 +150,85 @@ class Phase3Tests(unittest.TestCase):
         self.assertGreaterEqual(int(resp.headers["X-Total-Count"]), 4)
         self.assertIn("progress_at", page1[0])
 
-        # Bulk status + clear status
-        out = main.bulk_books(main.BulkBooksReq(book_ids=bids[:2], action="status", status="reading"), user=self.u1)
-        self.assertEqual(out["affected"], 2)
-        out_clr = main.bulk_books(main.BulkBooksReq(book_ids=bids[:1], action="status", status=None), user=self.u1)
-        self.assertEqual(out_clr["affected"], 1)
+        # Invisible book owned by another user must be skipped by bulk status & delete
+        other_sha = "e" * 64
+        with db.conn() as con:
+            other_bid = con.execute(
+                "INSERT INTO books(sha256, ext, size, title, added_by) VALUES(?,?,?,?,?)",
+                (other_sha, "epub", 4, "Hidden Book", self.u2["id"])).lastrowid
+            con.execute("INSERT INTO user_books(user_id, book_id) VALUES(?,?)", (self.u2["id"], other_bid))
+
+        # Bulk status auto-fills started_at/finished_at, skips invisible, clears status, and schedules scrobbles
+        with mock.patch.object(journal_router, "scrobble_to_hardcover") as scrobble:
+            bg_reading = BackgroundTasks()
+            out = main.bulk_books(
+                main.BulkBooksReq(book_ids=[*bids[:2], other_bid], action="status", status="reading"),
+                user=self.u1,
+                background_tasks=bg_reading,
+            )
+            self.assertEqual(out, {"ok": True, "affected": 2})
+            self.assertEqual(len(bg_reading.tasks), 2)
+            self.assertIs(bg_reading.tasks[0].func, scrobble)
+            self.assertEqual({t.args[1]["id"] for t in bg_reading.tasks}, set(bids[:2]))
+            with db.conn() as con:
+                row0 = con.execute(
+                    "SELECT status, started_at, finished_at FROM user_book_meta WHERE user_id=? AND book_id=?",
+                    (self.u1["id"], bids[0]),
+                ).fetchone()
+            self.assertEqual(row0["status"], "reading")
+            self.assertRegex(row0["started_at"], r"^\d{4}-\d{2}-\d{2}$")
+            self.assertIsNone(row0["finished_at"])
+
+            bg_read = BackgroundTasks()
+            out_read = main.bulk_books(
+                main.BulkBooksReq(book_ids=[bids[0]], action="status", status="read"),
+                user=self.u1,
+                background_tasks=bg_read,
+            )
+            self.assertEqual(out_read, {"ok": True, "affected": 1})
+            self.assertEqual(len(bg_read.tasks), 1)
+            with db.conn() as con:
+                row_read = con.execute(
+                    "SELECT status, finished_at FROM user_book_meta WHERE user_id=? AND book_id=?",
+                    (self.u1["id"], bids[0]),
+                ).fetchone()
+            self.assertEqual(row_read["status"], "read")
+            self.assertRegex(row_read["finished_at"], r"^\d{4}-\d{2}-\d{2}$")
+
+            bg_clr = BackgroundTasks()
+            out_clr = main.bulk_books(
+                main.BulkBooksReq(book_ids=bids[:1], action="status", status=None),
+                user=self.u1,
+                background_tasks=bg_clr,
+            )
+            self.assertEqual(out_clr, {"ok": True, "affected": 1})
+            self.assertEqual(len(bg_clr.tasks), 1)
+            with db.conn() as con:
+                row_clr = con.execute(
+                    "SELECT status FROM user_book_meta WHERE user_id=? AND book_id=?",
+                    (self.u1["id"], bids[0]),
+                ).fetchone()
+            self.assertIsNone(row_clr["status"])
 
         # Bulk collection add
         cid = main.create_collection(main.CollectionReq(name="BulkCol"), user=self.u1)["id"]
         out_col = main.bulk_books(main.BulkBooksReq(book_ids=bids[:3], action="collection_add", collection_id=cid), user=self.u1)
         self.assertEqual(out_col["affected"], 3)
 
-        # Bulk delete unlinks sole-owner files after commit
-        out_del = main.bulk_books(main.BulkBooksReq(book_ids=bids[:2], action="delete"), user=self.u1)
-        self.assertEqual(out_del["affected"], 2)
+        # Bulk delete prunes collections, skips invisible, and unlinks sole-owner files after commit
+        out_del = main.bulk_books(main.BulkBooksReq(book_ids=[*bids[:2], other_bid], action="delete"), user=self.u1)
+        self.assertEqual(out_del, {"ok": True, "affected": 2})
         self.assertFalse(storage.book_path("0" * 64, "epub", mkdir=False).exists())
         self.assertFalse(storage.book_path("1" * 64, "epub", mkdir=False).exists())
+        with db.conn() as con:
+            col_bids = [
+                r["book_id"]
+                for r in con.execute("SELECT book_id FROM collection_books WHERE collection_id=?", (cid,))
+            ]
+            self.assertEqual(col_bids, [bids[2]])
+            self.assertIsNotNone(
+                con.execute("SELECT 1 FROM user_books WHERE user_id=? AND book_id=?", (self.u2["id"], other_bid)).fetchone()
+            )
 
     def test_ai_chat_stream_sse_and_fallback(self):
         settings.set("ai.api_key", "sk-test-phase3")

@@ -7,6 +7,8 @@ import pathlib
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timezone
+from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 
@@ -22,6 +24,7 @@ from fastapi.testclient import TestClient  # noqa: E402
 from pypdf import PdfWriter  # noqa: E402
 
 from app import auth, ingest_watch, main, storage  # noqa: E402
+from app.routers import journal as journal_router  # noqa: E402
 
 
 def _make_pdf_bytes(title: str = "Phase 4 Test Book") -> bytes:
@@ -244,6 +247,127 @@ class Phase4Tests(unittest.TestCase):
         book_detail = self.client.get(f"/api/books/{b['id']}", headers=self.user_headers).json()
         self.assertEqual(book_detail["progress_pct"], 42)
 
+    def test_05b_koreader_sync_logs_session_dates_status_cfi_and_scrobble(self):
+        tok_res = self.client.post("/api/tokens", headers=self.user_headers, json={"label": "KOReader2"}).json()
+        ko_headers = {"x-auth-user": self.user["username"], "x-auth-key": tok_res["token"]}
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+        b = self._upload_pdf(self.user_headers, "ko_sess.pdf", _make_pdf_bytes("KoReader Session Novel"))
+        sha_upper = b["sha256"].upper()
+        b_dnf = self._upload_pdf(self.user_headers, "ko_dnf.pdf", _make_pdf_bytes("KoReader DNF Novel"))
+        self.assertEqual(
+            self.client.put(f"/api/books/{b_dnf['id']}/meta", headers=self.user_headers, json={"status": "dnf"}).status_code,
+            200,
+        )
+
+        # Seed existing CFI and baseline progress 12 minutes ago
+        with db.conn() as con:
+            con.execute(
+                """INSERT INTO reading_progress(user_id, book_id, cfi, pct, updated_at)
+                   VALUES(?,?,?,?,datetime('now', '-12 minutes'))""",
+                (self.user["id"], b["id"], "epubcfi(/6/8!/4/2)", 15),
+            )
+
+        calls = []
+
+        def fake_scrobble(user_id, book, meta):
+            calls.append((user_id, book, meta))
+
+        with mock.patch.object(journal_router, "scrobble_to_hardcover", fake_scrobble):
+            # Forward progress matched by uppercase sha256: preserves CFI, logs session,
+            # transitions None -> reading, auto-fills started_at, scrobbles.
+            r1 = self.client.put(
+                "/api/koreader/syncs/progress",
+                headers=ko_headers,
+                json={
+                    "document": sha_upper,
+                    "progress": "/body/DocFragment[5]/p[1]",
+                    "percentage": 0.55,
+                    "device": "PocketBook",
+                    "device_id": "pb-1",
+                },
+            )
+            self.assertEqual(r1.status_code, 200)
+
+            with db.conn() as con:
+                rp = con.execute(
+                    "SELECT cfi, pct FROM reading_progress WHERE user_id=? AND book_id=?",
+                    (self.user["id"], b["id"]),
+                ).fetchone()
+                um = con.execute(
+                    "SELECT status, started_at, finished_at FROM user_book_meta WHERE user_id=? AND book_id=?",
+                    (self.user["id"], b["id"]),
+                ).fetchone()
+                sess = con.execute(
+                    "SELECT pct_from, pct_to, minutes FROM reading_sessions WHERE user_id=? AND book_id=? ORDER BY id DESC LIMIT 1",
+                    (self.user["id"], b["id"]),
+                ).fetchone()
+
+            self.assertEqual(rp["pct"], 55)
+            self.assertEqual(rp["cfi"], "epubcfi(/6/8!/4/2)")
+            self.assertEqual(um["status"], "reading")
+            self.assertEqual(um["started_at"], today)
+            self.assertIsNone(um["finished_at"])
+            self.assertIsNotNone(sess)
+            self.assertEqual(sess["pct_from"], 15)
+            self.assertEqual(sess["pct_to"], 55)
+            self.assertGreater(sess["minutes"], 5.0)
+            self.assertLessEqual(sess["minutes"], 30.0)
+
+            # Complete book -> transitions reading -> read, fills finished_at, scrobbles
+            r2 = self.client.put(
+                "/api/koreader/syncs/progress",
+                headers=ko_headers,
+                json={
+                    "document": b["md5"],
+                    "progress": "/body/DocFragment[9]/p[1]",
+                    "percentage": 1.0,
+                    "device": "PocketBook",
+                    "device_id": "pb-1",
+                },
+            )
+            self.assertEqual(r2.status_code, 200)
+
+            # Explicit 'dnf' must not be overwritten by KOReader completion
+            r3 = self.client.put(
+                "/api/koreader/syncs/progress",
+                headers=ko_headers,
+                json={
+                    "document": b_dnf["md5"],
+                    "progress": "",
+                    "percentage": 1.0,
+                    "device": "PocketBook",
+                    "device_id": "pb-1",
+                },
+            )
+            self.assertEqual(r3.status_code, 200)
+
+        with db.conn() as con:
+            um_done = con.execute(
+                "SELECT status, started_at, finished_at FROM user_book_meta WHERE user_id=? AND book_id=?",
+                (self.user["id"], b["id"]),
+            ).fetchone()
+            um_dnf = con.execute(
+                "SELECT status FROM user_book_meta WHERE user_id=? AND book_id=?",
+                (self.user["id"], b_dnf["id"]),
+            ).fetchone()
+        self.assertEqual(um_done["status"], "read")
+        self.assertEqual(um_done["started_at"], today)
+        self.assertEqual(um_done["finished_at"], today)
+        self.assertEqual(um_dnf["status"], "dnf")
+
+        stats = self.client.get("/api/stats", headers=self.user_headers).json()
+        self.assertGreater(stats["minutes_total"], 0)
+        self.assertGreaterEqual(stats["streak_days"], 1)
+        goals = self.client.get("/api/goals", headers=self.user_headers).json()
+        self.assertGreater(goals["minutes_today"], 0)
+
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0][2]["status"], "reading")
+        self.assertEqual(calls[0][2]["started_at"], today)
+        self.assertEqual(calls[1][2]["status"], "read")
+        self.assertEqual(calls[1][2]["finished_at"], today)
+
     def test_06_reading_goals(self):
         r0 = self.client.get("/api/goals", headers=self.user_headers)
         self.assertEqual(r0.status_code, 200)
@@ -265,6 +389,38 @@ class Phase4Tests(unittest.TestCase):
             json={"yearly_books": 5, "daily_minutes": 5000},
         )
         self.assertEqual(r_bad.status_code, 422)
+
+        # Stats and goals agree on finished_year: includes manual read this year & deduplicates 100% progress
+        from datetime import datetime, timezone
+        base_finished = g["finished_year"]
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        b_both = self._upload_pdf(self.user_headers, "goals_both.pdf", _make_pdf_bytes("Goals Both"))
+        b_manual = self._upload_pdf(self.user_headers, "goals_manual.pdf", _make_pdf_bytes("Goals Manual"))
+        b_old = self._upload_pdf(self.user_headers, "goals_old.pdf", _make_pdf_bytes("Goals Old"))
+        self.client.put(f"/api/books/{b_both['id']}/progress", headers=self.user_headers, json={"cfi": "c", "pct": 100})
+        self.client.put(
+            f"/api/books/{b_both['id']}/meta",
+            headers=self.user_headers,
+            json={"status": "read", "finished_at": today},
+        )
+        self.client.put(
+            f"/api/books/{b_manual['id']}/meta",
+            headers=self.user_headers,
+            json={"status": "read", "finished_at": today},
+        )
+        self.client.put(
+            f"/api/books/{b_old['id']}/meta",
+            headers=self.user_headers,
+            json={"status": "read", "finished_at": "2020-01-15"},
+        )
+        goals_after = self.client.get("/api/goals", headers=self.user_headers).json()
+        stats_after = self.client.get("/api/stats", headers=self.user_headers).json()
+        self.assertEqual(goals_after["finished_year"], base_finished + 2)
+        self.assertEqual(stats_after["finished_year"], goals_after["finished_year"])
+        self.assertEqual(
+            goals_after["yearly_pct"],
+            min(100, round((goals_after["finished_year"] / 12) * 100)),
+        )
 
     def test_07_ingest_watch_once(self):
         watch_dir = _TMP / "watch-test"

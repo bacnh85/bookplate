@@ -22,11 +22,14 @@ import os  # noqa: E402
 os.environ["BOOKPLATE_ADMIN_USER"] = "rootadmin"
 os.environ["BOOKPLATE_ADMIN_PASS"] = "bootpass1"
 
-from fastapi import HTTPException  # noqa: E402
+from unittest import mock
+
+from fastapi import BackgroundTasks, HTTPException  # noqa: E402
 from pydantic import ValidationError  # noqa: E402
 
 from app import main  # noqa: E402
 from app.auth import hash_password  # noqa: E402
+from app.routers import journal as journal_router  # noqa: E402
 
 
 def mk_user(username):
@@ -104,6 +107,34 @@ class MetaTests(unittest.TestCase):
         main.put_book_meta(self.b1, main.BookMetaReq(status="dnf"), {"id": self.u1})
         main.put_progress(self.b1, main.ProgressReq(cfi="c", pct=50), {"id": self.u1})
         self.assertEqual(main.get_book(self.b1, {"id": self.u1})["status"], "dnf")
+
+    def test_meta_response_shape_and_scrobble_dispatch(self):
+        with mock.patch.object(journal_router, "scrobble_to_hardcover") as scrobble:
+            bg1 = BackgroundTasks()
+            out1 = main.put_book_meta(self.b1, main.BookMetaReq(status="reading"), {"id": self.u1}, bg1)
+            self.assertEqual(set(out1.keys()), {"status", "rating"})
+            self.assertEqual(len(bg1.tasks), 1)
+            self.assertIs(bg1.tasks[0].func, scrobble)
+            self.assertEqual(bg1.tasks[0].args[0], self.u1)
+            self.assertEqual(bg1.tasks[0].args[1]["id"], self.b1)
+            self.assertEqual(bg1.tasks[0].args[2]["status"], "reading")
+            self.assertRegex(bg1.tasks[0].args[2]["started_at"], r"^\d{4}-\d{2}-\d{2}$")
+
+            # review-only change returns all 7 keys and does NOT emit a scrobble event
+            bg2 = BackgroundTasks()
+            out2 = main.put_book_meta(self.b1, main.BookMetaReq(review="Great read"), {"id": self.u1}, bg2)
+            self.assertEqual(
+                set(out2.keys()),
+                {"status", "rating", "started_at", "finished_at", "review", "tags", "reread_count"},
+            )
+            self.assertEqual(out2["review"], "Great read")
+            self.assertEqual(len(bg2.tasks), 0)
+
+            # no-op status update does NOT emit a scrobble event
+            bg3 = BackgroundTasks()
+            out3 = main.put_book_meta(self.b1, main.BookMetaReq(status="reading"), {"id": self.u1}, bg3)
+            self.assertEqual(set(out3.keys()), {"status", "rating"})
+            self.assertEqual(len(bg3.tasks), 0)
 
 
 if __name__ == "__main__":

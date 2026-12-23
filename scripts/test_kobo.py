@@ -7,6 +7,8 @@ import sys
 import tempfile
 import unittest
 import zipfile
+from datetime import datetime, timezone
+from unittest import mock
 from xml.etree import ElementTree as ET
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
@@ -23,6 +25,7 @@ from fastapi.testclient import TestClient  # noqa: E402
 from pypdf import PdfWriter  # noqa: E402
 
 from app import auth, epub_tools, main, metadata  # noqa: E402
+from app.routers import journal as journal_router  # noqa: E402
 
 
 def _make_epub_bytes(title: str = "Kobo Test Book", body_md: str = "# Chapter 1\n\nHello **world**! Second sentence. *Nice*.\n") -> bytes:
@@ -334,7 +337,7 @@ class KoboSyncTests(unittest.TestCase):
     def test_03_collection_and_smart_shelf_filtering(self):
         auth.reset_rate_limits()
         ep = self._upload_book("scoped.epub", _make_epub_bytes("Scoped EPUB"), "application/epub+zip")
-        pdf = self._upload_book("scoped.pdf", _make_pdf_bytes("Scoped PDF"), "application/pdf")
+        self._upload_book("scoped.pdf", _make_pdf_bytes("Scoped PDF"), "application/pdf")
 
         # Create collection with ep only
         r_col = self.client.post("/api/collections", headers=self.headers, json={"name": "Kobo Col"})
@@ -520,6 +523,121 @@ class KoboSyncTests(unittest.TestCase):
                 con.execute("SELECT status FROM user_book_meta WHERE user_id=? AND book_id=?", (self.user["id"], ep_fresh["id"])).fetchone()["status"],
                 "want",
             )
+
+    def test_06_reading_state_logs_session_dates_cfi_and_scrobble(self):
+        auth.reset_rate_limits()
+        ep = self._upload_book("kobo_session.epub", _make_epub_bytes("Kobo Session Book"), "application/epub+zip")
+        tok = self.client.post("/api/kobo/token", headers=self.headers).json()["token"]
+        self.assertEqual(
+            self.client.put(
+                "/api/kobo/config",
+                headers=self.headers,
+                json={"shelf_type": "all", "kepub_enabled": True, "enabled": True},
+            ).status_code,
+            200,
+        )
+        r_sync = self.client.get(f"/kobo/{tok}/v1/library/sync")
+        self.assertEqual(r_sync.status_code, 200)
+        ep_uuid = next(
+            it["NewEntitlement"]["BookEntitlement"]["Id"]
+            for it in r_sync.json()
+            if "NewEntitlement" in it and it["NewEntitlement"]["BookMetadata"]["Title"] == "Kobo Session Book"
+        )
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+        # Seed an existing EPUB CFI and baseline progress 10 minutes ago
+        with db.conn() as con:
+            con.execute(
+                """INSERT INTO reading_progress(user_id, book_id, cfi, pct, updated_at)
+                   VALUES(?,?,?,?,datetime('now', '-10 minutes'))""",
+                (self.user["id"], ep["id"], "epubcfi(/6/4!/4/2)", 10),
+            )
+
+        calls = []
+
+        def fake_scrobble(user_id, book, meta):
+            calls.append((user_id, book, meta))
+
+        with mock.patch.object(journal_router, "scrobble_to_hardcover", fake_scrobble):
+            # Forward progress with unknown Kobo status must not 400, must preserve epubcfi,
+            # log a reading session, auto-fill started_at, and scrobble None -> reading.
+            r1 = self.client.put(
+                f"/kobo/{tok}/v1/library/{ep_uuid}/state",
+                json={
+                    "ReadingStates": [
+                        {
+                            "CurrentBookmark": {
+                                "ProgressPercent": 40,
+                                "Location": {"Value": "kobo.9.2", "Type": "KoboSpan"},
+                            },
+                            "StatusInfo": {"Status": "SomeFutureKoboStatus"},
+                        }
+                    ]
+                },
+            )
+            self.assertEqual(r1.status_code, 200)
+
+            with db.conn() as con:
+                rp = con.execute(
+                    "SELECT cfi, pct FROM reading_progress WHERE user_id=? AND book_id=?",
+                    (self.user["id"], ep["id"]),
+                ).fetchone()
+                um = con.execute(
+                    "SELECT status, started_at, finished_at FROM user_book_meta WHERE user_id=? AND book_id=?",
+                    (self.user["id"], ep["id"]),
+                ).fetchone()
+                sess = con.execute(
+                    "SELECT pct_from, pct_to, minutes FROM reading_sessions WHERE user_id=? AND book_id=? ORDER BY id DESC LIMIT 1",
+                    (self.user["id"], ep["id"]),
+                ).fetchone()
+
+            self.assertEqual(rp["pct"], 40)
+            self.assertEqual(rp["cfi"], "epubcfi(/6/4!/4/2)")
+            self.assertEqual(um["status"], "reading")
+            self.assertEqual(um["started_at"], today)
+            self.assertIsNone(um["finished_at"])
+            self.assertIsNotNone(sess)
+            self.assertEqual(sess["pct_from"], 10)
+            self.assertEqual(sess["pct_to"], 40)
+            self.assertGreater(sess["minutes"], 5.0)
+            self.assertLessEqual(sess["minutes"], 30.0)
+
+            # Finish via Kobo Finished hint -> auto-fills finished_at and scrobbles reading -> read
+            r2 = self.client.put(
+                f"/kobo/{tok}/v1/library/{ep_uuid}/state",
+                json={
+                    "ReadingStates": [
+                        {
+                            "CurrentBookmark": {"ProgressPercent": 100},
+                            "StatusInfo": {"Status": "Finished"},
+                        }
+                    ]
+                },
+            )
+            self.assertEqual(r2.status_code, 200)
+
+        with db.conn() as con:
+            um2 = con.execute(
+                "SELECT status, started_at, finished_at FROM user_book_meta WHERE user_id=? AND book_id=?",
+                (self.user["id"], ep["id"]),
+            ).fetchone()
+        self.assertEqual(um2["status"], "read")
+        self.assertEqual(um2["started_at"], today)
+        self.assertEqual(um2["finished_at"], today)
+
+        # Stats and goals reflect Kobo reading session and streak
+        stats = self.client.get("/api/stats", headers=self.headers).json()
+        self.assertGreater(stats["minutes_total"], 0)
+        self.assertGreaterEqual(stats["streak_days"], 1)
+        goals = self.client.get("/api/goals", headers=self.headers).json()
+        self.assertGreater(goals["minutes_today"], 0)
+
+        # Scrobble dispatched on both transitions
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0][2]["status"], "reading")
+        self.assertEqual(calls[0][2]["started_at"], today)
+        self.assertEqual(calls[1][2]["status"], "read")
+        self.assertEqual(calls[1][2]["finished_at"], today)
 
 
 if __name__ == "__main__":

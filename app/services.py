@@ -1,13 +1,18 @@
 """Shared domain services used by main.py, routers/, and mcp_server.py."""
 import json
-import math
 import re
-from datetime import datetime
 from pathlib import Path
 
 from fastapi import HTTPException
 
 from . import db, metadata
+from .reading_activity import (
+    book_visible as book_visible,
+    normalize_rating as normalize_rating,
+    normalize_tags as normalize_tags,
+    validate_half_star as validate_half_star,
+    validate_iso_date as validate_iso_date,
+)
 from .storage import book_path, cover_path, linearized_path, write_bytes_atomic
 
 META_FIELDS = (
@@ -76,17 +81,6 @@ def shared_by_sql(uid_param: str = ":uid") -> str:
         f"JOIN users u ON u.id=c.user_id "
         f"WHERE cb.book_id=b.id AND cs.to_user={uid_param} LIMIT 1))"
     )
-
-
-def book_visible(con, user_id: int, book_id: int):
-    return con.execute(
-        "SELECT 1 FROM user_books WHERE user_id=? AND book_id=? AND deleted_at IS NULL "
-        "UNION SELECT 1 FROM shares WHERE to_user=? AND book_id=? "
-        "UNION SELECT 1 FROM collection_books cb "
-        "JOIN collection_shares cs ON cs.collection_id=cb.collection_id "
-        "WHERE cs.to_user=? AND cb.book_id=?",
-        (user_id, book_id, user_id, book_id, user_id, book_id),
-    ).fetchone()
 
 
 def book_has_references(con, book_id: int) -> bool:
@@ -189,55 +183,6 @@ def parse_locked_fields(raw: str | None) -> list[str]:
         if isinstance(item, str) and item in _LOCKABLE_SET and item not in seen:
             seen.append(item)
     return seen
-
-
-def normalize_tags(raw: str | None) -> str:
-    """Split comma-separated tags, collapse spaces, deduplicate case-insensitively."""
-    if not raw:
-        return ""
-    seen: set[str] = set()
-    out: list[str] = []
-    for part in str(raw).split(","):
-        tag = " ".join(part.split())
-        if not tag:
-            continue
-        key = tag.lower()
-        if key not in seen:
-            seen.add(key)
-            out.append(tag)
-    return ", ".join(out)
-
-
-def normalize_rating(val: float | int | None) -> float | int | None:
-    """Normalize rating: None/0 -> None, whole numbers -> int, half-stars -> float."""
-    if val is None:
-        return None
-    f = float(val)
-    if f <= 0:
-        return None
-    return int(f) if f.is_integer() else round(f, 1)
-
-
-def validate_half_star(v: float | None) -> float | None:
-    """Validate optional 0..5 rating in 0.5 increments."""
-    if v is None:
-        return None
-    if not math.isfinite(v) or v < 0 or v > 5 or round(v * 2) != v * 2:
-        raise ValueError("rating must be between 0 and 5 in 0.5 increments")
-    return v
-
-
-def validate_iso_date(v: str | None) -> str | None:
-    """Validate optional YYYY-MM-DD date string; empty string normalizes to None."""
-    if v is None:
-        return None
-    s = v.strip()
-    if not s:
-        return None
-    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", s):
-        raise ValueError("date must be YYYY-MM-DD")
-    datetime.strptime(s, "%Y-%m-%d")
-    return s
 
 
 FORMAT_PRIORITY = {
