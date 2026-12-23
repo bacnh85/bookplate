@@ -16,6 +16,10 @@ Single-context layout (`GLOSSARY.md` and `docs/adr/` at the repo root). See `doc
 
 Non-obvious cross-cutting couplings (MCP direct handler calls, FastAPI import boundaries): see `docs/agents/architecture.md`.
 
+## Layout
+
+- `app/` (FastAPI backend), `web/` (vanilla ESM frontend; skip `web/foliate-js/vendor/` when searching), `scripts/` (tests & tooling).
+
 ## Verification
 
 - Tests live in `scripts/test_*.py` and `scripts/test_*.mjs` (e2e in `scripts/selftest.py`) and run under `.venv/bin/python`.

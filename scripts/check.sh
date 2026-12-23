@@ -55,7 +55,7 @@ echo "==> ruff check"
 "$RUFF" check app/ scripts/
 
 echo "==> node --check"
-node --check web/reader.js web/app.js web/sw.js web/js/*.js
+node --check web/reader.js web/app.js web/sw.js web/js/*.js web/foliate-js/*.js
 
 if [[ "$LINT_ONLY" -eq 1 ]]; then
   exit 0

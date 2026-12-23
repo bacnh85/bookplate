@@ -17,3 +17,7 @@ Keep domain modules free of `fastapi.BackgroundTasks` and HTTP clients; return s
 ## Seam-Level Testing
 
 Exercise behavior through public interfaces and injected seams (transport adapters, fake `BookSource` registrations, `httpx.MockTransport`, temporary SQLite databases) instead of monkeypatching private module internals. Patching a public sibling-router function (e.g. `journal_router.scrobble_to_hardcover`) is acceptable only when verifying background-task scheduling at the HTTP edge.
+
+## Cross-Surface Contract Parity
+
+When a change alters URL shapes, cache keys, or path validation across boundaries (HTML markup, inline `<style>`, JS imports, service worker precache/allowlist, and backend routers), verify every producer and consumer agrees on the exact URL and path constraints rather than checking each surface in isolation.
