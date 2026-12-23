@@ -23,4 +23,4 @@ Non-obvious cross-cutting couplings (MCP direct handler calls, domain import bou
 ## Verification
 
 - Tests live in `scripts/test_*.py` and `scripts/test_*.mjs` (e2e in `scripts/selftest.py`) and run under `.venv/bin/python`.
-- Run `scripts/check.sh` for lint, JS syntax, and unit suites (`--lint-only` for fast lint + syntax; `--only <test-file>` for targeted `.py`/`.mjs` runs in primary or linked worktrees).
+- Run `scripts/check.sh` for lint, JS syntax, and unit suites (`--lint-only` for fast lint + syntax; `--only <test-file>` for targeted `.py`/`.mjs` runs in primary or linked worktrees; `--e2e` for isolated `selftest.py`; `--browser` for headless Chrome smoke checks).

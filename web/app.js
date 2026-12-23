@@ -58,7 +58,7 @@ async function logout() {
   downloadQueue.resetSession();
   bookStore.resetSession();
   aiAssistant.resetSession();
-  try { await fetch("/api/auth/logout", { method: "POST", credentials: "same-origin", headers: { "X-Requested-With": "fetch" } }); } catch { /* best-effort */ }
+  try { await transport.fetchRaw("/api/auth/logout", { method: "POST", noLogout: true }); } catch { /* best-effort */ }
   try {
     localStorage.removeItem("token");
     localStorage.removeItem("logged_in");
@@ -4219,7 +4219,7 @@ $("#sso-unlink-btn").onclick = async () => {
 /* ---------- docs ---------- */
 async function loadDocs() {
   try {
-    const r = await fetch("/docs.html");
+    const r = await transport.fetchRaw("/docs.html");
     if (!r.ok) throw new Error(`HTTP ${r.status}`);
     $("#docs-body").innerHTML = await r.text();
     docsLoaded = true;

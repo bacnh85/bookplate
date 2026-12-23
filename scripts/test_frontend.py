@@ -257,7 +257,7 @@ class TestDocsHtml(unittest.TestCase):
     def test_docs_view_wired_in_app(self):
         app = (WEB / "app.js").read_text()
         self.assertIn('docs: "#docs-view"', app)
-        self.assertIn('fetch("/docs.html")', app)
+        self.assertIn('transport.fetchRaw("/docs.html")', app)
 
 
 class TestPlatform(unittest.TestCase):

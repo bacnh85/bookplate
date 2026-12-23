@@ -326,9 +326,43 @@ class TestDomainImportBoundaries(unittest.TestCase):
                     stale.append(f"{rel_path} [{rule}]")
         self.assertEqual(stale, [], "Remove stale pyproject.toml per-file-ignores entries:\n" + "\n".join(stale))
 
+    def test_pure_domain_exceptions_subclass_domain_error(self):
+        import importlib
+        import inspect
+        from app import errors
+
+        allowed = {
+            ("app/ai.py", "AIUnavailable"),
+            ("app/kindle.py", "KindleError"),
+            ("app/sources/__init__.py", "SourceError"),
+            ("app/sources/__init__.py", "SourceConfigError"),
+            ("app/sources/__init__.py", "SourceUnavailable"),
+            ("app/sources/__init__.py", "SourceQuotaExhausted"),
+            ("app/sources/zlibrary.py", "_AccountAuthError"),
+        }
+        violations: list[str] = []
+        for path in self._domain_files():
+            rel = path.relative_to(ROOT).as_posix()
+            if rel == "app/errors.py":
+                continue
+            mod_name = rel[:-3].replace("/", ".")
+            if mod_name.endswith(".__init__"):
+                mod_name = mod_name[:-9]
+            mod = importlib.import_module(mod_name)
+            for name, obj in inspect.getmembers(mod, inspect.isclass):
+                if obj.__module__ != mod.__name__ or not issubclass(obj, Exception):
+                    continue
+                if not issubclass(obj, errors.DomainError) and (rel, name) not in allowed:
+                    violations.append(f"{rel}: {name} must subclass app.errors.DomainError")
+        self.assertEqual(
+            violations,
+            [],
+            "Pure domain exception classes must subclass DomainError:\n" + "\n".join(violations),
+        )
+
     def test_mcp_bypassed_pydantic_bounds_enforced_in_domain(self):
-        from app import db, errors, notebook, sharing
-        from app.routers import notebook as notebook_router, sharing as sharing_router
+        from app import db, errors, notebook, reading_activity, sharing
+        from app.routers import goals as goals_router, journal as journal_router, notebook as notebook_router, sharing as sharing_router
 
         with tempfile.TemporaryDirectory(prefix="bookplate-arch-test-") as tmp:
             tmp_path = pathlib.Path(tmp)
@@ -352,6 +386,10 @@ class TestDomainImportBoundaries(unittest.TestCase):
                 {"user_id": 1, "item_type": "highlight", "item_id": 1, "action": "keep"},
             ),
             (sharing_router.PublicLinkReq, sharing.create_public_link, {"user_id": 1, "target_type": "book", "target_id": 1}),
+            (main.ProgressReq, reading_activity.record_progress, {"user_id": 1, "book_id": 1, "pct": 10}),
+            (main.BookMetaReq, reading_activity.update_book_meta, {"user_id": 1, "book_id": 1}),
+            (goals_router.GoalsReq, reading_activity.set_reading_goals, {"user_id": 1, "yearly_books": 10, "daily_minutes": 15}),
+            (journal_router.ReadLogReq, reading_activity.create_read_log, {"user_id": 1, "book_id": 1}),
         ]
 
         def _forbid_db(*_args, **_kwargs):

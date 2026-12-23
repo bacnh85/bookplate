@@ -44,3 +44,8 @@ Any `scripts/test_*.py` calling FastAPI route functions directly in Python witho
 - Git write operations in linked worktrees (`worktree add/remove`, `commit`, `merge`, `branch`) lock files under `<main-repo>/.git/worktrees/` and `.git/refs/`; keep them isolated from build/test chains since they require `BypassSandbox: true`.
 - Prefer `/usr/bin/grep -rn` over `rg` inside the sandbox.
 - When cleaning up ticket branches merged into an integration branch while `HEAD` stays on `main`, `git branch -d` checks reachability from `HEAD`. Verify with `GIT_CONFIG_GLOBAL=/dev/null git merge-base --is-ancestor <ticket-branch> <integration-branch>` (or `git branch --merged <integration-branch>`) first, then delete with `git branch -D <ticket-branch>`.
+
+## Local Live Testing & Release CI
+
+- `./data/` holds a personal library (`ebook.db`, `books/`, `covers/`, `serve.pid`); always isolate live local servers and `scripts/selftest.py` with `BOOKPLATE_DATA_DIR=$(mktemp -d)` or use `bash scripts/check.sh --e2e` / `bash scripts/check.sh --browser`.
+- `.github/workflows/docker.yml` publishes `:latest` only on `main` pushes and semver tags (`:X.Y.Z`, `:X.Y`) only on `v*` tag pushes; wait for both CI runs to succeed before pulling `:latest` in prod.
