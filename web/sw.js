@@ -8,6 +8,7 @@
    Fail closed: anything but GET and any non-allowlisted /api/ or server route
    bypasses the service worker completely. */
 const VERSION = "bookplate-dev";
+/* app/assets.py:_render_sw() dynamically appends all web/js/*.js modules and fingerprints SHELL entries at serve time. */
 const SHELL = [
   "/", "/index.html", "/reader.html", "/app.css", "/app.js", "/reader.js",
   "/manifest.webmanifest", "/fonts/Literata-VF.woff2",

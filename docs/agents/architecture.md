@@ -26,6 +26,13 @@ Non-obvious cross-cutting couplings across HTTP routes, MCP tools, domain module
 
 Older offline suites (`scripts/test_admin.py`, `scripts/test_ai.py`, `scripts/test_collections.py`, `scripts/test_libgen.py`, `scripts/test_phase3.py`, `scripts/test_tokens.py`, `scripts/test_zlibrary.py`) call FastAPI route functions directly in Python without `TestClient`, so they bypass `@app.exception_handler(errors.DomainError)`. Migrating a route to raise `app.errors.*` requires updating direct-call `assertRaises(HTTPException)` assertions in those suites (while `TestClient` suites pass automatically).
 
+## Dynamic asset delivery & SW shell
+
+`app/assets.py:_render_sw()` dynamically appends every `web/js/*.js` helper into `web/sw.js`'s `SHELL` array and stamps ES imports transitively at serve time. Adding a new `web/js/*.js` module requires no manual edit to `web/sw.js` `SHELL`.
+
 ## Sandboxed git in linked worktrees
 
 Repo `.git/config` already carries author identity. Prefix read-only git commands with `GIT_CONFIG_GLOBAL=/dev/null` to avoid sandbox errors when reading `~/.gitconfig`.
+
+- Git write operations in linked worktrees (`worktree add/remove`, `commit`, `merge`, `branch`) lock files under `<main-repo>/.git/worktrees/` and `.git/refs/` (which may require running outside the sandbox).
+- When cleaning up ticket branches merged into an integration branch while `HEAD` stays on `main`, `git branch -d` checks reachability from `HEAD`. Verify `GIT_CONFIG_GLOBAL=/dev/null git merge-base --is-ancestor <ticket-branch> <integration-branch>` first, then delete with `git branch -D <ticket-branch>`.

@@ -8,7 +8,7 @@ Translate driver and transport exceptions (`sqlite3.IntegrityError`, `httpx.HTTP
 
 ## Async Lock & State Consistency
 
-Serialize destructive mutations (`patch`, `delete`) on pooled or cached state with the same lock held by in-flight async operations. When a workflow releases a lock between steps, re-read authoritative database state after re-acquiring the lock before mutating or continuing.
+Serialize destructive mutations (`patch`, `delete`) on pooled or cached state with the same lock held by in-flight async operations. When a workflow releases a lock between steps, re-read authoritative database state after re-acquiring the lock before mutating or continuing. On the frontend, deduplicate concurrent in-flight flushes and guard async completion or error handlers against superseded state (`pending === sent`) so stale responses never clobber newer queued updates, and roll back earlier writes when a multi-entry client `CacheStorage` operation partially fails so cached lists never advertise incomplete entries.
 
 ## Transport-Edge Side Effects
 
@@ -20,7 +20,7 @@ When removing HTTP Pydantic request models so MCP or other callers invoke domain
 
 ## Seam-Level Testing
 
-Exercise behavior through public interfaces and injected seams (transport adapters, fake `BookSource` registrations, `httpx.MockTransport`, temporary SQLite databases) instead of monkeypatching private module internals. Patching a public sibling-router function (e.g. `journal_router.scrobble_to_hardcover`) is acceptable only when verifying background-task scheduling at the HTTP edge.
+Exercise behavior through public interfaces and injected seams (transport adapters, fake `BookSource` registrations, `httpx.MockTransport`, temporary SQLite databases) instead of monkeypatching private module internals. Patching a public sibling-router function (e.g. `journal_router.scrobble_to_hardcover`) is acceptable only when verifying background-task scheduling at the HTTP edge. When extracting behavior into a behaviorally tested module, delete superseded source-grep assertions in `scripts/test_*_ui.mjs` and `scripts/test_frontend.py` rather than preserving pass-through aliases or relocating internal-syntax greps onto the new module.
 
 ## Cross-Surface Contract Parity
 
