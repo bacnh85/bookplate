@@ -35,7 +35,8 @@ assert.ok(readerJs.includes("/api/vocab"), "reader.js must POST to /api/vocab");
 assert.ok(readerJs.includes('$("#note-tags")'), "reader.js must wire #note-tags");
 
 // 3. app.js routing & integration
-assert.ok(appJs.includes('import { initNotebook } from "/js/notebook.js?v=2"'));
+assert.match(appJs, /import \{ initNotebook \} from "\/js\/notebook\.js\?v=\d+"/);
+assert.match(appJs, /initNotebook\(\{[\s\S]*?\bconfirmDialog\b[\s\S]*?\}\)/, "app.js must pass confirmDialog into initNotebook");
 assert.ok(appJs.includes('notebook: "#notebook-view"'));
 assert.ok(appJs.includes("encodeURIComponent(cfi)"));
 assert.ok(appJs.includes("notebook.loadHomeReview()"));
@@ -43,6 +44,10 @@ assert.ok(appJs.includes("notebook.refreshDueBadge()"));
 
 // 4. notebook.js exports and endpoints
 assert.ok(nbJs.includes("export function initNotebook("));
+assert.match(nbJs, /export function initNotebook\(\{[^}]*\bconfirmDialog\b[^}]*\}\)/, "notebook.js must accept confirmDialog port");
+assert.ok(!/\bconfirm\s*\(/.test(nbJs), "notebook.js must not call native confirm()");
+assert.ok(nbJs.includes('await confirmDialog("Delete this highlight?"'), "notebook.js must use confirmDialog for highlight deletion");
+assert.ok(nbJs.includes('await confirmDialog(`Delete "${v.word}"?`'), "notebook.js must use confirmDialog for vocab deletion");
 for (const ep of [
   "/api/notebook/highlights", "/api/notebook/tags", "/api/notebook/link",
   "/api/notebook/export", "/api/vocab", "/api/vocab/export",
