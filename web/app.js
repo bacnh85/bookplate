@@ -2,6 +2,7 @@
 import { lsGet, lsSet, fmtBytes, safeHttpUrl, toast, nextSeriesNumber } from "/js/utils.js?v=2";
 import { appendInlineMd, renderMarkdownDOM } from "/js/markdown.js?v=1";
 import { initNotebook } from "/js/notebook.js?v=2";
+import { createClientTransport } from "/js/client_transport.js?v=1";
 import {
   STORE_EXTS,
   STORE_MAX_EMPTY_SKIPS,
@@ -15,14 +16,12 @@ import {
 
 const $ = (s) => document.querySelector(s);
 
-async function api(path, opts = {}) {
-  const headers = { ...(opts.headers || {}), "X-Requested-With": "fetch" };
-  if (opts.json) { headers["Content-Type"] = "application/json"; opts.body = JSON.stringify(opts.json); }
-  const r = await fetch(path, { credentials: "same-origin", ...opts, headers });
-  if (r.status === 401 && !path.startsWith("/api/auth") && !opts.noLogout) { logout(); throw new Error("signed out"); }
-  const data = await r.json().catch(() => ({}));
-  if (!r.ok) { const err = new Error(data.detail || r.statusText); err.status = r.status; throw err; }
-  return data;
+const transport = createClientTransport({
+  onUnauthorized: () => logout(),
+});
+
+function api(path, opts = {}) {
+  return transport.request(path, opts);
 }
 
 async function logout() {

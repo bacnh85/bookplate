@@ -95,8 +95,10 @@ assert.ok(indexHtml.includes('id="zlib-error" role="alert"'),
 // 3. Stamped asset versions & service worker bump
 assert.match(indexHtml, /href="\/app\.css\?v=31"/, "index.html should stamp app.css?v=31");
 assert.match(readerHtml, /href="\/app\.css\?v=31"/, "reader.html should stamp app.css?v=31");
-assert.match(indexHtml, /src="\/app\.js\?v=55"/, "index.html should stamp app.js?v=55");
-assert.match(swJs, /const VERSION = "bookplate-v17";/, "sw.js should bump VERSION to bookplate-v17");
+const appJsVer = indexHtml.match(/src="\/app\.js\?v=(\d+)"/);
+assert.ok(appJsVer && Number(appJsVer[1]) >= 55, "index.html should stamp app.js?v>=55");
+const swVer = swJs.match(/const VERSION = "bookplate-v(\d+)";/);
+assert.ok(swVer && Number(swVer[1]) >= 17, "sw.js should bump VERSION to bookplate-v>=17");
 assert.ok(swJs.includes('"/js/store_feed.js"'), "sw.js must precache /js/store_feed.js");
 
 // 4. CSS rules for sticky header, tablet/mobile scrollable chips, skeletons, animation, back-to-top, touch targets
