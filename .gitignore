@@ -8,4 +8,5 @@ __pycache__/
 agents/plans
 .agents/
 .pi/
+.serena/
 *.swp

@@ -351,6 +351,30 @@ class Phase3Tests(unittest.TestCase):
             res = asyncio.run(main.define_word("book", user=self.u1))
             self.assertEqual(res["meanings"], [{"part": "noun", "definition": "A test."}])
 
+    def test_bulk_delete_skips_invisible_and_missing_books(self):
+        sha_own = "e" * 64
+        sha_other = "f" * 64
+        with db.conn() as con:
+            owned_bid = con.execute(
+                "INSERT INTO books(sha256, ext, size, title, added_by) VALUES(?,?,?,?,?)",
+                (sha_own, "epub", 10, "Bulk Own", self.u1["id"]),
+            ).lastrowid
+            con.execute("INSERT INTO user_books(user_id, book_id) VALUES(?,?)", (self.u1["id"], owned_bid))
+            other_bid = con.execute(
+                "INSERT INTO books(sha256, ext, size, title, added_by) VALUES(?,?,?,?,?)",
+                (sha_other, "epub", 10, "Bulk Other", self.u2["id"]),
+            ).lastrowid
+            con.execute("INSERT INTO user_books(user_id, book_id) VALUES(?,?)", (self.u2["id"], other_bid))
+
+        res = main.bulk_books(
+            main.BulkBooksReq(book_ids=[owned_bid, other_bid, 999999], action="delete"),
+            user=self.u1,
+        )
+        self.assertEqual(res, {"ok": True, "affected": 1})
+        with db.conn() as con:
+            self.assertIsNone(con.execute("SELECT 1 FROM books WHERE id=?", (owned_bid,)).fetchone())
+            self.assertIsNotNone(con.execute("SELECT 1 FROM books WHERE id=?", (other_bid,)).fetchone())
+
 
 if __name__ == "__main__":
     unittest.main()
