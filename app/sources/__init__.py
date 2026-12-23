@@ -23,6 +23,26 @@ class SourceUnavailable(SourceError):
     """Transient mirror/network/bot-check/quota error — retryable."""
 
 
+class SourceQuotaExhausted(SourceUnavailable):
+    """Quota exhausted error carrying an optional UTC reset timestamp."""
+
+    def __init__(self, message: str = "quota exhausted", reset_at: str | None = None) -> None:
+        super().__init__(message)
+        self.reset_at = reset_at or None
+
+
+def parse_size(s: str | None) -> int | None:
+    """'1.8 MB' -> bytes (approximate; display strings round). None if unparseable."""
+    try:
+        m = re.match(r"([\d.]+)\s*(B|kB|MB|GB|TB)", (s or "").strip(), re.I)
+        if not m:
+            return None
+        mult = {"b": 1, "kb": 10**3, "mb": 10**6, "gb": 10**9, "tb": 10**12}[m.group(2).lower()]
+        return int(float(m.group(1)) * mult)
+    except ValueError:  # e.g. "1.2.3 MB" — malformed input must not crash the worker
+        return None
+
+
 _LANG_ALIASES: dict[str, tuple[str, ...]] = {
     "en": ("en", "eng", "english"),
     "vi": ("vi", "vie", "vietnamese", "tiếng việt"),
@@ -302,12 +322,14 @@ __all__ = [
     "LibGenSource",
     "SourceConfigError",
     "SourceError",
+    "SourceQuotaExhausted",
     "SourceRegistry",
     "SourceUnavailable",
     "ZLibrarySource",
     "libgen_source",
     "matches_language",
     "normalize_language",
+    "parse_size",
     "registry",
     "zlib_source",
 ]

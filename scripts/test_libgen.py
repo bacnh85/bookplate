@@ -665,7 +665,7 @@ class MainWiringTests(unittest.TestCase):
 
         with mock.patch.object(self.main.libgen_source, "download", fake_download), \
              mock.patch.object(self.main, "_ingest", fake_ingest), \
-             mock.patch.object(self.main, "_zlib_download", fail_zlib):
+             mock.patch.object(self.main.zlib_source, "download", fail_zlib):
             run(self.main._run_job(lg_job))
 
         self.assertEqual(len(ingested), 1)

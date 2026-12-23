@@ -1,0 +1,5 @@
+[tool.ruff.lint]
+# Critical runtime errors: syntax errors, invalid print/assert, undefined names.
+# Wider rules (F401/F841, S608) have pre-existing hits across legacy modules
+# and test teardowns and can be enabled incrementally as files are touched.
+select = ["E9", "F63", "F7", "F82"]

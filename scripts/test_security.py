@@ -32,7 +32,8 @@ os.environ["BOOKPLATE_ADMIN_USER"] = "rootadmin"
 os.environ["BOOKPLATE_ADMIN_PASS"] = "bootpass1"
 
 from app import auth, kindle, main, metadata, oidc, settings  # noqa: E402
-from app.zlib_client import Zlib, ZlibUnavailable  # noqa: E402
+from app.sources import SourceConfigError  # noqa: E402
+from app.sources.zlibrary import AccountContext, ZLibrarySource  # noqa: E402
 
 JPEG_1PX = base64.b64decode(
     "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAP//////////////////////////////"
@@ -484,18 +485,37 @@ class SecurityUnitTests(unittest.TestCase):
     def test_zlib_cli_option_terminator_and_id_check(self):
         calls = []
 
-        async def fake_run(self, *args, **k):
-            calls.append(args)
-            return 0, '{"books": []}', ""
+        class FakeTransport:
+            def is_available(self) -> bool:
+                return True
 
-        with mock.patch("app.zlib_client.shutil.which", return_value="/usr/bin/zlib"), \
-                mock.patch.object(Zlib, "_ensure_session", mock.AsyncMock()), \
-                mock.patch.object(Zlib, "_run_authed", fake_run):
-            asyncio.run(Zlib().search_page("--evil"))
-        self.assertEqual(calls[0][-2:], ("--", "--evil"))
+            async def run(self, account: AccountContext, *args: str, timeout: float = 90):
+                calls.append(args)
+                if args[0] == "login":
+                    return 0, "", ""
+                return 0, '{"books": []}', ""
 
-        with self.assertRaises(ZlibUnavailable):
-            asyncio.run(Zlib().download("-flag"))
+            async def download(self, account: AccountContext, book_id: str, out_dir, on_progress=None, expected_size=None, timeout: float = 600):
+                return 0, "", ""
+
+            async def http_get(self, url: str, *, params=None, cookies=None, headers=None, timeout: float = 20.0):
+                return 404, '{"success": 0}'
+
+        sess_root = pathlib.Path(tempfile.mkdtemp(prefix="bookplate-sec-zsess-"))
+        src = ZLibrarySource(transport=FakeTransport(), session_root=sess_root)
+        acc = src.create_account("Sec", "sec@example.com", "pw", "https://m.test")
+        try:
+            asyncio.run(src.search_page("--evil"))
+            search_calls = [c for c in calls if c[0] == "search"]
+            self.assertEqual(search_calls[0][-2:], ("--", "--evil"))
+
+            with self.assertRaises(SourceConfigError):
+                asyncio.run(src.download("-flag"))
+        finally:
+            import shutil
+
+            src.delete_account(acc["id"])
+            shutil.rmtree(sess_root, ignore_errors=True)
 
 
 if __name__ == "__main__":

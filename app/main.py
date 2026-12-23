@@ -25,7 +25,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 
 from . import ai, broadcast, db, epub_tools, ingest_watch, metadata, oidc, opds, services, settings
-from .sources import SourceConfigError, SourceUnavailable, libgen_source, registry, zlib_source
+from .sources import SourceConfigError, SourceError, SourceQuotaExhausted, SourceUnavailable, libgen_source, parse_size, registry, zlib_source
 from .sources.libgen import DEFAULT_MIRRORS as LIBGEN_DEFAULT_MIRRORS, validate_mirror_urls
 from .auth import (
     AdminDep,
@@ -57,9 +57,6 @@ from .routers import reader_tools as reader_tools_router
 from .routers import sharing as sharing_router
 from .routers import smart_shelves as smart_shelves_router
 from .webfetch import MAX_COVER_BYTES, _fetch_bytes, _resolve_public_ip
-from .zlib_client import ZlibConfigError, ZlibUnavailable, parse_size, zlib, with_account
-from . import zlib_accounts
-from . import zlib_eapi
 
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
 TMP_DIR = db.DATA_DIR / "tmp"
@@ -82,7 +79,7 @@ async def lifespan(_app: FastAPI):
                     "WHERE status IN ('downloading','processing')")
     broadcast.recover_interrupted_broadcasts()
     worker = asyncio.create_task(download_worker())
-    poller = asyncio.create_task(_quota_poller())
+    poller = asyncio.create_task(zlib_source.run_quota_poller())
     watcher = asyncio.create_task(ingest_watch.ingest_watcher(_ingest))
     bc_worker = asyncio.create_task(broadcast.broadcast_worker())
     # the mounted MCP app's session manager needs its lifespan run explicitly —
@@ -457,9 +454,13 @@ def me(user=UserDep):
             "oidc_name": oidc.display_name(),
             "smtp_ready": smtp_ready(),
             "kindle": bool(smtp_ready() and devices), "devices": devices,
-            "sources": {"zlib": zlib_accounts.configured(),
+            "sources": {"zlib": zlib_source.enabled,
                         "libgen": libgen_source.enabled,
-                        "zlib_domain": settings.get("zlib.domain"),
+                        "zlib_domain": (
+                            str(enabled[0]["domain"] or "")
+                            if (enabled := zlib_source.enabled_accounts())
+                            else ""
+                        ),
                         "libgen_mirrors": libgen_source.mirrors(),
                         "ai": ai.ai_enabled(),
                         "items": registry.describe()}}
@@ -2071,7 +2072,7 @@ async def zlib_search(q: str, page: int = 1, ext: str = "", lang: str = "", user
         )
     except SourceConfigError as e:
         raise HTTPException(400, str(e))
-    except (ZlibUnavailable, SourceUnavailable) as e:
+    except SourceUnavailable as e:
         raise HTTPException(503, str(e))
     j["results"] = _mark_shelf_rows(user["id"], j["results"])
     return j
@@ -2081,28 +2082,7 @@ async def zlib_search(q: str, page: int = 1, ext: str = "", lang: str = "", user
 async def zlib_limits(user=UserDep):
     """Aggregate pool view: users see remaining/allowed across all enabled
     accounts, not credentials. Cached quota only — no CLI spawns per view."""
-    total_remaining = total_allowed = 0
-    accounts = []
-    for a in zlib_accounts.enabled_accounts():
-        q = zlib_accounts.cached_quota(a["id"], ttl=None)  # cache-only, cheap
-        remaining = q["remaining"] if q else None
-        allowed = q["allowed"] if q else None
-        accounts.append({"id": a["id"], "label": a["label"],
-                         "email": zlib_accounts._mask_email(a["email"]),
-                         "daily_remaining": remaining, "daily_allowed": allowed,
-                         "reset_at": q["reset_at"] if q else "",
-                         "error": a["last_error"]})
-        if isinstance(remaining, int):
-            total_remaining += remaining
-        if isinstance(allowed, int):
-            total_allowed += allowed
-    if not accounts:  # no pool — fall back to a live legacy probe
-        try:
-            return await zlib.limits()
-        except ZlibUnavailable as e:
-            raise HTTPException(503, str(e))
-    return {"total_remaining": total_remaining, "total_allowed": total_allowed,
-            "accounts": accounts}
+    return zlib_source.quota_summary()
 
 
 class ZlibQueueReq(BaseModel):
@@ -2682,66 +2662,6 @@ def admin_put_settings(req: SettingsReq, admin=AdminDep):
 
 # ---------- admin: z-library account management ----------
 
-def _account_ctx(a) -> dict:
-    """Runtime ctx handed to with_account(): CLI env sandbox + credentials."""
-    return {"id": a["id"], "dir": str(zlib_accounts.account_dir(a["id"])),
-            "domain": a["domain"], "creds": (a["email"], a["password"])}
-
-
-def _first_account() -> sqlite3.Row | None:
-    accs = zlib_accounts.enabled_accounts()
-    return accs[0] if accs else None
-
-
-async def _account_limits(a: dict | None = None) -> dict:
-    """Profile for one account (pool ctx) or the legacy host session.
-    Snapshot each pool account's result into the quota cache + ledger."""
-    if a is None:
-        return await zlib.limits()
-    async with zlib_accounts.POOL_LOCK:
-        limits = await with_account(a, zlib.limits)
-    zlib_accounts.snapshot(a["id"], limits)
-    return limits
-
-
-async def _quota_poller():
-    """Keep the pool quota cache warm: probe stale accounts at startup, then
-    every PROFILE_TTL (the cache is in-memory and dies with the process).
-    Legacy (no pool) mode is untouched — /api/zlib/limits live-probes then."""
-    while True:
-        for a in zlib_accounts.enabled_accounts():
-            if zlib_accounts.cached_quota(a["id"]):
-                continue  # fresh within TTL — skip the CLI spawn
-            try:
-                await _account_limits(_account_ctx(a))
-            except ZlibUnavailable as e:
-                zlib_accounts.note_failure(a["id"], str(e))  # surface in admin UI
-            except Exception:
-                pass  # never let one account kill the loop
-        await asyncio.sleep(zlib_accounts.PROFILE_TTL)
-
-
-async def _account_history(page: int, fmt: str, a: dict | None) -> dict:
-    if a is None:
-        return await zlib.history(page=page, fmt=fmt)
-    async with zlib_accounts.POOL_LOCK:
-        return await with_account(a, zlib.history, page, fmt)
-
-
-async def _account_search_page(q: str, page: int = 1, ext: str = "", count: int = 20) -> dict:
-    """Search Z-Library using an enabled pool account (under POOL_LOCK) if
-    configured, else fall back to the legacy host session."""
-    a = _first_account()
-    if a is None:
-        return await zlib.search_page(q, count=count, page=page, ext=ext)
-    ctx = _account_ctx(a)
-    async with zlib_accounts.POOL_LOCK:
-        return await with_account(ctx, zlib.search_page, q, count=count, page=page, ext=ext)
-
-
-zlib_source.set_search_fn(_account_search_page)
-
-
 class LibgenTestReq(BaseModel):
     mirrors: str = ""
 
@@ -2760,17 +2680,7 @@ async def admin_test_libgen_mirrors(req: LibgenTestReq = Body(default=LibgenTest
 
 @app.get("/api/admin/zlib/accounts")
 def admin_zlib_accounts(admin=AdminDep):
-    out = []
-    for a in zlib_accounts.accounts():
-        d = dict(a)
-        d.pop("password", None)  # never leaves the server
-        d["email_masked"] = zlib_accounts._mask_email(a["email"])
-        q = zlib_accounts.cached_quota(a["id"], ttl=None)
-        d["daily_remaining"] = q["remaining"] if q else None
-        d["daily_allowed"] = q["allowed"] if q else None
-        d["reset_at"] = q["reset_at"] if q else ""
-        out.append(d)
-    return out
+    return zlib_source.list_accounts_public()
 
 
 class ZlibAccountReq(BaseModel):
@@ -2783,7 +2693,7 @@ class ZlibAccountReq(BaseModel):
 class ZlibAccountPatch(BaseModel):
     label: str | None = None
     email: str | None = None
-    password: str | None = None  # empty string clears; None = untouched
+    password: str | None = None  # empty string = no-op; None = untouched
     domain: str | None = None
     enabled: bool | None = None
 
@@ -2794,17 +2704,17 @@ async def admin_zlib_account_add(req: ZlibAccountReq, admin=AdminDep):
     if not email or not req.password:
         raise HTTPException(400, "email and password required")
     try:
-        a = zlib_accounts.create(req.label.strip(), email, req.password,
-                                 req.domain.strip())
+        a = zlib_source.create_account(req.label.strip(), email, req.password,
+                                       req.domain.strip())
     except ValueError as e:
         raise HTTPException(409, str(e))
     # one-time login right away: a bad password/domain is reported at creation,
     # not by the download worker at 3am
-    if zlib.enabled:
+    if zlib_source.cli_available:
         try:
-            await _account_limits(_account_ctx(a))
-        except ZlibUnavailable as e:
-            zlib_accounts.note_failure(a["id"], str(e))
+            await zlib_source.account_limits(a["id"])
+        except SourceError as e:
+            zlib_source.note_failure(a["id"], str(e))
     services.log_audit(admin, "admin.zlib.add", f"account:{a['id']}")
     return {"id": a["id"]}
 
@@ -2812,31 +2722,21 @@ async def admin_zlib_account_add(req: ZlibAccountReq, admin=AdminDep):
 @app.patch("/api/admin/zlib/accounts/{account_id}")
 async def admin_zlib_account_patch(account_id: int, req: ZlibAccountPatch,
                                    admin=AdminDep):
-    a = zlib_accounts.get(account_id)
-    if not a:
+    if not zlib_source.get_account(account_id):
         _raise404()
     fields = {k: v for k, v in req.model_dump().items() if v is not None}
-    if "email" in fields:
-        fields["email"] = fields["email"].strip().lower()
-    if "domain" in fields:
-        fields["domain"] = fields["domain"].strip()
-    if "password" in fields and not fields["password"]:
-        del fields["password"]  # empty patch = no-op (secrets never blank by accident)
-    if fields:
-        async with zlib_accounts.POOL_LOCK:
-            try:
-                zlib_accounts.update(account_id, **fields)
-            except sqlite3.IntegrityError:
-                raise HTTPException(409, "email already configured in pool")
-            zlib_accounts.delete_session_cache(account_id)
+    try:
+        await zlib_source.patch_account(account_id, **fields)
+    except ValueError as e:
+        raise HTTPException(409, str(e))
     return {"ok": True}
 
 
 @app.delete("/api/admin/zlib/accounts/{account_id}")
-def admin_zlib_account_delete(account_id: int, admin=AdminDep):
-    if not zlib_accounts.get(account_id):
+async def admin_zlib_account_delete(account_id: int, admin=AdminDep):
+    if not zlib_source.get_account(account_id):
         _raise404()
-    zlib_accounts.delete(account_id)
+    await zlib_source.remove_account(account_id)
     services.log_audit(admin, "admin.zlib.delete", f"account:{account_id}")
     return {"ok": True}
 
@@ -2844,60 +2744,52 @@ def admin_zlib_account_delete(account_id: int, admin=AdminDep):
 @app.post("/api/admin/zlib/accounts/{account_id}/verify")
 async def admin_zlib_account_verify(account_id: int, admin=AdminDep):
     """One-time login + profile probe: the ledger entry IS the health report."""
-    a = zlib_accounts.get(account_id)
-    if not a:
+    if not zlib_source.get_account(account_id):
         _raise404()
-    if not zlib.enabled:
+    if not zlib_source.cli_available:
         raise HTTPException(503, "zlib CLI not installed")
     try:
-        limits = await _account_limits(_account_ctx(a))
-        zlib_accounts.clear_error(account_id)
-        return {"ok": True, "daily_remaining": limits.get("daily_remaining"),
-                "daily_allowed": limits.get("daily_allowed")}
-    except ZlibUnavailable as e:
-        zlib_accounts.note_failure(account_id, str(e))
+        return await zlib_source.verify_account(account_id)
+    except SourceError as e:
         raise HTTPException(503, str(e))
 
 
 @app.get("/api/admin/zlib/usage")
 def admin_zlib_usage(limit: int = 100, admin=AdminDep):
-    return zlib_accounts.usage(limit)
+    return zlib_source.usage(limit)
 
 
 @app.get("/api/admin/zlib/limits")
 async def admin_zlib_limits(account_id: int = 0, admin=AdminDep):
-    a = zlib_accounts.get(account_id) if account_id else _first_account()
     try:
-        return await _account_limits(_account_ctx(a) if a else None)
-    except ZlibUnavailable as e:
+        return await zlib_source.account_limits(account_id or None)
+    except SourceError as e:
         raise HTTPException(503, str(e))
 
 
 @app.get("/api/admin/zlib/history")
 async def admin_zlib_history(page: int = 1, fmt: str = "", account_id: int = 0,
                              admin=AdminDep):
-    a = zlib_accounts.get(account_id) if account_id else _first_account()
     try:
-        return await _account_history(page, fmt, _account_ctx(a) if a else None)
-    except ZlibUnavailable as e:
+        return await zlib_source.account_history(page=page, fmt=fmt,
+                                                 account_id=account_id or None)
+    except SourceError as e:
         raise HTTPException(503, str(e))
 
 
 @app.get("/api/admin/zlib/library")
 async def admin_zlib_library(page: int = 1, account_id: int = 0, admin=AdminDep):
-    a = zlib_accounts.get(account_id) if account_id else _first_account()
     try:
-        return await zlib_eapi.library(page=page, account_id=a["id"] if a else None)
-    except ZlibUnavailable as e:
+        return await zlib_source.library(page=page, account_id=account_id or None)
+    except SourceError as e:
         raise HTTPException(503, str(e))
 
 
 @app.get("/api/admin/zlib/booklists")
 async def admin_zlib_booklists(account_id: int = 0, admin=AdminDep):
-    a = zlib_accounts.get(account_id) if account_id else _first_account()
     try:
-        return await zlib_eapi.booklists(account_id=a["id"] if a else None)
-    except ZlibUnavailable as e:
+        return await zlib_source.booklists(account_id=account_id or None)
+    except SourceError as e:
         raise HTTPException(503, str(e))
 
 
@@ -2967,98 +2859,33 @@ def _make_progress_cb(jid: int):
     return _on_progress
 
 
-async def _zlib_download(job: dict, jid: int) -> tuple[bytes, dict]:
-    """Download via the account pool: rotate through enabled accounts until one
-    has quota (profile-probed under the pool lock), download, ledger the result.
-    All accounts exhausted/cold -> waiting_quota at the earliest reset; total
-    config failure (no accounts at all) -> legacy host session, as before."""
-    tried: set[int] = set()
-    last_err: Exception | None = None
-    on_progress = _make_progress_cb(jid)
-    while True:
-        acc = zlib_accounts.pick_next(exclude=tried)
-        if acc is None:  # pool dry (or empty -> legacy host session below)
-            break
-        tried.add(acc["id"])
-        ctx = _account_ctx(acc)
-        try:
-            async with zlib_accounts.POOL_LOCK:
-                limits = await with_account(ctx, zlib.limits)
-            zlib_accounts.snapshot(acc["id"], limits)
-            if isinstance(limits.get("daily_remaining"), int) and limits["daily_remaining"] <= 0:
-                continue  # account dry — try the next one
-            async with zlib_accounts.POOL_LOCK:
-                data, meta = await with_account(
-                    ctx, zlib.download, job["zlib_id"],
-                    on_progress=on_progress,
-                    expected_size=parse_size(job["size_text"]))
-            q = zlib_accounts.cached_quota(acc["id"], ttl=None)
-            if q and isinstance(q.get("remaining"), int) and q["remaining"] > 0:
-                q["remaining"] -= 1  # profile re-probe is pointless — the download just proved it
-            zlib_accounts.record_event(acc["id"], "download_ok", detail=job["title"][:200])
-            zlib_accounts.clear_error(acc["id"])
-            return data, meta
-        except ZlibUnavailable as e:
-            last_err = e
-            zlib_accounts.note_failure(acc["id"], str(e))
-            zlib_accounts.record_event(acc["id"], "download_fail", detail=str(e))
-            if zlib_accounts.QUOTA_ERR.search(str(e)):
-                continue  # quota-shaped: this account is done for today — next one
-            raise  # mirror/network trouble: normal backoff ladder, don't rotate
-    reset = zlib_accounts.pool_exhausted()
-    if reset:
-        zlib_accounts.record_event(0, "cooldown", detail=f"pool exhausted, resume {reset}")
-        _job_update(jid, status="waiting_quota", next_attempt_at=max(_now_str(), reset),
-                    error=f"all Z-Library accounts exhausted — waiting for the daily reset ({reset})")
-        raise _StopJob()  # waiting_quota already recorded — skip the backoff ladder
-    if tried:
-        raise last_err or ZlibUnavailable("no usable Z-Library account")
-    # legacy: no pool configured — old single-account behavior (quota probe + download)
-    try:
-        limits = await zlib.limits()
-        if isinstance(limits.get("daily_remaining"), int) and limits["daily_remaining"] <= 0:
-            _job_update(jid, status="waiting_quota", next_attempt_at=_now_str(QUOTA_RECHECK_MIN),
-                        error="daily Z-Library quota exhausted — waiting for the reset")
-            raise _StopJob()
-    except ZlibUnavailable:
-        pass  # quota probe failed — attempt the download anyway
-    return await zlib.download(
-        job["zlib_id"],
-        on_progress=on_progress,
-        expected_size=parse_size(job["size_text"]))
-
-
-class _StopJob(Exception):
-    """Internal: job state was fully handled (waiting_quota) — not an error."""
-
-
 async def _run_job(job: dict) -> None:
     jid = job["id"]
     src_id = (job.get("source") or "zlibrary").strip().lower()
     adapter = registry.get(src_id)
+    if adapter is None:
+        _job_update(
+            jid,
+            status="failed",
+            error=f"source '{src_id}' is no longer available",
+            next_attempt_at=None,
+        )
+        return
     try:
-        if src_id in ("zlibrary", "zlib"):
-            data, meta = await _zlib_download(job, jid)
-        elif adapter is None:
-            _job_update(
-                jid,
-                status="failed",
-                error=f"source '{src_id}' is no longer available",
-                next_attempt_at=None,
-            )
-            return
-        else:
-            data, meta = await adapter.download(
-                job["zlib_id"],
-                on_progress=_make_progress_cb(jid),
-                expected_size=parse_size(job["size_text"]),
-            )
-    except (ZlibConfigError, SourceConfigError) as e:
+        data, meta = await adapter.download(
+            job["zlib_id"],
+            on_progress=_make_progress_cb(jid),
+            expected_size=parse_size(job["size_text"]),
+        )
+    except SourceConfigError as e:
         _job_update(jid, status="failed", error=str(e)[:300], next_attempt_at=None)
         return
-    except _StopJob:
-        return  # job state (waiting_quota) already recorded by the pool logic
-    except (ZlibUnavailable, SourceUnavailable) as e:
+    except SourceQuotaExhausted as e:
+        next_at = max(_now_str(), e.reset_at) if e.reset_at else _now_str(QUOTA_RECHECK_MIN)
+        _job_update(jid, status="waiting_quota", next_attempt_at=next_at,
+                    error=str(e)[:300], bytes_done=None, bytes_total=None)
+        return
+    except SourceUnavailable as e:
         _job_backoff(jid, job, e)
         return
     _job_update(jid, status="processing", bytes_done=None, bytes_total=None)

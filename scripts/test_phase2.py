@@ -20,7 +20,8 @@ db.DB_PATH = _TMP / "ebook.db"
 os.environ["BOOKPLATE_ADMIN_USER"] = "rootadmin"
 os.environ["BOOKPLATE_ADMIN_PASS"] = "bootpass1"
 
-from app import main, metadata, storage, zlib_accounts, zlib_client  # noqa: E402
+from app import main, metadata, storage  # noqa: E402
+from app.sources.zlibrary import AccountContext, CliZlibTransport, ZLibrarySource  # noqa: E402
 from app.auth import hash_password  # noqa: E402
 from fastapi import HTTPException  # noqa: E402
 
@@ -181,19 +182,21 @@ class Phase2Tests(unittest.TestCase):
         # Unmatched quotes should not raise sqlite3.OperationalError
         self.assertIsInstance(main.list_books(q='"unmatched QuasarMoonlight', user=self.u1), list)
 
-    def test_zlib_contextvar_and_cancel(self):
-        ctx1 = {"id": 1, "dir": "/tmp/z1", "domain": "https://one.example", "creds": ("a", "1")}
-        ctx2 = {"id": 2, "dir": "/tmp/z2", "domain": "https://two.example", "creds": ("b", "2")}
+    def test_zlib_account_context_isolation_and_cancel(self):
+        import pathlib
+
+        ctx1 = AccountContext(id=1, dir=pathlib.Path("/tmp/z1"), domain="https://one.example", email="a", password="1")
+        ctx2 = AccountContext(id=2, dir=pathlib.Path("/tmp/z2"), domain="https://two.example", email="b", password="2")
+        transport = CliZlibTransport()
 
         async def run():
             async def probe(ctx):
-                async def inner():
-                    await asyncio.sleep(0.02)
-                    return str(zlib_client._cfg_dir()), zlib_client.zlib._domain(), zlib_client.zlib._creds()
-                return await zlib_client.with_account(ctx, inner)
+                await asyncio.sleep(0.02)
+                env = transport._env(ctx)
+                return env["XDG_CONFIG_HOME"], env["ZLIB_DOMAIN"], (ctx.email, ctx.password)
             r1, r2 = await asyncio.gather(probe(ctx1), probe(ctx2))
-            self.assertEqual(r1, ("/tmp/z1/.config/zlib", "https://one.example", ("a", "1")))
-            self.assertEqual(r2, ("/tmp/z2/.config/zlib", "https://two.example", ("b", "2")))
+            self.assertEqual(r1, ("/tmp/z1/.config", "https://one.example", ("a", "1")))
+            self.assertEqual(r2, ("/tmp/z2/.config", "https://two.example", ("b", "2")))
 
         asyncio.run(run())
 
@@ -208,8 +211,8 @@ class Phase2Tests(unittest.TestCase):
         proc.communicate = never_finishes
 
         async def test_cancel():
-            with mock.patch.object(zlib_client.zlib, "_spawn", new=mock.AsyncMock(return_value=proc)):
-                task = asyncio.create_task(zlib_client.zlib._run("search", "q"))
+            with mock.patch("app.sources.zlibrary.asyncio.create_subprocess_exec", new=mock.AsyncMock(return_value=proc)):
+                task = asyncio.create_task(transport.run(ctx1, "search", "q"))
                 await asyncio.sleep(0.02)
                 task.cancel()
                 with self.assertRaises(asyncio.CancelledError):
@@ -220,14 +223,13 @@ class Phase2Tests(unittest.TestCase):
         proc.wait.assert_awaited_once()
 
     def test_zlib_accounts_month_and_year_rollover(self):
-        with mock.patch("app.zlib_accounts.datetime") as mdt:
-            mdt.now.return_value = dt.datetime(2026, 1, 31, 23, 30, 0, tzinfo=dt.timezone.utc)
-            self.assertEqual(zlib_accounts._next_utc_midnight(), "2026-02-01 00:00:00")
-            self.assertEqual(zlib_accounts.reset_at("01:15"), "2026-02-01 01:15:00")
+        src_jan = ZLibrarySource(utc_now_fn=lambda: dt.datetime(2026, 1, 31, 23, 30, 0, tzinfo=dt.timezone.utc))
+        self.assertEqual(src_jan.reset_at(""), "2026-02-01 00:00:00")
+        self.assertEqual(src_jan.reset_at("01:15"), "2026-02-01 01:15:00")
 
-            mdt.now.return_value = dt.datetime(2026, 12, 31, 23, 30, 0, tzinfo=dt.timezone.utc)
-            self.assertEqual(zlib_accounts._next_utc_midnight(), "2027-01-01 00:00:00")
-            self.assertEqual(zlib_accounts.reset_at("00:30"), "2027-01-01 00:30:00")
+        src_dec = ZLibrarySource(utc_now_fn=lambda: dt.datetime(2026, 12, 31, 23, 30, 0, tzinfo=dt.timezone.utc))
+        self.assertEqual(src_dec.reset_at(""), "2027-01-01 00:00:00")
+        self.assertEqual(src_dec.reset_at("00:30"), "2027-01-01 00:30:00")
 
     def test_storage_mkdir_false_and_lin_locks_bound(self):
         missing_sha = "z" * 64
@@ -305,55 +307,72 @@ class Phase2Tests(unittest.TestCase):
         self.assertEqual(col["books"][0]["rating"], 5)
 
     def test_zlib_pool_autoheal_and_download_cleanup(self):
-        acc = zlib_accounts.create("Pool1", "pool1@example.com", "pw", "https://dead.example")
-        ctx = {"id": acc["id"], "dir": str(zlib_accounts.account_dir(acc["id"])),
-               "domain": acc["domain"], "creds": ("pool1@example.com", "pw")}
+        import pathlib
+        import shutil
 
-        async def test_heal():
-            calls = []
+        class FakeHealTransport:
+            def is_available(self) -> bool:
+                return True
 
-            async def fake_run(*args, timeout=90):
-                calls.append(args)
+            async def run(self, account: AccountContext, *args: str, timeout: float = 90):
                 if args[0] == "doctor":
                     return 0, '[{"status":"healthy","domain":"https://good.example"}]', ""
                 if "--domain" in args and args[args.index("--domain") + 1] == "https://dead.example":
                     return 1, "", "bad mirror"
+                return 0, '{"daily_allowed": 10, "daily_remaining": 5}', ""
+
+            async def download(self, account: AccountContext, book_id: str, out_dir, on_progress=None, expected_size=None, timeout: float = 600):
                 return 0, "", ""
 
-            with mock.patch.object(zlib_client.zlib, "_run", side_effect=fake_run):
-                await zlib_client.with_account(ctx, zlib_client.zlib._login)
-            self.assertEqual(ctx["domain"], "https://good.example")
-            self.assertEqual(zlib_accounts.get(acc["id"])["domain"], "https://good.example")
+            async def http_get(self, url: str, *, params=None, cookies=None, headers=None, timeout: float = 20.0):
+                return 404, '{"success": 0}'
 
-        asyncio.run(test_heal())
+        prev_transport = main.zlib_source.set_transport(FakeHealTransport())
+        try:
+            acc = main.zlib_source.create_account("Pool1", "pool1@example.com", "pw", "https://dead.example")
 
-        # If on_progress raises inside zlib.download, subprocess must be killed & waited
-        proc = mock.MagicMock()
-        proc.returncode = None
-        proc.kill = mock.MagicMock(side_effect=lambda: setattr(proc, "returncode", -9))
-        proc.wait = mock.AsyncMock(return_value=-9)
+            async def test_heal():
+                await main.zlib_source.account_limits(acc["id"])
+                self.assertEqual(main.zlib_source.get_account(acc["id"])["domain"], "https://good.example")
 
-        async def slow_comm():
-            await asyncio.sleep(5)
-            return b"", b""
-        proc.communicate = slow_comm
+            asyncio.run(test_heal())
 
-        async def test_dl_cleanup():
-            with mock.patch.object(zlib_client.zlib, "_ensure_session", new=mock.AsyncMock()), \
-                 mock.patch.object(zlib_client.zlib, "_spawn", new=mock.AsyncMock(return_value=proc)):
-                with self.assertRaises(RuntimeError):
-                    await zlib_client.zlib.download("123", on_progress=lambda d, t: (_ for _ in ()).throw(RuntimeError("boom")))
+            # If on_progress raises inside CliZlibTransport.download, subprocess must be killed & waited
+            proc = mock.MagicMock()
+            proc.returncode = None
+            proc.kill = mock.MagicMock(side_effect=lambda: setattr(proc, "returncode", -9))
+            proc.wait = mock.AsyncMock(return_value=-9)
 
-        asyncio.run(test_dl_cleanup())
-        proc.kill.assert_called_once()
-        proc.wait.assert_awaited_once()
+            async def slow_comm():
+                await asyncio.sleep(5)
+                return b"", b""
+            proc.communicate = slow_comm
 
-        # Duplicate email patch returns 409 instead of 500
-        acc2 = zlib_accounts.create("Pool2", "pool2@example.com", "pw", "https://good.example")
-        with self.assertRaises(HTTPException) as cm:
-            asyncio.run(main.admin_zlib_account_patch(
-                acc2["id"], main.ZlibAccountPatch(email="pool1@example.com"), admin={"role": "admin"}))
-        self.assertEqual(cm.exception.status_code, 409)
+            ctx = main.zlib_source.account_context(main.zlib_source.get_account(acc["id"]))
+            out_dir = pathlib.Path(tempfile.mkdtemp(prefix="bookplate-p2-dl-"))
+            try:
+                async def test_dl_cleanup():
+                    with mock.patch("app.sources.zlibrary.asyncio.create_subprocess_exec", new=mock.AsyncMock(return_value=proc)):
+                        with self.assertRaises(RuntimeError):
+                            await CliZlibTransport().download(
+                                ctx, "123", out_dir,
+                                on_progress=lambda d, t: (_ for _ in ()).throw(RuntimeError("boom")),
+                            )
+
+                asyncio.run(test_dl_cleanup())
+            finally:
+                shutil.rmtree(out_dir, ignore_errors=True)
+            proc.kill.assert_called_once()
+            proc.wait.assert_awaited_once()
+
+            # Duplicate email patch returns 409 instead of 500
+            acc2 = main.zlib_source.create_account("Pool2", "pool2@example.com", "pw", "https://good.example")
+            with self.assertRaises(HTTPException) as cm:
+                asyncio.run(main.admin_zlib_account_patch(
+                    acc2["id"], main.ZlibAccountPatch(email="pool1@example.com"), admin={"role": "admin"}))
+            self.assertEqual(cm.exception.status_code, 409)
+        finally:
+            main.zlib_source.set_transport(prev_transport)
 
 
 if __name__ == "__main__":

@@ -11,9 +11,9 @@ import os
 import pathlib
 import sys
 import tempfile
-import threading
 import unittest
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import httpx
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 
@@ -54,7 +54,8 @@ def own_book(uid, bid):
 # ---------- stub OpenAI-compatible endpoint ----------
 
 class StubAI:
-    """Scripted /chat/completions: each call pops a step. Steps are dicts:
+    """Scripted /chat/completions via httpx.MockTransport: each call pops a step.
+    Steps are dicts:
     {"tool": {...args...}}  → assistant message with a tool_call
     {"text": "..."}         → plain assistant message
     {"status": 400, "body": "..."} → error response
@@ -63,45 +64,31 @@ class StubAI:
     def __init__(self):
         self.steps = []
         self.requests = []
-        self.srv = ThreadingHTTPServer(("127.0.0.1", 0), self._handler())
-        self.thread = threading.Thread(target=self.srv.serve_forever, daemon=True)
-        self.thread.start()
+        self._transport = httpx.MockTransport(self._handle)
+        self._prev_transport = ai.set_http_transport(self._transport)
 
     @property
     def url(self):
-        return f"http://127.0.0.1:{self.srv.server_address[1]}/v1"
+        return "http://stub-ai.test/v1"
 
-    def _handler(self):
-        stub = self
-
-        class H(BaseHTTPRequestHandler):
-            def do_POST(self):
-                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-                stub.requests.append(body)
-                step = stub.steps.pop(0) if stub.steps else {"text": "stub default"}
-                self.send_response(step.get("status", 200))
-                self.send_header("Content-Type", "application/json")
-                self.end_headers()
-                if "status" in step:
-                    self.wfile.write(json.dumps({"error": step["body"]}).encode())
-                    return
-                if "tool" in step:
-                    msg = {"role": "assistant", "content": None, "tool_calls": [{
-                        "id": "call_1", "type": "function",
-                        "function": {"name": "search_store",
-                                     "arguments": json.dumps(step["tool"])}}]}
-                else:
-                    msg = {"role": "assistant", "content": step["text"]}
-                self.wfile.write(json.dumps(
-                    {"choices": [{"message": msg}]}).encode())
-
-            def log_message(self, *a):  # silence
-                pass
-
-        return H
+    def _handle(self, request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        self.requests.append(body)
+        step = self.steps.pop(0) if self.steps else {"text": "stub default"}
+        status = step.get("status", 200)
+        if "status" in step:
+            return httpx.Response(status, json={"error": step["body"]})
+        if "tool" in step:
+            msg = {"role": "assistant", "content": None, "tool_calls": [{
+                "id": "call_1", "type": "function",
+                "function": {"name": "search_store",
+                             "arguments": json.dumps(step["tool"])}}]}
+        else:
+            msg = {"role": "assistant", "content": step["text"]}
+        return httpx.Response(status, json={"choices": [{"message": msg}]})
 
     def stop(self):
-        self.srv.shutdown()
+        ai.set_http_transport(self._prev_transport)
 
 
 class SplitActionsTests(unittest.TestCase):
@@ -317,7 +304,7 @@ class EndpointTests(unittest.TestCase):
                            "\"name\":\"Result\",\"authors\":\"R. Auth\",\"extension\":\"epub\"}]\n```"}]
         async def fake_zlib_search(q, count=20):
             return [{"id": "42", "name": "Result"}]
-        with mock.patch.object(main.zlib, "search", fake_zlib_search):
+        with mock.patch.object(main.zlib_source, "search", fake_zlib_search):
             out = self._chat("find Result")
         self.assertEqual(out["actions"][0]["type"], "queue")
         with db.conn() as con:

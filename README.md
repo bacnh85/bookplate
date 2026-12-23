@@ -381,8 +381,8 @@ so the suite can approve its test users. In both modes registrations land as
 
 - `app/` — FastAPI: `db.py` (SQLite+FTS5, migrations), `auth.py` (JWT + roles),
   `settings.py` (DB-backed settings), `storage.py` (SHA-256 store),
-  `metadata.py` (extraction chain), `ai.py`, `zlib_client.py`, `zlib_eapi.py`
-  (z-lib admin: history/library), `sources/` (pluggable registry + Z-Library & LibGen adapters),
+  `metadata.py` (extraction chain), `ai.py`,
+  `sources/` (pluggable registry + `zlibrary.py` & LibGen adapters),
   `webfetch.py` (SSRF-pinned fetches), `opds.py`, `main.py`
 - `web/` — vanilla JS SPA + vendored `foliate-js` (no build step)
 - `scripts/` — `serve.sh` (local keepalive server), e2e + unit test suites,

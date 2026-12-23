@@ -8,6 +8,25 @@ import httpx
 from . import settings
 
 
+_HTTP_TRANSPORT: httpx.AsyncBaseTransport | None = None
+
+
+def set_http_transport(
+    transport: httpx.AsyncBaseTransport | None,
+) -> httpx.AsyncBaseTransport | None:
+    """Inject an httpx transport (e.g. MockTransport in tests); returns previous."""
+    global _HTTP_TRANSPORT
+    prev = _HTTP_TRANSPORT
+    _HTTP_TRANSPORT = transport
+    return prev
+
+
+def _async_client(timeout: float) -> httpx.AsyncClient:
+    if _HTTP_TRANSPORT is not None:
+        return httpx.AsyncClient(timeout=timeout, transport=_HTTP_TRANSPORT)
+    return httpx.AsyncClient(timeout=timeout)
+
+
 class AIUnavailable(Exception):
     """Endpoint unreachable / rejected the request; maps to HTTP 503."""
     def __init__(self, msg: str, status: int | None = None):
@@ -42,7 +61,7 @@ async def ai_extract(filename: str, sample_text: str) -> dict | None:
     key, base, model = _cfg()
     text = (sample_text or "")[:2500]
     try:
-        async with httpx.AsyncClient(timeout=25) as cx:
+        async with _async_client(25) as cx:
             r = await cx.post(
                 f"{base}/chat/completions",
                 headers={"Authorization": f"Bearer {key}"},
@@ -268,7 +287,7 @@ async def ai_chat(system: str, messages: list[dict], search_store,
     url = f"{base}/chat/completions"
     msgs = [{"role": "system", "content": system}, *messages]
     try:
-        async with httpx.AsyncClient(timeout=90) as cx:
+        async with _async_client(90) as cx:
             use_tools = True
             try:
                 msg = await _complete(cx, url, headers, model, msgs, True)
@@ -400,7 +419,7 @@ async def ai_chat_stream(system: str, messages: list[dict], search_store,
         yield ("_result", acc, sent, tcs_list)
 
     try:
-        async with httpx.AsyncClient(timeout=90) as cx:
+        async with _async_client(90) as cx:
             use_tools = True
             streamed_prefix = ""
             for round_idx in range(4):

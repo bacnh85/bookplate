@@ -406,7 +406,8 @@ def main():
     check("queue rows carry in_library", all("in_library" in j for j in jobs)
           and not any(j["in_library"] for j in jobs),
           str([(j.get('zlib_id'), j.get('in_library')) for j in jobs[:3]]))
-    has_backend = cx.get(f"{BASE}/api/zlib/limits", headers={"Authorization": f"Bearer {t_alice}"}).status_code == 200
+    r = cx.get(f"{BASE}/api/zlib/limits", headers={"Authorization": f"Bearer {t_alice}"})
+    has_backend = r.status_code == 200 and bool(r.json().get("accounts"))
     if not has_backend:
         handled = None
         for _ in range(30):  # no zlib backend: worker must record a readable error quickly
