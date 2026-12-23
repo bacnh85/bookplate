@@ -3,6 +3,7 @@ import { lsGet, lsSet, fmtBytes, safeHttpUrl, toast, nextSeriesNumber } from "/j
 import { appendInlineMd, renderMarkdownDOM } from "/js/markdown.js?v=1";
 import { initNotebook } from "/js/notebook.js?v=3";
 import { createClientTransport } from "/js/client_transport.js?v=1";
+import { createDownloadQueue, QUEUE_TERMINAL, formatQuota } from "/js/download_queue.js?v=1";
 import {
   STORE_EXTS,
   STORE_MAX_EMPTY_SKIPS,
@@ -20,11 +21,17 @@ const transport = createClientTransport({
   onUnauthorized: () => logout(),
 });
 
+const downloadQueue = createDownloadQueue({
+  transport,
+  canFetchQuota: () => Boolean(me_sources.zlib),
+});
+
 function api(path, opts = {}) {
   return transport.request(path, opts);
 }
 
 async function logout() {
+  downloadQueue.resetSession();
   try { await fetch("/api/auth/logout", { method: "POST", credentials: "same-origin", headers: { "X-Requested-With": "fetch" } }); } catch { /* best-effort */ }
   try {
     localStorage.removeItem("token");
@@ -2982,17 +2989,8 @@ function renderSourceCards() {
 }
 
 async function showQuota() {
-  if (!me_sources.zlib) return;
-  const el = $("#store-zlib-quota");  // hoisted: the catch below clears it too
-  try {
-    const l = await api("/api/zlib/limits");
-    if (el) el.textContent = quotaText(l);
-  } catch { if (el) el.textContent = ""; /* unconfigured — surfaced on search */ }
+  return downloadQueue.refreshQuota();
 }
-
-const quotaText = (l) => (l.total_allowed != null
-  ? `Daily quota: ${l.total_remaining ?? "?"} of ${l.total_allowed ?? "?"} downloads left across ${l.accounts.length} account${l.accounts.length === 1 ? "" : "s"}`
-  : `Daily quota: ${l.daily_remaining ?? "?"} of ${l.daily_allowed ?? "?"} downloads left`);
 
 let zlibTimer;
 let zlibSearchSeq = 0;  // incremented only on new search / reset; never by loadRelated
@@ -3010,7 +3008,6 @@ let storePausedEmpty = false;
 let storePartialEnd = false;
 let storePageError = null;
 let storeRestoreFocus = null;  // "row" | "footer" | null
-let queueMap = new Map();  // store id -> queue job (status + in_library), fed by refreshQueue
 const QUEUE_CHIP = {
   queued: "Queued", waiting_quota: "Waiting for quota", downloading: "Downloading…",
   processing: "Processing…",
@@ -3468,9 +3465,16 @@ function resultRow(r, rank) {
   later.onclick = async (e) => {
     e.stopPropagation();
     try {
-      await enqueue(r);
-      later.textContent = "Queued ✓";
-      later.disabled = true;
+      const j = await downloadQueue.enqueue(r);
+      if (j?.status === "failed") {
+        later.textContent = "Failed — retry";
+        later.disabled = false;
+        $("#zlib-error").classList.remove("store-warn");
+        $("#zlib-error").textContent = j.error || "The queue rejected this item";
+      } else {
+        later.textContent = "Queued ✓";
+        later.disabled = true;
+      }
     } catch (err) {
       $("#zlib-error").classList.remove("store-warn");
       $("#zlib-error").textContent = err.message;
@@ -3482,15 +3486,23 @@ function resultRow(r, rank) {
 }
 
 /* shelf/download state on result rows — the queue button doubles as the state
-   marker (accent when on shelf), patched in place by the 3s poller */
+   marker (accent when on shelf), patched in place by Download Queue snapshots */
 function paintStoreRow(row, r) {
-  const job = queueMap.get(String(r.id));
+  const job = downloadQueue.getJob(r.id);
   const onShelf = !!(r.in_library || row.dataset.inLibrary === "1" || job?.in_library);
   const status = onShelf ? "On shelf ✓" : storeStatus(job);
   const later = row.querySelector(".queue-add");
   if (later) {
-    later.textContent = status || "Get later";
-    later.disabled = !!status;
+    if (status) {
+      later.textContent = status;
+      later.disabled = true;
+    } else if (job?.status === "failed") {
+      later.textContent = "Failed — retry";
+      later.disabled = false;
+    } else {
+      later.textContent = "Get later";
+      later.disabled = false;
+    }
     later.classList.toggle("on-shelf", !!status && (onShelf || job?.status === "done"));
   }
 }
@@ -3522,7 +3534,7 @@ function openDetail(r) {
   $("#detail-title").textContent = r.name;
   $("#detail-authors").textContent = r.authors || "—";
   const dl = $("#detail-download");
-  const initOnShelf = !!(r.in_library || queueMap.get(String(r.id))?.in_library);
+  const initOnShelf = !!(r.in_library || downloadQueue.getJob(r.id)?.in_library);
   dl.disabled = initOnShelf;
   dl.textContent = initOnShelf ? "On shelf ✓" : "Get later";
   const link = $("#detail-zlib");
@@ -3564,9 +3576,16 @@ $("#detail-download").onclick = async () => {
   const btn = $("#detail-download");
   btn.disabled = true;
   $("#detail-error").textContent = "";
-  try { await enqueue(detailBook); }
-  catch (err) { $("#detail-error").textContent = err.message; }
-  btn.disabled = false;
+  try {
+    const j = await downloadQueue.enqueue(detailBook);
+    if (j?.status === "failed") {
+      $("#detail-error").textContent = j.error || "The queue rejected this item";
+      btn.disabled = false;
+    }
+  } catch (err) {
+    $("#detail-error").textContent = err.message;
+    btn.disabled = false;
+  }
 };
 $("#detail-close").onclick = () => $("#detail-dialog").close();
 $("#detail-dialog").addEventListener("click", (e) => {
@@ -3604,39 +3623,13 @@ async function loadRelated(r) {
   } catch { section.hidden = true; }
 }
 
-/* ---------- download queue (z-lib) ---------- */
-const QUEUE_TERMINAL = ["done", "failed", "canceled"];
-let queueTimer = null;
-
-async function enqueue(r) {
-  const j = await api(`${SOURCES[rowSource(r)].queue}`, { method: "POST", json: {
-    id: r.id, name: r.name, authors: r.authors, cover: r.cover,
-    extension: r.extension, size: r.size,
-    isbn: r.isbn || "", year: r.year || "", language: r.language || "",
-    publisher: r.publisher || "", description: r.description || "" } });
-  if (j.status === "failed") await api(`/api/zlib/queue/${j.id}/retry`, { method: "POST" });
-  queueMap.set(String(j.zlib_id), j);  // instant row feedback; poller refines
-  refreshQueue();
-  return j;
+/* ---------- download queue (thin DOM bindings over downloadQueue) ---------- */
+function refreshQueue() {
+  return downloadQueue.refresh();
 }
 
-let prevQueueStatuses = new Map();
-async function refreshQueue() {
-  let jobs = [];
-  try { ({ jobs } = await api("/api/zlib/queue")); } catch { /* signed out etc. */ }
-  const finishedNow = jobs.some((j) => {
-    const prev = prevQueueStatuses.get(j.id);
-    return prev && prev !== j.status && (j.status === "done" || j.status === "failed");
-  });
-  prevQueueStatuses = new Map(jobs.map((j) => [j.id, j.status]));
-  queueMap = new Map(jobs.map((j) => [String(j.zlib_id), j]));
-  renderQueue(jobs);
-  mirrorDetail(jobs);
-  updateStoreRowStates();
-  if (finishedNow || $("#downloads-dialog").open) refreshQuota();  // avoid polling CLI limits every 3s while idle/downloading
-  const need = jobs.some((j) => !QUEUE_TERMINAL.includes(j.status)) || $("#downloads-dialog").open;
-  if (need && !queueTimer) queueTimer = setInterval(refreshQueue, 3000);
-  if (!need && queueTimer) { clearInterval(queueTimer); queueTimer = null; }
+function refreshQuota() {
+  return downloadQueue.refreshQuota();
 }
 
 function barWidth(j) {
@@ -3659,7 +3652,7 @@ function jobStatusLine(j) {
   }
 }
 
-function renderQueue(jobs) {
+function renderQueue(jobs, activeCount = 0) {
   const list = $("#downloads-list");
   list.innerHTML = "";
   $("#downloads-empty").hidden = jobs.length > 0;
@@ -3684,33 +3677,26 @@ function renderQueue(jobs) {
     if (j.status === "failed" && j.source !== "annas") {
       const retry = document.createElement("button");
       retry.className = "btn-ghost"; retry.type = "button"; retry.textContent = "Retry";
-      retry.onclick = async () => { await api(`/api/zlib/queue/${j.id}/retry`, { method: "POST" }); refreshQueue(); };
+      retry.onclick = () => downloadQueue.retryJob(j.id).catch(() => {});
       actions.append(retry);
     }
     if (!["downloading", "processing"].includes(j.status)) {
       const rm = document.createElement("button");
       rm.className = "btn-danger"; rm.type = "button"; rm.textContent = "✕";
       rm.setAttribute("aria-label", "Remove from queue");
-      rm.onclick = async () => { await api(`/api/zlib/queue/${j.id}`, { method: "DELETE" }); refreshQueue(); };
+      rm.onclick = () => downloadQueue.removeJob(j.id).catch(() => {});
       actions.append(rm);
     }
     list.append(el);
   }
-  const n = jobs.filter((j) => !QUEUE_TERMINAL.includes(j.status)).length;
-  $("#downloads-badge").hidden = !n;
-  $("#downloads-badge").textContent = n;
+  $("#downloads-badge").hidden = !activeCount;
+  $("#downloads-badge").textContent = activeCount;
 }
 
-/* quota lines: search header + detail/dialog lines share one refresh.
-   Writing while hidden is harmless — skip visibility checks (ponytail). */
-function refreshQuota() {
-  if (!me_sources.zlib) { $("#downloads-quota").textContent = ""; return; }
-  api("/api/zlib/limits").then((l) => {
-    const q = quotaText(l);
-    const t = $("#store-zlib-quota"); if (t) t.textContent = q;
-    $("#downloads-quota").textContent = q;
-    if (!detailBook || rowSource(detailBook) === "zlib") $("#detail-quota").textContent = q;
-  }).catch(() => { /* unconfigured — surfaced on download */ });
+function renderQuota(q) {
+  const t = $("#store-zlib-quota"); if (t) t.textContent = q;
+  $("#downloads-quota").textContent = q;
+  if (!detailBook || rowSource(detailBook) === "zlib") $("#detail-quota").textContent = q;
 }
 
 function mirrorDetail(jobs) {
@@ -3730,16 +3716,22 @@ function mirrorDetail(jobs) {
   btn.disabled = !["failed", "canceled"].includes(j.status);  // failed/canceled: click re-enqueues (retry)
 }
 
+downloadQueue.subscribe((snap) => {
+  renderQueue(snap.jobs, snap.activeCount);
+  mirrorDetail(snap.jobs);
+  updateStoreRowStates();
+  renderQuota(snap.quotaText);
+});
+
 $("#downloads-btn").onclick = () => {
   $("#downloads-dialog").showModal();
-  refreshQueue();
-  refreshQuota();
+  downloadQueue.setDialogOpen(true);
 };
 $("#downloads-close").onclick = () => $("#downloads-dialog").close();
 $("#downloads-dialog").addEventListener("click", (e) => {
   if (e.target === e.currentTarget) e.currentTarget.close();  // backdrop click
 });
-$("#downloads-dialog").addEventListener("close", () => refreshQueue());  // re-evaluate polling
+$("#downloads-dialog").addEventListener("close", () => downloadQueue.setDialogOpen(false));  // re-evaluate polling
 
 /* ---------- AI assistant chat ---------- */
 let aiHistory = [];   // {role, content} — persisted in localStorage; server stores nothing
@@ -5070,7 +5062,7 @@ async function loadAdminZlib() {
   loadZlibAccounts();
   loadZlibUsage();
   api("/api/admin/zlib/limits").then((l) => {
-    $("#zlib-admin-quota").textContent = quotaText(l);
+    $("#zlib-admin-quota").textContent = formatQuota(l);
   }).catch((e) => { $("#zlib-admin-quota").textContent = e.message; });
   await loadZlibHistory();
   loadZlibLibrary();
