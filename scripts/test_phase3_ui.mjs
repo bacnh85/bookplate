@@ -30,9 +30,17 @@ assert.ok(indexHtml.includes('id="admin-account"') && appJs.includes("/api/auth/
 assert.ok(appJs.includes("function routeFromHash(") && appJs.includes("hashchange"), "URL hash routing wired");
 assert.ok(indexHtml.includes('id="bulk-bar"') && appJs.includes("/api/books/bulk"), "bulk select & actions wired");
 assert.ok(appJs.includes("last_read:") && indexHtml.includes('id="sort-dir-btn"'), "extended sort options + direction toggle wired");
+const aiAssistantJs = read("web/js/ai_assistant.js");
+const transportJs = read("web/js/client_transport.js");
 assert.ok(markdownJs.includes("export function renderMarkdownDOM(") && !appJs.includes("body.innerHTML"), "AI markdown built cleanly with DOM nodes");
-assert.ok(appJs.includes("/api/ai/chat/stream") && appJs.includes("AbortController") && appJs.includes("aiStreamGen") && indexHtml.includes('id="ai-clear"'),
-  "AI streaming, abort control, gen guard, and clear chat wired");
+assert.ok(
+  transportJs.includes("async function* streamSSE(")
+    && aiAssistantJs.includes("/api/ai/chat/stream")
+    && aiAssistantJs.includes("transport.streamSSE(")
+    && aiAssistantJs.includes("AbortController")
+    && indexHtml.includes('id="ai-clear"'),
+  "AI streaming via Client Transport, abort control, and clear chat wired",
+);
 assert.ok(appJs.includes('e.key === "ArrowDown"') && appJs.includes('el.tabIndex = 0'), "keyboard navigation on menu & tiles wired");
 
 // 3. Reader Phase 3 UI: rich popovers, define, passage AI, TOC drawer, TTS controls, fixed-layout zoom/jump, keyboard map
