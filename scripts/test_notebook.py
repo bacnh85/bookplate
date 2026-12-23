@@ -33,7 +33,7 @@ os.environ["BOOKPLATE_ADMIN_PASS"] = "bootpass1"
 
 from fastapi.testclient import TestClient  # noqa: E402
 
-from app import ai, main, mcp_server, services, settings  # noqa: E402
+from app import ai, ingestion, main, mcp_server, services, settings  # noqa: E402
 from app.auth import hash_password, make_token  # noqa: E402
 from app.routers import notebook as nb  # noqa: E402
 
@@ -633,7 +633,7 @@ The impediment to action advances action.
         b_new = mk_book("Deep Work v2", "Cal Newport", self.u1, f"sha-{self.u1}-new")
 
         with db.conn() as con:
-            services.migrate_and_trash_replaced_book(con, self.u1, self.b2, b_new)
+            ingestion.migrate_and_trash_replaced_book(con, self.u1, self.b2, b_new)
             con.execute("DELETE FROM user_books WHERE user_id=? AND book_id=?", (self.u1, self.b2))
             services.cleanup_unreferenced_books(con, [self.b2])
 

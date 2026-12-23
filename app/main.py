@@ -3,31 +3,28 @@ import asyncio
 import base64
 import hashlib
 import json
-import math
 import os
 import re
-import shutil
 import sqlite3
 import tempfile
 import time
 from contextlib import asynccontextmanager, suppress
-from datetime import datetime, timedelta, timezone
+from datetime import datetime
 from pathlib import Path
 from typing import Annotated
 from urllib.parse import quote, urlencode, urlparse
 
-from fastapi import BackgroundTasks, Body, FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi import BackgroundTasks, Body, FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 
-from . import ai, broadcast, collections, db, download_queue, epub_tools, errors, ingest_watch, kindle, library, metadata, oidc, opds, reading_activity, services, settings, sharing
+from . import ai, broadcast, collections, db, download_queue, errors, ingest_watch, ingestion, kindle, library, metadata, oidc, reading_activity, services, settings, sharing
 from .assets import AssetDelivery
 from .sources import SourceConfigError, SourceError, SourceQuotaExhausted, SourceUnavailable, libgen_source, parse_size, registry, zlib_source
 from .sources.libgen import DEFAULT_MIRRORS as LIBGEN_DEFAULT_MIRRORS, validate_mirror_urls
 from .auth import (
     AdminDep,
     UserDep,
-    admin_required,
     check_rate_limit,
     clear_attempts,
     client_ip,
@@ -40,7 +37,7 @@ from .auth import (
     verify_password,
 )
 from .kindle import KindleError, normalize_email, smtp_ready, send as kindle_send
-from .storage import book_path, cover_path, ensure_linearized, file_hashes, linearized_path, sha256_file, store_file, write_bytes_atomic
+from .storage import cover_path, ensure_linearized
 from .routers import broadcast as broadcast_router
 from .routers import goals as goals_router
 from .routers import journal as journal_router
@@ -53,7 +50,7 @@ from .routers import ops as ops_router
 from .routers import reader_tools as reader_tools_router
 from .routers import sharing as sharing_router
 from .routers import smart_shelves as smart_shelves_router
-from .webfetch import MAX_COVER_BYTES, _fetch_bytes, _resolve_public_ip
+from .webfetch import MAX_COVER_BYTES, fetch_bytes
 
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
 TMP_DIR = db.DATA_DIR / "tmp"
@@ -77,7 +74,7 @@ async def lifespan(_app: FastAPI):
     broadcast.recover_interrupted_broadcasts()
     worker = asyncio.create_task(download_worker())
     poller = asyncio.create_task(zlib_source.run_quota_poller())
-    watcher = asyncio.create_task(ingest_watch.ingest_watcher(_ingest))
+    watcher = asyncio.create_task(ingest_watch.ingest_watcher())
     bc_worker = asyncio.create_task(broadcast.broadcast_worker())
     # the mounted MCP app's session manager needs its lifespan run explicitly —
     # FastAPI only runs the root app's lifespan, not mounted sub-apps'
@@ -876,125 +873,10 @@ def put_book_meta(
     return res.meta
 
 
-async def _ingest(tmp: Path, orig_name: str, source: str, user_id: int,
-                  fallback: dict | None = None,
-                  store_id: str | None = None) -> tuple[dict, bool]:
-    """Shared ingest: sha dedup -> metadata (with optional z-lib fallback fields)
-    -> store -> insert -> shelf link. Returns (book, duplicate). tmp carries the
-    file extension; its bytes are moved into the store on first ingest."""
-    sha, md5_hex = await asyncio.to_thread(file_hashes, tmp)
-    with db.conn() as con:
-        row = con.execute("SELECT * FROM books WHERE sha256=?", (sha,)).fetchone()
-        if row:
-            book = dict(row)
-            if not book.get("md5"):
-                con.execute("UPDATE books SET md5=? WHERE id=? AND (md5 IS NULL OR md5='')",
-                            (md5_hex, book["id"]))
-                book["md5"] = md5_hex
-            if store_id and not book["zlib_id"]:
-                # shelf dedup hit from a store download — backfill the store link
-                con.execute("UPDATE books SET zlib_id=? WHERE id=? AND zlib_id IS NULL",
-                            (store_id, book["id"]))
-                book["zlib_id"] = store_id
-            con.execute(
-                "INSERT INTO user_books(user_id, book_id, deleted_at) VALUES(?,?,NULL) "
-                "ON CONFLICT(user_id, book_id) DO UPDATE SET deleted_at=NULL",
-                (user_id, book["id"]),
-            )
-            return book, True
-    meta = await metadata.build_metadata(tmp, orig_name)
-    if fallback:
-        if not meta["title"] or meta["title"] == "Unknown title":
-            meta["title"] = fallback.get("name") or meta["title"]
-        if not meta["authors"]:
-            meta["authors"] = fallback.get("authors") or ""
-        if not meta["categories"] and fallback.get("categories"):
-            meta["categories"] = str(fallback["categories"]).split("-")[-1].strip()
-        if not meta["description"] and fallback.get("description"):
-            meta["description"] = str(fallback["description"])
-        if not meta["isbn"] and fallback.get("isbn"):
-            meta["isbn"] = str(fallback["isbn"]).strip()[:32]
-        if not meta["language"] and fallback.get("language"):
-            meta["language"] = str(fallback["language"]).strip()[:64]
-        if not meta["year"] and fallback.get("year"):
-            ym = re.search(r"\b(1[5-9]\d{2}|20\d{2})\b", str(fallback["year"]))
-            if ym:
-                meta["year"] = int(ym.group(1))
-        if not meta["cover"] and fallback.get("cover"):
-            fb_cover = str(fallback["cover"])
-            if libgen_source.is_mirror_url(fb_cover):
-                fetched = await libgen_source.fetch_cover(fb_cover, prefer_full=True)
-                if fetched:
-                    meta["cover"], meta["cover_ext"] = fetched
-            else:
-                img = await _fetch_bytes(fb_cover)
-                if img and (img_ext := metadata._image_kind(img)):
-                    meta["cover"], meta["cover_ext"] = img, img_ext
-    if not meta["cover"]:  # guaranteed thumbnail: deterministic generated cover
-        meta["cover"] = metadata.generated_cover(meta["title"], meta["authors"], sha)
-        meta["cover_ext"] = "svg"
-    size = tmp.stat().st_size
-    ext_low = tmp.suffix.lstrip(".").lower()
-    dest_book, created_book = await asyncio.to_thread(store_file, tmp, sha, ext_low)
-    ccolor = await asyncio.to_thread(metadata.cover_color, meta["cover"], meta["cover_ext"]) if meta["cover"] else None
-    cover_mtime: int | None = None
-    created_cover: Path | None = None
-    if meta["cover"]:
-        cp = cover_path(sha, meta["cover_ext"] or "jpg")
-        existed = cp.exists()
-        await asyncio.to_thread(write_bytes_atomic, cp, meta["cover"])
-        if not existed:
-            created_cover = cp
-        cover_mtime = int(cp.stat().st_mtime)
-    try:
-        with db.conn() as con:
-            try:
-                cur = con.execute(
-                    """INSERT INTO books(sha256, md5, ext, size, title, norm_title, authors, isbn, language,
-                       categories, description, year, series, series_index, zlib_id, cover_ext,
-                       cover_color, cover_mtime, source, added_by)
-                       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                    (sha, md5_hex, ext_low, size, meta["title"], services.norm_title(meta["title"]),
-                     meta["authors"], meta["isbn"], meta["language"], meta["categories"],
-                     meta["description"], meta["year"], meta.get("series") or None,
-                     meta.get("series_index"), store_id, meta["cover_ext"], ccolor,
-                     cover_mtime, source, user_id))
-                book = dict(con.execute("SELECT * FROM books WHERE id=?", (cur.lastrowid,)).fetchone())
-                dup = False
-            except sqlite3.IntegrityError:
-                row = con.execute("SELECT * FROM books WHERE sha256=?", (sha,)).fetchone()
-                if not row:
-                    raise
-                book = dict(row)
-                if not book.get("md5"):
-                    con.execute("UPDATE books SET md5=? WHERE id=? AND (md5 IS NULL OR md5='')",
-                                (md5_hex, book["id"]))
-                    book["md5"] = md5_hex
-                if store_id and not book["zlib_id"]:
-                    con.execute("UPDATE books SET zlib_id=? WHERE id=? AND zlib_id IS NULL",
-                                (store_id, book["id"]))
-                    book["zlib_id"] = store_id
-                dup = True
-            con.execute(
-                "INSERT INTO user_books(user_id, book_id, deleted_at) VALUES(?,?,NULL) "
-                "ON CONFLICT(user_id, book_id) DO UPDATE SET deleted_at=NULL",
-                (user_id, book["id"]),
-            )
-            return book, dup
-    except BaseException:
-        if created_book:
-            dest_book.unlink(missing_ok=True)
-        if created_cover:
-            created_cover.unlink(missing_ok=True)
-        raise
-
-
 @app.post("/api/books")
 async def upload(file: UploadFile = File(...), user=UserDep):
-    ext = Path(file.filename or "").suffix.lower().lstrip(".")
-    if ext not in metadata.EXTS:
-        raise HTTPException(400, f"unsupported format, allowed: {', '.join(sorted(metadata.EXTS))}")
-    fd, name = tempfile.mkstemp(dir=TMP_DIR, suffix=f".{ext}")
+    ext = ingestion.validate_extension(file.filename or "")
+    fd, name = tempfile.mkstemp(dir=ingestion.tmp_dir(), suffix=f".{ext}")
     os.close(fd)  # mkstemp leaks an fd if the int is discarded
     tmp = Path(name)
     try:
@@ -1008,17 +890,8 @@ async def upload(file: UploadFile = File(...), user=UserDep):
                         f"file exceeds maximum upload size ({MAX_UPLOAD_BYTES // (1024 * 1024)} MB)",
                     )
                 f.write(chunk)
-        if not metadata.validate_file_magic(tmp, ext):
-            raise HTTPException(400, f"file contents do not match .{ext} format")
-        book, dup = await _ingest(tmp, file.filename or "", "upload", user["id"])
-        similar = []
-        if not dup:  # logical dup: same normalized title+author visible to this user
-            with db.conn() as con:
-                similar = [dict(r) for r in con.execute(
-                    f"""SELECT id, title, ext FROM books
-                       WHERE id != ? AND norm_title=? AND norm_title != ''
-                         AND id IN ({services.visible_book_ids_sql('?')})""",
-                    (book["id"], services.norm_title(book["title"]), user["id"], user["id"], user["id"]))]
+        book, dup = await ingestion.ingest_path(tmp, file.filename or "", "upload", user["id"])
+        similar = [] if dup else ingestion.find_similar_books(user["id"], book["id"], book["title"])
         return {"book": book, "duplicate": dup, "similar": similar}
     finally:
         tmp.unlink(missing_ok=True)
@@ -1028,17 +901,9 @@ async def upload(file: UploadFile = File(...), user=UserDep):
 async def replace_book(book_id: int, file: UploadFile = File(...), user=UserDep):
     """Upload a revised book file to replace an owned shelf book, migrating owned
     collections, journal metadata, and reading logs, and moving the old copy to Trash."""
-    with db.conn() as con:
-        own = con.execute(
-            "SELECT 1 FROM user_books WHERE user_id=? AND book_id=? AND deleted_at IS NULL",
-            (user["id"], book_id),
-        ).fetchone()
-        if not own:
-            _raise404()
-    ext = Path(file.filename or "").suffix.lower().lstrip(".")
-    if ext not in metadata.EXTS:
-        raise HTTPException(400, f"unsupported format, allowed: {', '.join(sorted(metadata.EXTS))}")
-    fd, name = tempfile.mkstemp(dir=TMP_DIR, suffix=f".{ext}")
+    ingestion.ensure_owned_book(user["id"], book_id)
+    ext = ingestion.validate_extension(file.filename or "")
+    fd, name = tempfile.mkstemp(dir=ingestion.tmp_dir(), suffix=f".{ext}")
     os.close(fd)
     tmp = Path(name)
     try:
@@ -1052,24 +917,11 @@ async def replace_book(book_id: int, file: UploadFile = File(...), user=UserDep)
                         f"file exceeds maximum upload size ({MAX_UPLOAD_BYTES // (1024 * 1024)} MB)",
                     )
                 f.write(chunk)
-        if not metadata.validate_file_magic(tmp, ext):
-            raise HTTPException(400, f"file contents do not match .{ext} format")
-        book, dup = await _ingest(tmp, file.filename or "", "upload", user["id"])
+        return await ingestion.replace_book_from_path(
+            user["id"], book_id, tmp, file.filename or "", source="upload"
+        )
     finally:
         tmp.unlink(missing_ok=True)
-
-    replaced_id: int | None = None
-    if book["id"] != book_id:
-        with db.conn() as con:
-            unlink_targets = services.migrate_and_trash_replaced_book(
-                con, user["id"], book_id, book["id"]
-            )
-        for p in unlink_targets:
-            p.unlink(missing_ok=True)
-        replaced_id = book_id
-    book_out = services.with_cover_v([book])[0]
-    book_out["own"] = 1
-    return {"book": book_out, "duplicate": dup, "replaced_book_id": replaced_id}
 
 
 @app.get("/api/books/{book_id}/file")
@@ -1309,66 +1161,12 @@ def list_series(user=UserDep):
 @app.patch("/api/books/{book_id}")
 def update_book(book_id: int, req: BookPatch, user=UserDep):
     raw_fields = {k: getattr(req, k) for k in req.model_fields_set}
-    if not raw_fields:
-        raise HTTPException(400, "nothing to update")
-    fields = services.normalize_book_fields(raw_fields)
-    if not fields:
-        raise HTTPException(400, "nothing to update")
-    with db.conn() as con:
-        services.editable_book(con, book_id, user)
-        sets = ", ".join(f"{k}=?" for k in fields)
-        con.execute(f"UPDATE books SET {sets} WHERE id=?", (*fields.values(), book_id))
-        row = con.execute("SELECT * FROM books WHERE id=?", (book_id,)).fetchone()
-        return services.with_cover_v([dict(row)])[0]
-
-
-async def _rerun_chain(b: dict, query: str) -> dict:
-    """Re-run the metadata chain on a stored book. `query` (an 'Author - Title'
-    hint, e.g. from the AI or the user) replaces the junk filename for parsing
-    and enrichment; without it the existing title/authors seed the search.
-    The chain mixes sync CPU parsing (zip reads, PDF raster) with async network —
-    run it whole in a worker thread with its own loop so the serving event loop
-    stays free."""
-    orig = query.strip() or (f"{b['authors']} - {b['title']}" if b["authors"] else b["title"])
-    path = book_path(b["sha256"], b["ext"])
-
-    def _run() -> dict:
-        return asyncio.run(metadata.build_metadata(path, orig))
-
-    return await asyncio.to_thread(_run)
+    return ingestion.patch_book_metadata(user, book_id, raw_fields)
 
 
 @app.post("/api/books/{book_id}/remetadata")
 async def remetadata_book(book_id: int, req: RemetaReq, user=UserDep):
-    with db.conn() as con:
-        b = dict(services.editable_book(con, book_id, user))
-        before = {k: b[k] for k in META_FIELDS}
-    locked = set(parse_locked_fields(b.get("locked_fields")))
-    meta = await _rerun_chain(b, req.query)  # no conn held across the slow chain
-    sets: dict = {}
-    for k in META_FIELDS:
-        if not req.force and k in locked:
-            continue
-        fresh = meta.get(k)
-        if fresh in (None, "", "Unknown title"):  # blank never wipes good data
-            continue
-        sets[k] = fresh
-    if "title" in sets:
-        sets["norm_title"] = services.norm_title(sets["title"])
-    ext = None
-    if req.force or "cover" not in locked:
-        ext = await asyncio.to_thread(services.write_cover, b["sha256"], meta, b["cover_ext"], b.get("cover_mtime"))  # enrichment cover, if found
-    with db.conn() as con:
-        if sets:
-            assignments = ", ".join(f"{k}=?" for k in sets)
-            con.execute(f"UPDATE books SET {assignments} WHERE id=?", (*sets.values(), book_id))
-        if ext:
-            con.execute("UPDATE books SET cover_ext=?, cover_color=?, cover_mtime=? WHERE id=?",
-                        (ext, meta.get("cover_color"), meta.get("cover_mtime"), book_id))
-        row = con.execute("SELECT * FROM books WHERE id=?", (book_id,)).fetchone()
-        after = {k: row[k] for k in META_FIELDS}
-        changed = [k for k in META_FIELDS if (before[k] or None) != (after[k] or None)]
-    return {"before": before, "after": after, "changed": changed}
+    return await ingestion.remetadata_book(user, book_id, query=req.query, force=req.force)
 
 
 @app.post("/api/books/{book_id}/cover")
@@ -1379,51 +1177,20 @@ async def refetch_cover(
     user=UserDep,
 ):
     eff_force = bool(force or (req.force if req is not None else False))
-    with db.conn() as con:
-        b = dict(services.editable_book(con, book_id, user))
-    locked = set(parse_locked_fields(b.get("locked_fields")))
-    if "cover" in locked and not eff_force:
-        return {"updated": False, "locked": True}
-    meta = await _rerun_chain(b, "")
-    ext = await asyncio.to_thread(services.write_cover, b["sha256"], meta, b["cover_ext"], b.get("cover_mtime"))
-    if not ext:
-        cur = cover_path(b["sha256"], b["cover_ext"], mkdir=False) if b["cover_ext"] else None
-        if cur and cur.exists():
-            return {"updated": False}  # real cover already on disk — leave it
-        # app guarantee: every book looks like a book — deterministic placeholder
-        meta["cover"] = metadata.generated_cover(b["title"], b["authors"], b["sha256"])
-        meta["cover_ext"] = "svg"
-        ext = await asyncio.to_thread(services.write_cover, b["sha256"], meta, b["cover_ext"], b.get("cover_mtime"))
-    if ext:
-        with db.conn() as con:
-            con.execute("UPDATE books SET cover_ext=?, cover_color=?, cover_mtime=? WHERE id=?",
-                        (ext, meta.get("cover_color"), meta.get("cover_mtime"), book_id))
-        return {"updated": True, "cover_ext": ext}
-    return {"updated": False}
+    return await ingestion.refetch_book_cover(user, book_id, force=eff_force)
 
 
 @app.put("/api/books/{book_id}/cover")
 async def upload_book_cover(book_id: int, file: UploadFile = File(...), user=UserDep):
     """Upload a custom raster cover image (PNG/JPEG/WebP/GIF, <= 5 MB)."""
     with db.conn() as con:
-        b = dict(services.editable_book(con, book_id, user))
+        services.editable_book(con, book_id, user)
     buf = bytearray()
     while chunk := await file.read(1 << 16):
         buf += chunk
         if len(buf) > MAX_COVER_BYTES:
             raise HTTPException(413, f"cover exceeds maximum size ({MAX_COVER_BYTES // (1024 * 1024)} MB)")
-    raw = bytes(buf)
-    ext = metadata._image_kind(raw)
-    if not ext:
-        raise HTTPException(400, "unsupported image format (use JPEG, PNG, WebP, or GIF)")
-    meta = {"cover": raw, "cover_ext": ext}
-    written = await asyncio.to_thread(services.write_cover, b["sha256"], meta, b["cover_ext"], b.get("cover_mtime"))
-    if not written:
-        raise HTTPException(500, "failed to store cover")
-    with db.conn() as con:
-        con.execute("UPDATE books SET cover_ext=?, cover_color=?, cover_mtime=? WHERE id=?",
-                    (written, meta.get("cover_color"), meta.get("cover_mtime"), book_id))
-    return {"ok": True, "cover_ext": written, "cover_v": meta.get("cover_mtime")}
+    return await ingestion.upload_book_cover(user, book_id, bytes(buf), max_bytes=MAX_COVER_BYTES)
 
 
 # ---------- collections (per-user shelves of visible books) ----------
@@ -1830,7 +1597,7 @@ async def define_word(word: str, user=UserDep):
     if not clean or len(clean) > 64 or not re.fullmatch(r"[a-z-]+", clean):
         raise HTTPException(400, "invalid word")
     import json as _json
-    raw = await _fetch_bytes(f"https://api.dictionaryapi.dev/api/v2/entries/en/{quote(clean)}", max_bytes=262144)
+    raw = await fetch_bytes(f"https://api.dictionaryapi.dev/api/v2/entries/en/{quote(clean)}", max_bytes=262144)
     if not raw:
         raise HTTPException(404, "no definition found")
     try:
@@ -2385,27 +2152,38 @@ async def _run_job(job: dict) -> None:
         "cover": job["cover_url"],
         **extra_meta,
     }
-    book_src_tag = adapter.book_source_tag if adapter is not None else src_id
-    fd, name = tempfile.mkstemp(dir=TMP_DIR, suffix=f".{ext}")
-    os.close(fd)  # mkstemp leaks an fd if the int is discarded
-    tmp = Path(name)
+    book_src_tag = adapter.book_source_tag
+
+    async def _cover_fetcher(url: str) -> tuple[bytes, str] | None:
+        fetched = await adapter.fetch_cover(url, prefer_full=True)
+        if fetched is None:
+            is_mirror = getattr(adapter, "is_mirror_url", None)
+            if is_mirror is not None and not is_mirror(url):
+                return await ingestion.default_cover_fetcher(url)
+        return fetched
+
     try:
-        await asyncio.to_thread(tmp.write_bytes, data)
-        if not await asyncio.to_thread(metadata.validate_file_magic, tmp, ext):
-            _job_update(
-                jid,
-                status="failed",
-                error=f"downloaded file does not match expected format '{ext}'",
-                next_attempt_at=None,
-            )
-            return
-        await _ingest(tmp, meta["_filename"],
-                      book_src_tag,
-                      job["user_id"],
-                      fallback=fallback,
-                      store_id=str(job["zlib_id"]))
-    finally:
-        tmp.unlink(missing_ok=True)
+        await ingestion.ingest_bytes(
+            data,
+            meta["_filename"],
+            book_src_tag,
+            job["user_id"],
+            fallback=fallback,
+            store_id=str(job["zlib_id"]),
+            ext=ext,
+            cover_fetcher=_cover_fetcher,
+        )
+    except ingestion.InvalidFileContentError:
+        _job_update(
+            jid,
+            status="failed",
+            error=f"downloaded file does not match expected format '{ext}'",
+            next_attempt_at=None,
+        )
+        return
+    except errors.ValidationError as e:
+        _job_update(jid, status="failed", error=str(e), next_attempt_at=None)
+        return
     _job_update(jid, status="done", error="")
 
 

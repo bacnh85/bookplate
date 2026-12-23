@@ -22,7 +22,7 @@ from urllib.parse import parse_qs, unquote, urlencode, urljoin, urlsplit
 import httpx
 
 from .. import metadata, settings
-from ..webfetch import MAX_COVER_BYTES, _fetch_bytes_with_meta, _resolve_public_ip
+from ..webfetch import MAX_COVER_BYTES, fetch_bytes_with_meta, resolve_public_ip
 from . import BookSource, SourceConfigError, SourceUnavailable, matches_language
 
 DEFAULT_MIRRORS: tuple[str, ...] = (
@@ -697,7 +697,7 @@ class LibGenSource(BookSource):
         for p in candidate_paths:
             for mirror in mirrors:
                 target_url = f"{mirror}{p}"
-                res = await _fetch_bytes_with_meta(
+                res = await fetch_bytes_with_meta(
                     target_url,
                     max_bytes=MAX_COVER_BYTES,
                     headers={
@@ -710,7 +710,7 @@ class LibGenSource(BookSource):
                 if not res:
                     continue
                 data, _ = res
-                ext = metadata._image_kind(data)
+                ext = metadata.image_kind(data)
                 if ext:
                     self._cover_cache_set(cache_key, data, ext)
                     return data, ext
@@ -780,7 +780,7 @@ class LibGenSource(BookSource):
                 raise SourceUnavailable(f"mirror redirected to insecure scheme ({u.scheme})")
             if u.host.lower() != base_host or u.port != base_port:
                 raise SourceUnavailable(f"mirror redirected off-host ({u.host})")
-            ip = await _resolve_public_ip(u.host)
+            ip = await resolve_public_ip(u.host)
             if ip is None:
                 raise SourceUnavailable(f"mirror host did not resolve to a public IP ({u.host})")
             pinned = u.copy_with(host=ip, username=None, password=None)
@@ -931,7 +931,7 @@ class LibGenSource(BookSource):
                 self._invalidate_healthy(mirror)
                 last_err = f"{mirror} offered no download link for {md5}"
                 continue
-            res = await _fetch_bytes_with_meta(
+            res = await fetch_bytes_with_meta(
                 dl_url,
                 max_bytes=BOOK_MAX_BYTES,
                 on_progress=_prog,

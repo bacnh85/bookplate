@@ -404,7 +404,7 @@ class TestMetadataToolsAPI(unittest.TestCase):
             book = self._upload("locktest.epub", _broken_epub_bytes("Original Name"), "application/epub+zip")
 
         # Apply selected candidate fields + cover with lock_applied=True
-        with patch("app.routers.metadata_tools.webfetch._fetch_bytes", AsyncMock(return_value=_PNG_BYTES)):
+        with patch("app.webfetch.fetch_bytes", AsyncMock(return_value=_PNG_BYTES)):
             r_apply = self.client.post(
                 f"/api/books/{book['id']}/metadata/apply",
                 json={
@@ -449,7 +449,7 @@ class TestMetadataToolsAPI(unittest.TestCase):
             "cover": None,
             "cover_ext": None,
         }
-        with patch("app.main._rerun_chain", AsyncMock(return_value=fake_fresh)):
+        with patch("app.metadata.build_metadata", AsyncMock(return_value=fake_fresh)):
             r_re = self.client.post(
                 f"/api/books/{book['id']}/remetadata",
                 json={"query": "anything"},
@@ -481,7 +481,7 @@ class TestMetadataToolsAPI(unittest.TestCase):
         self.assertEqual(r_locks.json(), {"locked_fields": ["title", "cover"]})
 
         # force=True on refetch_cover overrides cover lock
-        with patch("app.main._rerun_chain", AsyncMock(return_value={"cover": _PNG_BYTES, "cover_ext": "png"})):
+        with patch("app.metadata.build_metadata", AsyncMock(return_value={"cover": _PNG_BYTES, "cover_ext": "png"})):
             r_cov_force = self.client.post(
                 f"/api/books/{book['id']}/cover?force=true",
                 headers={"X-Requested-With": "fetch"},

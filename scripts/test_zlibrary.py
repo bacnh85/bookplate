@@ -1767,14 +1767,14 @@ class TestRoutesAndWorker(unittest.TestCase):
 
         ingested = []
 
-        async def fake_ingest(tmp, orig_name, source, user_id, fallback=None, store_id=None):
+        async def fake_ingest_bytes(raw, orig_name, source, user_id, *, fallback=None, store_id=None, ext=None, **kw):
             ingested.append((source, orig_name, store_id))
             return {"id": 1}, False
 
         self.transport.on_run(on_run)
         self.transport.on_download(on_download)
         j_ok = self._insert_job(book_id="200", title="Rotated Book")
-        with mock.patch.object(self.main, "_ingest", fake_ingest):
+        with mock.patch("app.ingestion.ingest_bytes", fake_ingest_bytes):
             run(self.main._run_job(j_ok))
 
         self.assertEqual(self._get_job(j_ok["id"])["status"], "done")

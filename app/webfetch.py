@@ -12,7 +12,7 @@ import httpx
 MAX_COVER_BYTES = 5 * 1024 * 1024
 
 
-async def _resolve_public_ip(host: str) -> str | None:
+async def resolve_public_ip(host: str) -> str | None:
     """THE single DNS resolution for a fetch — validation and dial use the
     same answer, so rebinding can't diverge them. Non-blocking (loop executor).
     None unless every resolved address is global (no loopback/private/link-local/reserved)."""
@@ -30,12 +30,13 @@ async def _resolve_public_ip(host: str) -> str | None:
     return infos[0][4][0]
 
 
-async def _fetch_bytes_with_meta(
+async def fetch_bytes_with_meta(
     url: str,
     max_bytes: int = MAX_COVER_BYTES,
     on_progress=None,
     headers: dict[str, str] | None = None,
     allowed_hosts: set[str] | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
 ) -> tuple[bytes, dict] | None:
     """SSRF-pinned streaming GET returning (bytes, meta) on HTTP 200, else None.
     meta carries the final URL and Content-Disposition header so downloaders can
@@ -52,7 +53,7 @@ async def _fetch_bytes_with_meta(
             origin = (u.scheme, host_low, u.port)
             if initial_origin is None:
                 initial_origin = origin
-            ip = await _resolve_public_ip(u.host)
+            ip = await resolve_public_ip(u.host)
             if ip is None:
                 return None
             # dial the validated IP directly; restore Host + TLS identity.
@@ -68,7 +69,9 @@ async def _fetch_bytes_with_meta(
             req_headers["Host"] = u.netloc.decode("ascii")
             timeout = httpx.Timeout(connect=10.0, read=60.0, write=10.0, pool=10.0)
             try:
-                async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as cx:
+                async with httpx.AsyncClient(
+                    timeout=timeout, follow_redirects=False, transport=transport
+                ) as cx:
                     async with cx.stream("GET", str(pinned),
                                          headers=req_headers,
                                          extensions=ext) as r:
@@ -115,7 +118,13 @@ async def _fetch_bytes_with_meta(
     return None
 
 
-async def _fetch_bytes(url: str, max_bytes: int = MAX_COVER_BYTES,
-                       on_progress=None) -> bytes | None:
-    res = await _fetch_bytes_with_meta(url, max_bytes=max_bytes, on_progress=on_progress)
+async def fetch_bytes(
+    url: str,
+    max_bytes: int = MAX_COVER_BYTES,
+    on_progress=None,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> bytes | None:
+    res = await fetch_bytes_with_meta(
+        url, max_bytes=max_bytes, on_progress=on_progress, transport=transport
+    )
     return res[0] if res else None

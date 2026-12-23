@@ -6,7 +6,7 @@ import tempfile
 import time
 from pathlib import Path
 
-from . import db, metadata, settings
+from . import db, errors, ingestion, settings
 
 POLL_INTERVAL_SEC = 30
 
@@ -37,12 +37,11 @@ def _resolve_target_user_id() -> int | None:
         return row["id"] if row else None
 
 
-async def scan_ingest_once(ingest_dir: Path, user_id: int, ingest_fn, *, min_age_sec: float = 5.0) -> dict:
-    """Scan regular files in `ingest_dir`, validate & ingest them via `ingest_fn`,
+async def scan_ingest_once(ingest_dir: Path, user_id: int, *, min_age_sec: float = 5.0) -> dict:
+    """Scan regular files in `ingest_dir`, validate & ingest them via `ingestion.ingest_path`,
     remove ingested originals, and quarantine invalid files into `_failed/`."""
     ingest_dir.mkdir(parents=True, exist_ok=True)
-    tmp_dir = db.DATA_DIR / "tmp"
-    tmp_dir.mkdir(parents=True, exist_ok=True)
+    tmp_dir = ingestion.tmp_dir()
     failed_dir = ingest_dir / "_failed"
     now_ts = time.time()
     counts = {"imported": 0, "duplicates": 0, "failed": 0}
@@ -54,8 +53,9 @@ async def scan_ingest_once(ingest_dir: Path, user_id: int, ingest_fn, *, min_age
                 continue
         except OSError:
             continue
-        ext = p.suffix.lower().lstrip(".")
-        if ext not in metadata.EXTS or not metadata.validate_file_magic(p, ext):
+        try:
+            ext = ingestion.validate_extension(p.name)
+        except errors.ValidationError:
             _move_failed(p, failed_dir)
             counts["failed"] += 1
             continue
@@ -64,7 +64,7 @@ async def scan_ingest_once(ingest_dir: Path, user_id: int, ingest_fn, *, min_age
         tmp = Path(name)
         try:
             await asyncio.to_thread(shutil.copy2, str(p), str(tmp))
-            _, dup = await ingest_fn(tmp, p.name, "ingest", user_id)
+            _, dup = await ingestion.ingest_path(tmp, p.name, "ingest", user_id)
             p.unlink(missing_ok=True)
             if dup:
                 counts["duplicates"] += 1
@@ -78,7 +78,7 @@ async def scan_ingest_once(ingest_dir: Path, user_id: int, ingest_fn, *, min_age
     return counts
 
 
-async def ingest_watcher(ingest_fn) -> None:
+async def ingest_watcher() -> None:
     """Background loop polling `data/ingest/` when BOOKPLATE_INGEST_WATCH=1 or
     setting `ingest.enabled='1'`."""
     while True:
@@ -87,7 +87,7 @@ async def ingest_watcher(ingest_fn) -> None:
             if enabled:
                 uid = _resolve_target_user_id()
                 if uid is not None:
-                    await scan_ingest_once(ingest_dir_path(), uid, ingest_fn)
+                    await scan_ingest_once(ingest_dir_path(), uid)
         except asyncio.CancelledError:
             raise
         except Exception:

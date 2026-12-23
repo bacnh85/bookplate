@@ -364,7 +364,7 @@ class SecurityUnitTests(unittest.TestCase):
         google_url = "https://books.google.com/books/content?id=abc&printsec=frontcover&img=1&zoom=1"
         with mock.patch.object(metadata, "_google", mock.AsyncMock(return_value={"cover_url": google_url})), \
                 mock.patch.object(metadata, "_openlibrary", mock.AsyncMock(return_value=None)), \
-                mock.patch.object(metadata, "_fetch_bytes", mock.AsyncMock(return_value=JPEG_1PX)) as fb:
+                mock.patch.object(metadata, "fetch_bytes", mock.AsyncMock(return_value=JPEG_1PX)) as fb:
             asyncio.run(metadata.enrich(meta))
         fb.assert_awaited_once_with(google_url)
         self.assertEqual(meta["cover_ext"], "jpg")

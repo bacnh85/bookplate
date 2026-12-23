@@ -432,7 +432,7 @@ class Phase4Tests(unittest.TestCase):
         bad_pdf.write_bytes(b"NOT A REAL PDF FILE")
         hidden.write_bytes(b"ignored")
 
-        counts = asyncio.run(ingest_watch.scan_ingest_once(watch_dir, self.user["id"], main._ingest, min_age_sec=0))
+        counts = asyncio.run(ingest_watch.scan_ingest_once(watch_dir, self.user["id"], min_age_sec=0))
         self.assertEqual(counts, {"imported": 1, "duplicates": 0, "failed": 1})
         self.assertFalse(valid_pdf.exists())
         self.assertFalse(bad_pdf.exists())

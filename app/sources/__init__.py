@@ -181,6 +181,12 @@ class BookSource(ABC):
     ) -> tuple[bytes, dict]:
         ...
 
+    async def fetch_cover(self, url: str, prefer_full: bool = False) -> tuple[bytes, str] | None:
+        """Fetch a cover image URL for this source; override for mirror rotation or custom headers."""
+        from .. import ingestion
+
+        return await ingestion.default_cover_fetcher(url)
+
 
 _ALIASES: dict[str, str] = {"zlib": "zlibrary"}
 

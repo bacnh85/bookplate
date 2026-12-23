@@ -20,7 +20,7 @@ db.DB_PATH = _TMP / "ebook.db"
 os.environ["BOOKPLATE_ADMIN_USER"] = "rootadmin"
 os.environ["BOOKPLATE_ADMIN_PASS"] = "bootpass1"
 
-from app import main, metadata, storage  # noqa: E402
+from app import ingestion, main, metadata, storage  # noqa: E402
 from app.sources.zlibrary import AccountContext, CliZlibTransport, ZLibrarySource  # noqa: E402
 from app.auth import hash_password  # noqa: E402
 from fastapi import HTTPException  # noqa: E402
@@ -276,8 +276,8 @@ class Phase2Tests(unittest.TestCase):
         async def run():
             with mock.patch.object(metadata, "build_metadata", side_effect=slow_meta):
                 return await asyncio.gather(
-                    main._ingest(t1, "a.pdf", "upload", self.u1["id"]),
-                    main._ingest(t2, "b.pdf", "upload", self.u2["id"]),
+                    ingestion.ingest_path(t1, "a.pdf", "upload", self.u1["id"]),
+                    ingestion.ingest_path(t2, "b.pdf", "upload", self.u2["id"]),
                 )
 
         (b1, d1), (b2, d2) = asyncio.run(run())

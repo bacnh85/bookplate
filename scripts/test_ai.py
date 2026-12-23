@@ -396,10 +396,9 @@ class MetadataEndpointTests(unittest.TestCase):
         self.assertEqual(len(hit), 1)
 
     def test_patch_empty_body_rejected(self):
-        from fastapi import HTTPException
-        with self.assertRaises(HTTPException) as cm:
+        from app.errors import ValidationError
+        with self.assertRaises(ValidationError):
             self._patch({})
-        self.assertEqual(cm.exception.status_code, 400)
 
     def test_shared_nonowner_gets_403(self):
         from app.errors import ForbiddenError
@@ -420,27 +419,38 @@ class MetadataEndpointTests(unittest.TestCase):
 
     def test_remetadata_enriches_and_keeps_blanks(self):
         import unittest.mock as mock
-        async def fake_google(title, author):
-            return {"title": "Real Book Title", "year": 1999}  # authors stays blank
-        with mock.patch.object(main.metadata, "_google", fake_google), \
-             mock.patch.object(main.services, "write_cover", return_value=None) as wc:
+        import app.storage as storage
+        sha = self._sha()
+        fake_png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
+        async def fake_build(path, orig):
+            return {
+                "title": "Real Book",
+                "authors": "Kleppmann",
+                "year": 1999,
+                "cover": fake_png,
+                "cover_ext": "png",
+            }
+        with mock.patch.object(main.metadata, "build_metadata", fake_build):
             out = asyncio.run(main.remetadata_book(
                 self.bid, main.RemetaReq(query="Kleppmann - Real Book"), user={"id": self.uid, "role": "user"}))
-        wc.assert_called_once()  # cover from the chain is persisted too
         self.assertEqual(out["before"]["title"], "Junk Title")
         self.assertEqual(out["after"]["title"], "Real Book")  # from the query hint's parse
         self.assertEqual(out["after"]["year"], 1999)
         self.assertIn("title", out["changed"])
         self.assertEqual(out["after"]["authors"], "Kleppmann")  # non-blank hint wins
+        self.assertTrue(storage.cover_path(sha, "png", mkdir=False).exists())
 
     def test_cover_helper_writes_and_swaps_ext(self):
+        from app import ingestion
         import app.storage as storage
         sha = f"sha-{self.bid}"
         with db.conn() as con:
             con.execute("UPDATE books SET cover_ext='svg' WHERE id=?", (self.bid,))
         old = storage.cover_path(sha, "svg")
         old.write_bytes(b"old-svg")
-        ext = main.services.write_cover(sha, {"cover": b"png-bytes", "cover_ext": "png"}, "svg")
+        ext, _color, _mtime, _created = ingestion.persist_cover_bytes(
+            sha, b"png-bytes", "png", old_ext="svg"
+        )
         self.assertEqual(ext, "png")
         self.assertEqual(storage.cover_path(sha, "png").read_bytes(), b"png-bytes")
         self.assertFalse(old.exists())  # old extension unlinked

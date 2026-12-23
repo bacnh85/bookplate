@@ -108,10 +108,9 @@ class Phase3Tests(unittest.TestCase):
         with self.assertRaises(ForbiddenError):
             asyncio.run(main.upload_book_cover(bid, UploadFile(filename="x.png", file=io.BytesIO(_PNG_1X1)), user=self.u2))
 
-        # Owner uploading non-raster (SVG) -> 400
-        with self.assertRaises(HTTPException) as cm:
+        # Owner uploading non-raster (SVG) -> ValidationError (400)
+        with self.assertRaises(errors.ValidationError):
             asyncio.run(main.upload_book_cover(bid, UploadFile(filename="x.svg", file=io.BytesIO(b"<svg/>")), user=self.u1))
-        self.assertEqual(cm.exception.status_code, 400)
 
         # Oversized (>5MB) -> 413
         big = UploadFile(filename="big.png", file=io.BytesIO(b"\x89PNG" + b"0" * (5 * 1024 * 1024 + 10)))
@@ -347,7 +346,7 @@ class Phase3Tests(unittest.TestCase):
             asyncio.run(main.define_word("123!", user=self.u1))
         self.assertEqual(cm.exception.status_code, 400)
         fake_dict = json.dumps([{"meanings": [{"partOfSpeech": "noun", "definitions": [{"definition": "A test."}]}]}]).encode()
-        with mock.patch.object(main, "_fetch_bytes", new=mock.AsyncMock(return_value=fake_dict)):
+        with mock.patch.object(main, "fetch_bytes", new=mock.AsyncMock(return_value=fake_dict)):
             res = asyncio.run(main.define_word("book", user=self.u1))
             self.assertEqual(res["meanings"], [{"part": "noun", "definition": "A test."}])
 

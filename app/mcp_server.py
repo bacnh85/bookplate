@@ -14,7 +14,6 @@ import hashlib
 import inspect
 import math
 import os
-import tempfile
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
@@ -24,7 +23,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 from starlette.datastructures import Headers
 from starlette.responses import JSONResponse
 
-from . import auth, collections, db, download_queue, kindle, library, metadata, services, sharing, webfetch
+from . import auth, collections, db, download_queue, ingestion, kindle, library, services, sharing, webfetch
 
 # Injectable SMTP sender hook for MCP tests (passed to kindle.send_book_to_device).
 _KINDLE_SENDER_VAR: ContextVar = ContextVar("bookplate_mcp_kindle_sender", default=None)
@@ -107,7 +106,7 @@ def _mcp_max_upload_bytes() -> int:
         raise ValueError("BOOKPLATE_MCP_MAX_UPLOAD_MB must be a positive integer") from exc
     if mb <= 0:
         raise ValueError("BOOKPLATE_MCP_MAX_UPLOAD_MB must be a positive integer")
-    return min(mb * 1024 * 1024, int(_lazy("MAX_UPLOAD_BYTES")))
+    return min(mb * 1024 * 1024, ingestion.max_upload_bytes())
 
 
 def _decode_base64_payload(b64_text: str, max_bytes: int, label: str = "file") -> bytes:
@@ -131,7 +130,7 @@ def _decode_base64_payload(b64_text: str, max_bytes: int, label: str = "file") -
 
 
 async def _fetch_url_payload(url: str, max_bytes: int, label: str = "file") -> bytes:
-    raw = await webfetch._fetch_bytes(url.strip(), max_bytes=max_bytes)
+    raw = await webfetch.fetch_bytes(url.strip(), max_bytes=max_bytes)
     if not raw:
         raise ValueError(
             f"could not fetch {label} from URL (must be a reachable public http/https URL within size limit)"
@@ -276,20 +275,14 @@ async def remetadata(book_id: int, query: str = "", force: bool = False,
                      ctx: Context = None) -> dict:
     """Re-run metadata extraction/enrichment for a shelf book (fix junk titles).
     query: optional 'Author - Title' hint. force: override locked fields."""
-    from .main import RemetaReq
-    return await _call(
-        _lazy("remetadata_book"),
-        book_id,
-        RemetaReq(query=query, force=force),
-        user=_tool_user(ctx),
-    )
+    return await ingestion.remetadata_book(_tool_user(ctx), book_id, query=query, force=force)
 
 
 @mcp.tool()
 async def refetch_cover(book_id: int, force: bool = False,
                         ctx: Context = None) -> dict:
     """Re-fetch a book's thumbnail (embedded art / PDF page-1 / enrichment)."""
-    return await _call(_lazy("refetch_cover"), book_id, force=force, user=_tool_user(ctx))
+    return await ingestion.refetch_book_cover(_tool_user(ctx), book_id, force=force)
 
 
 @mcp.tool()
@@ -300,7 +293,6 @@ async def update_book(book_id: int, title: str = "", authors: str = "",
                       series_index: float | None = None,
                       ctx: Context = None) -> dict:
     """Explicitly set metadata fields on a shelf book. Empty strings are ignored."""
-    from .main import BookPatch
     kwargs = _build_book_patch_kwargs(
         title=title,
         authors=authors,
@@ -312,9 +304,7 @@ async def update_book(book_id: int, title: str = "", authors: str = "",
         series=series,
         series_index=series_index,
     )
-    if not kwargs:
-        raise ValueError("nothing to update")
-    return await _call(_lazy("update_book"), book_id, BookPatch(**kwargs), user=_tool_user(ctx))
+    return ingestion.patch_book_metadata(_tool_user(ctx), book_id, kwargs)
 
 
 @mcp.tool()
@@ -337,13 +327,9 @@ async def upload_book(
 ) -> dict:
     """Upload a book file directly (base64 or public URL), optionally filing into a
     collection or replacing an existing owned shelf book (migrating collections/journal)."""
-    from .main import BookPatch
-
     user = _tool_user(ctx)
     clean_name = Path((filename or "").replace("\\", "/")).name.strip()
-    ext = Path(clean_name).suffix.lower().lstrip(".")
-    if not clean_name or ext not in metadata.EXTS:
-        raise ValueError(f"unsupported format, allowed: {', '.join(sorted(metadata.EXTS))}")
+    ext = ingestion.validate_extension(clean_name)
 
     has_b64 = bool(content_base64.strip())
     has_url = bool(source_url.strip())
@@ -362,21 +348,15 @@ async def upload_book(
         series_index=series_index,
     )
     if patch_kwargs:
-        BookPatch(**patch_kwargs)
         services.normalize_book_fields(patch_kwargs)
 
     # Pre-validate target collection and replacement book before ingesting bytes
     col_row = None
-    with db.conn() as con:
-        if collection_id is not None:
+    if collection_id is not None:
+        with db.conn() as con:
             col_row = collections.editable_collection(con, collection_id, user["id"])
-        if replace_book_id is not None:
-            own_row = con.execute(
-                "SELECT 1 FROM user_books WHERE user_id=? AND book_id=? AND deleted_at IS NULL",
-                (user["id"], replace_book_id),
-            ).fetchone()
-            if not own_row:
-                raise ValueError("replace_book_id not found on your shelf")
+    if replace_book_id is not None:
+        ingestion.ensure_owned_book(user["id"], replace_book_id)
 
     max_bytes = _mcp_max_upload_bytes()
     if has_b64:
@@ -396,46 +376,20 @@ async def upload_book(
         elif col_row and col_row["user_id"] != user["id"]:
             raise PermissionError("cannot upload directly into another user's shared collection")
 
-    tmp_dir = _lazy("TMP_DIR")
-    tmp_dir.mkdir(exist_ok=True)
-    fd, name = tempfile.mkstemp(dir=tmp_dir, suffix=f".{ext}")
-    os.close(fd)
-    tmp = Path(name)
-    try:
-        await asyncio.to_thread(tmp.write_bytes, raw)
-        del raw
-        if not metadata.validate_file_magic(tmp, ext):
-            raise ValueError(f"file contents do not match .{ext} format")
-        book, dup = await _lazy("_ingest")(tmp, clean_name, "mcp", user["id"])
-    finally:
-        tmp.unlink(missing_ok=True)
+    book, dup = await ingestion.ingest_bytes(raw, clean_name, "mcp", user["id"], ext=ext)
+    del raw
 
     if patch_kwargs:
-        book = await _call(_lazy("update_book"), book["id"], BookPatch(**patch_kwargs), user=user)
+        book = ingestion.patch_book_metadata(user, book["id"], patch_kwargs)
 
     if collection_id is not None:
         collections.add_book_to_collection(user["id"], collection_id, book["id"])
 
     replaced_id: int | None = None
-    if replace_book_id is not None and book["id"] != replace_book_id:
-        with db.conn() as con:
-            unlink_targets = services.migrate_and_trash_replaced_book(
-                con, user["id"], replace_book_id, book["id"]
-            )
-        for p in unlink_targets:
-            p.unlink(missing_ok=True)
-        replaced_id = replace_book_id
+    if replace_book_id is not None:
+        replaced_id = ingestion.replace_existing_book(user["id"], replace_book_id, book["id"])
 
-    similar: list[dict] = []
-    if not dup:
-        norm_t = services.norm_title(book["title"])
-        with db.conn() as con:
-            similar = [dict(r) for r in con.execute(
-                f"""SELECT id, title, ext FROM books
-                   WHERE id != ? AND norm_title=? AND norm_title != ''
-                     AND id IN ({services.visible_book_ids_sql('?')})""",
-                (book["id"], norm_t, user["id"], user["id"], user["id"]),
-            ).fetchall()]
+    similar = [] if dup else ingestion.find_similar_books(user["id"], book["id"], book["title"])
 
     return {"book": book, "duplicate": dup, "similar": similar, "replaced_book_id": replaced_id}
 
@@ -479,28 +433,14 @@ async def upload_cover(book_id: int, content_base64: str = "",
         raise ValueError("provide exactly one of content_base64 or cover_url")
 
     with db.conn() as con:
-        b = dict(services.editable_book(con, book_id, user))
+        services.editable_book(con, book_id, user)
 
     if has_b64:
         raw = _decode_base64_payload(content_base64, webfetch.MAX_COVER_BYTES, label="cover")
     else:
         raw = await _fetch_url_payload(cover_url, webfetch.MAX_COVER_BYTES, label="cover")
 
-    ext = metadata._image_kind(raw)
-    if not ext:
-        raise ValueError("unsupported image format (use JPEG, PNG, WebP, or GIF)")
-    cover_meta = {"cover": raw, "cover_ext": ext}
-    written = await asyncio.to_thread(
-        services.write_cover, b["sha256"], cover_meta, b["cover_ext"], b.get("cover_mtime")
-    )
-    if not written:
-        raise RuntimeError("failed to store cover")
-    with db.conn() as con:
-        con.execute(
-            "UPDATE books SET cover_ext=?, cover_color=?, cover_mtime=? WHERE id=?",
-            (written, cover_meta.get("cover_color"), cover_meta.get("cover_mtime"), book_id),
-        )
-    return {"ok": True, "cover_ext": written, "cover_v": cover_meta.get("cover_mtime")}
+    return await ingestion.upload_book_cover(user, book_id, raw, max_bytes=webfetch.MAX_COVER_BYTES)
 
 
 @mcp.tool()
@@ -563,12 +503,8 @@ async def retry_queue_job(job_id: int, ctx: Context = None) -> dict:
 async def search_metadata_candidates(book_id: int, query: str = "", isbn: str = "",
                                      ctx: Context = None) -> dict:
     """Search Hardcover / Google Books / OpenLibrary metadata candidates for a visible book."""
-    return await _call(
-        _lazy_mod("app.routers.metadata_tools", "get_metadata_candidates"),
-        book_id=book_id,
-        q=query,
-        isbn=isbn,
-        user=_tool_user(ctx),
+    return await ingestion.search_metadata_candidates(
+        _tool_user(ctx), book_id, query=query, isbn=isbn
     )
 
 
@@ -577,25 +513,12 @@ async def apply_metadata(book_id: int, fields: dict | None = None,
                          cover_url: str = "", lock_applied: bool = False,
                          ctx: Context = None) -> dict:
     """Selectively apply metadata fields and/or a cover URL to a shelf book, optionally locking applied fields."""
-    from .routers.metadata_tools import ApplyMetadataReq
-    clean_fields = dict(fields or {})
-    if "series_index" in clean_fields and clean_fields["series_index"] not in (None, ""):
-        try:
-            si = float(clean_fields["series_index"])
-        except (TypeError, ValueError) as exc:
-            raise ValueError("invalid series_index") from exc
-        if not math.isfinite(si):
-            raise ValueError("invalid series_index")
-    req = ApplyMetadataReq(
-        fields=clean_fields,
+    return await ingestion.apply_metadata_changes(
+        _tool_user(ctx),
+        book_id,
+        fields=dict(fields or {}),
         cover_url=cover_url or None,
         lock_applied=lock_applied,
-    )
-    return await _call(
-        _lazy_mod("app.routers.metadata_tools", "apply_metadata"),
-        book_id=book_id,
-        req=req,
-        user=_tool_user(ctx),
     )
 
 
@@ -603,13 +526,7 @@ async def apply_metadata(book_id: int, fields: dict | None = None,
 async def set_book_locks(book_id: int, locked_fields: list[str],
                          ctx: Context = None) -> dict:
     """Set which metadata fields (plus 'cover') are locked against remetadata/refetch_cover."""
-    from .routers.metadata_tools import LocksReq
-    return await _call(
-        _lazy_mod("app.routers.metadata_tools", "update_book_locks"),
-        book_id=book_id,
-        req=LocksReq(locked_fields=locked_fields),
-        user=_tool_user(ctx),
-    )
+    return ingestion.update_book_locks(_tool_user(ctx), book_id, locked_fields)
 
 
 @mcp.tool()

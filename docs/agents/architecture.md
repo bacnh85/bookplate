@@ -11,16 +11,17 @@ Non-obvious cross-cutting couplings across HTTP routes, MCP tools, domain module
 
 ## Pure domain import boundaries
 
-`app/errors.py`, `app/services.py`, `app/library.py`, `app/collections.py`, `app/sharing.py`, `app/download_queue.py`, `app/kindle.py`, `app/reading_activity.py`, and `app/sources/*` have zero direct or transitive `fastapi`, `starlette`, `app.routers`, or `app.auth` imports.
+All `app/*.py` and `app/sources/*.py` modules (auto-discovered by `scripts/test_architecture.py` excluding the explicit transport-edge allowlist) have zero direct or transitive `fastapi`, `starlette`, `app.routers`, or `app.auth` imports.
 
 - `app/auth.py` imports FastAPI at top level, so pure domain modules use `services.hash_password` / `services.verify_password` instead of importing `app.auth`.
 - Sideways imports between sibling `app/routers/*` modules are disallowed except explicit shared transport-edge helpers (e.g. `journal_router.schedule_scrobble`); shared domain logic lives in a domain module below both routers.
 - API token hash lookups go through `auth.resolve_api_token(...)` rather than duplicating `api_tokens` SQL queries.
+- Cross-module access to `_`-prefixed private symbols inside `app/` is guarded mechanically by `scripts/test_architecture.py` (prefer public APIs such as `webfetch.fetch_bytes`).
 - Enforced mechanically by `scripts/test_architecture.py`.
 
 ## Book-replacement merge semantics
 
-`app/services.py:migrate_and_trash_replaced_book` moves collections, annotations, vocab, metadata, and logs together with distinct merge semantics (keeps existing non-empty fields and sums `reread_count`, vs. journal imports which overwrite non-`None` scalars and take `max(old, new)`).
+`app/ingestion.py:migrate_and_trash_replaced_book` moves collections, annotations, vocab, metadata, and logs together with distinct merge semantics (keeps existing non-empty fields and sums `reread_count`, vs. journal imports which overwrite non-`None` scalars and take `max(old, new)`).
 
 ## Offline direct-call tests bypass FastAPI exception handlers
 
@@ -30,9 +31,15 @@ Older offline suites (`scripts/test_admin.py`, `scripts/test_ai.py`, `scripts/te
 
 `app/assets.py:_render_sw()` dynamically appends every `web/js/*.js` helper into `web/sw.js`'s `SHELL` array and stamps ES imports transitively at serve time. Adding a new `web/js/*.js` module requires no manual edit to `web/sw.js` `SHELL`.
 
-## Sandboxed git in linked worktrees
+## Ingestion, Cover Proxy, and Test Couplings
 
-Repo `.git/config` already carries author identity. Prefix read-only git commands with `GIT_CONFIG_GLOBAL=/dev/null` to avoid sandbox errors when reading `~/.gitconfig`.
+- `LibGenSource.fetch_cover` intentionally rejects non-mirror origins (`is_mirror_url`) to prevent open-proxy abuse on `/api/sources/libgen/cover`; callers handling arbitrary cover URLs (such as `_run_job`) must fall back to `ingestion.default_cover_fetcher` only for non-mirror hosts.
+- `metadata.build_metadata` mixes sync CPU/ZIP/PDF work with async network I/O and must run off the serving event loop (`asyncio.to_thread(lambda: asyncio.run(...))`, asserted by `scripts/test_ai.py`).
+- `app/main.py` keeps module-level `MAX_UPLOAD_BYTES` for HTTP streaming enforcement (patched by `scripts/test_security.py`).
 
-- Git write operations in linked worktrees (`worktree add/remove`, `commit`, `merge`, `branch`) lock files under `<main-repo>/.git/worktrees/` and `.git/refs/` (which may require running outside the sandbox).
-- When cleaning up ticket branches merged into an integration branch while `HEAD` stays on `main`, `git branch -d` checks reachability from `HEAD`. Verify `GIT_CONFIG_GLOBAL=/dev/null git merge-base --is-ancestor <ticket-branch> <integration-branch>` first, then delete with `git branch -D <ticket-branch>`.
+## Sandboxed git and searches in linked worktrees
+
+- Repo `.git/config` already carries author identity. Prefix git commands with `GIT_CONFIG_GLOBAL=/dev/null` to avoid sandbox errors reading `~/.gitconfig`.
+- Git write operations in linked worktrees (`worktree add/remove`, `commit`, `merge`, `branch`) lock files under `<main-repo>/.git/worktrees/` and `.git/refs/`; keep them isolated from build/test chains since they require `BypassSandbox: true`.
+- Prefer `/usr/bin/grep -rn` over `rg` inside the sandbox.
+- When cleaning up ticket branches merged into an integration branch while `HEAD` stays on `main`, `git branch -d` checks reachability from `HEAD`. Verify with `GIT_CONFIG_GLOBAL=/dev/null git merge-base --is-ancestor <ticket-branch> <integration-branch>` (or `git branch --merged <integration-branch>`) first, then delete with `git branch -D <ticket-branch>`.

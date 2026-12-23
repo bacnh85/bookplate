@@ -6,7 +6,7 @@ import re
 import secrets
 from pathlib import Path
 
-from . import db, metadata
+from . import db
 from .errors import ForbiddenError, NotFoundError, ValidationError
 from .reading_activity import (
     book_visible as book_visible,
@@ -15,7 +15,7 @@ from .reading_activity import (
     validate_half_star as validate_half_star,
     validate_iso_date as validate_iso_date,
 )
-from .storage import book_path, cover_path, linearized_path, write_bytes_atomic
+from .storage import book_path, cover_path, linearized_path
 
 _ITERATIONS = 200_000
 
@@ -322,21 +322,6 @@ def normalize_book_fields(raw_fields: dict) -> dict:
     return fields
 
 
-def write_cover(sha: str, meta: dict, old_ext: str | None, old_mtime: int | None = None) -> str | None:
-    """Persist a found cover; returns the new cover_ext or None (nothing found —
-    existing cover left alone). Old file unlinked when the extension changes."""
-    if not meta.get("cover"):
-        return None
-    ext = meta.get("cover_ext") or "jpg"
-    p = cover_path(sha, ext)
-    write_bytes_atomic(p, meta["cover"])
-    meta["cover_color"] = metadata.cover_color(meta["cover"], ext)
-    meta["cover_mtime"] = max(int(p.stat().st_mtime), (old_mtime or 0) + 1)
-    if old_ext and old_ext != ext:
-        cover_path(sha, old_ext, mkdir=False).unlink(missing_ok=True)
-    return ext
-
-
 def with_cover_v(rows: list[dict]) -> list[dict]:
     """Attach monotonic `cover_v` query token and parsed `locked_fields_list`."""
     for b in rows:
@@ -385,48 +370,3 @@ def soft_or_hard_remove_book(con, book_id: int, user_id: int, *, trash: bool = F
     con.execute("DELETE FROM shares WHERE to_user=? AND book_id=?", (user_id, book_id))
     prune_book_collection_memberships(con, book_id, user_id)
     return cleanup_unreferenced_books(con, [book_id])
-
-
-def migrate_and_trash_replaced_book(con, user_id: int, old_book_id: int, new_book_id: int) -> list[Path]:
-    """Migrate user-owned collection memberships, journal metadata, and reading logs
-    from `old_book_id` to `new_book_id`, then soft-delete `old_book_id` to Trash."""
-    if old_book_id == new_book_id:
-        return []
-    con.execute(
-        """INSERT OR IGNORE INTO collection_books(collection_id, book_id)
-           SELECT cb.collection_id, ?
-           FROM collection_books cb
-           JOIN collections c ON c.id=cb.collection_id
-           WHERE cb.book_id=? AND c.user_id=?""",
-        (new_book_id, old_book_id, user_id),
-    )
-    con.execute(
-        """INSERT INTO user_book_meta(
-             user_id, book_id, status, rating, started_at, finished_at, review, tags, reread_count
-           )
-           SELECT user_id, ?, status, rating, started_at, finished_at, review, tags, reread_count
-           FROM user_book_meta WHERE user_id=? AND book_id=?
-           ON CONFLICT(user_id, book_id) DO UPDATE SET
-             status=COALESCE(NULLIF(user_book_meta.status, ''), excluded.status),
-             rating=COALESCE(user_book_meta.rating, excluded.rating),
-             started_at=COALESCE(NULLIF(user_book_meta.started_at, ''), excluded.started_at),
-             finished_at=COALESCE(NULLIF(user_book_meta.finished_at, ''), excluded.finished_at),
-             review=CASE WHEN COALESCE(user_book_meta.review, '') != '' THEN user_book_meta.review ELSE excluded.review END,
-             tags=CASE WHEN COALESCE(user_book_meta.tags, '') != '' THEN user_book_meta.tags ELSE excluded.tags END,
-             reread_count=COALESCE(user_book_meta.reread_count, 0) + COALESCE(excluded.reread_count, 0),
-             updated_at=datetime('now')""",
-        (new_book_id, user_id, old_book_id),
-    )
-    con.execute(
-        "UPDATE reading_log SET book_id=? WHERE user_id=? AND book_id=?",
-        (new_book_id, user_id, old_book_id),
-    )
-    con.execute(
-        "UPDATE annotations SET book_id=? WHERE user_id=? AND book_id=?",
-        (new_book_id, user_id, old_book_id),
-    )
-    con.execute(
-        "UPDATE vocab_items SET book_id=?, updated_at=datetime('now') WHERE user_id=? AND book_id=?",
-        (new_book_id, user_id, old_book_id),
-    )
-    return soft_or_hard_remove_book(con, old_book_id, user_id, trash=True)

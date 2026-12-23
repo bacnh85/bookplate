@@ -315,7 +315,7 @@ class LibGenAdapterTests(unittest.TestCase):
 
         ticks = []
         with mock.patch.object(self.src, "_get_mirror_page", fake_get), \
-             mock.patch("app.sources.libgen._fetch_bytes_with_meta", fake_fetch):
+             mock.patch("app.sources.libgen.fetch_bytes_with_meta", fake_fetch):
             data, meta = run(self.src.download(good_md5, on_progress=lambda d, t: ticks.append((d, t))))
         self.assertEqual(data, payload)
         self.assertEqual(meta["_filename"], "Dune (1965).epub")
@@ -372,7 +372,7 @@ class LibGenAdapterTests(unittest.TestCase):
         async def pub_ip(_host):
             return "93.184.216.34"
 
-        with mock.patch("app.sources.libgen._resolve_public_ip", pub_ip), \
+        with mock.patch("app.sources.libgen.resolve_public_ip", pub_ip), \
              mock.patch("app.sources.libgen.httpx.AsyncClient", _FakeClient):
             # 1. Off-host redirect rejected
             _FakeClient.response = _FakeStreamCtx(302, {"location": "https://evil.example/x"})
@@ -454,7 +454,7 @@ class LibGenAdapterTests(unittest.TestCase):
                 return None  # simulate missing full cover across mirrors so _small fallback runs
             return fake_jpg, {"url": url, "content_disposition": ""}
 
-        with mock.patch("app.sources.libgen._fetch_bytes_with_meta", fake_fetch):
+        with mock.patch("app.sources.libgen.fetch_bytes_with_meta", fake_fetch):
             # Rejects non-mirror URL with zero network calls
             self.assertIsNone(run(self.src.fetch_cover("https://evil.example/x.jpg")))
             self.assertEqual(calls, [])
@@ -655,7 +655,7 @@ class MainWiringTests(unittest.TestCase):
         async def fake_download(book_id, on_progress=None, expected_size=None):
             return b"PK\x03\x04epub", {"_filename": "Dune.epub"}
 
-        async def fake_ingest(tmp, orig_name, source, user_id, fallback=None, store_id=None):
+        async def fake_ingest_bytes(raw, orig_name, source, user_id, *, fallback=None, store_id=None, ext=None, **kw):
             ingested.append((source, orig_name, fallback, store_id))
             return {"id": 1}, False
 
@@ -663,7 +663,7 @@ class MainWiringTests(unittest.TestCase):
             raise AssertionError("zlib must never be called for libgen jobs")
 
         with mock.patch.object(self.main.libgen_source, "download", fake_download), \
-             mock.patch.object(self.main, "_ingest", fake_ingest), \
+             mock.patch("app.ingestion.ingest_bytes", fake_ingest_bytes), \
              mock.patch.object(self.main.zlib_source, "download", fail_zlib):
             run(self.main._run_job(lg_job))
 
@@ -790,7 +790,7 @@ class MainWiringTests(unittest.TestCase):
             return djvu_bytes, {"url": url, "content_disposition": 'attachment; filename="Scan.djvu"'}
 
         with mock.patch.object(lg, "_get_mirror_page", fake_ads), \
-             mock.patch("app.sources.libgen._fetch_bytes_with_meta", fake_djvu_fetch):
+             mock.patch("app.sources.libgen.fetch_bytes_with_meta", fake_djvu_fetch):
             _, dmeta = run(lg.download(djvu_md5))
         self.assertEqual(dmeta["_filename"], "Scan.djvu")
 

@@ -36,7 +36,7 @@ os.environ["BOOKPLATE_ADMIN_PASS"] = "bootpass1"
 import starlette.responses  # noqa: E402
 from fastapi import HTTPException  # noqa: E402
 
-from app import main  # noqa: E402  (runs db.init on the temp dir)
+from app import ingestion, main  # noqa: E402  (runs db.init on the temp dir)
 from app.auth import hash_password  # noqa: E402
 from app.storage import ensure_linearized, linearized_path  # noqa: E402
 
@@ -84,7 +84,7 @@ class LinearizeTests(unittest.TestCase):
 
         tmp = pathlib.Path(_TMP / "ingest.pdf")
         shutil.copy(self.pdf, tmp)
-        book, dup = asyncio.run(main._ingest(tmp, "test.pdf", "upload", self.user))
+        book, dup = asyncio.run(ingestion.ingest_path(tmp, "test.pdf", "upload", self.user))
         self.sha = book["sha256"]
         return book, dup
 

@@ -17,7 +17,9 @@ sys.path.insert(0, str(ROOT))
 TMP_DATA = pathlib.Path(tempfile.mkdtemp(prefix="bookplate-seam-test-"))
 os.environ["BOOKPLATE_DATA_DIR"] = str(TMP_DATA)
 
-from app import db, main  # noqa: E402
+from unittest import mock
+
+from app import db, main, metadata, webfetch  # noqa: E402
 import app.sources as sources  # noqa: E402
 
 
@@ -164,6 +166,225 @@ class TestWorkerQuotaExhausted(unittest.TestCase):
         self.assertEqual(after["error"], "no reset hint")
         self.assertIsNone(after["bytes_done"])
         self.assertIsNone(after["bytes_total"])
+
+
+class _FakeCoverSource(sources.BookSource):
+    id = "fake_cover"
+    label = "Fake Cover Source"
+    badge = "FC"
+    book_source_tag = "fake_cover"
+    has_quota = False
+
+    @property
+    def enabled(self) -> bool:
+        return True
+
+    def validate_id(self, book_id: str) -> str:
+        return book_id
+
+    async def search_page(self, q, count=20, page=1, ext="", lang=""):
+        return {"results": [], "page": page, "total_pages": 1, "has_more": False}
+
+    async def download(self, book_id, on_progress=None, expected_size=None):
+        raise NotImplementedError
+
+
+class TestBookSourceFetchCover(unittest.TestCase):
+    def test_default_fetch_cover_uses_webfetch_and_public_image_kind(self):
+        src = _FakeCoverSource()
+        fake_png = b"\x89PNG\r\n\x1a\n" + b"payload"
+        with mock.patch.object(webfetch, "fetch_bytes", mock.AsyncMock(return_value=fake_png)) as m_fetch:
+            got = asyncio.run(src.fetch_cover("  https://covers.example/book.png  "))
+        m_fetch.assert_awaited_once_with(
+            "https://covers.example/book.png",
+            max_bytes=webfetch.MAX_COVER_BYTES,
+        )
+        self.assertEqual(got, (fake_png, "png"))
+        self.assertEqual(metadata.image_kind(fake_png), "png")
+
+    def test_default_fetch_cover_rejects_empty_url_missing_body_and_non_image(self):
+        src = _FakeCoverSource()
+        with mock.patch.object(webfetch, "fetch_bytes", mock.AsyncMock()) as m_fetch:
+            self.assertIsNone(asyncio.run(src.fetch_cover("   ")))
+            m_fetch.assert_not_awaited()
+
+        with mock.patch.object(webfetch, "fetch_bytes", mock.AsyncMock(return_value=None)):
+            self.assertIsNone(asyncio.run(src.fetch_cover("https://covers.example/missing.jpg")))
+
+        with mock.patch.object(webfetch, "fetch_bytes", mock.AsyncMock(return_value=b"<html>nope</html>")):
+            self.assertIsNone(asyncio.run(src.fetch_cover("https://covers.example/html")))
+
+    def test_libgen_fetch_cover_rotates_mirrors_and_validates_with_image_kind(self):
+        from app import settings
+        from app.sources.libgen import LibGenSource
+
+        src = LibGenSource()
+        fake_jpg = b"\xff\xd8\xff\xe0" + b"jpegdata"
+        calls: list[tuple[str, str]] = []
+
+        async def fake_fetch(url, max_bytes=None, headers=None, allowed_hosts=None):
+            calls.append((url, (headers or {}).get("Referer", "")))
+            if url.startswith("https://m1.example/"):
+                return None
+            if url.startswith("https://m2.example/"):
+                return fake_jpg, {"url": url, "content_disposition": ""}
+            return None
+
+        settings.set("libgen.enabled", "1")
+        settings.set("libgen.mirrors", "https://m1.example, https://m2.example")
+        with mock.patch("app.sources.libgen.fetch_bytes_with_meta", side_effect=fake_fetch):
+            got = asyncio.run(src.fetch_cover("https://m1.example/covers/99.jpg"))
+
+        self.assertEqual(got, (fake_jpg, "jpg"))
+        self.assertEqual(
+            calls,
+            [
+                ("https://m1.example/covers/99.jpg", "https://m1.example/"),
+                ("https://m2.example/covers/99.jpg", "https://m2.example/"),
+            ],
+        )
+
+    def test_run_job_delegates_cover_fetch_through_adapter_and_validates_format(self):
+        fake_jpg = b"\xff\xd8\xff\xe0" + b"jpegdata"
+        cover_calls: list[tuple[str, bool]] = []
+
+        class _DownloadingCoverSource(sources.BookSource):
+            id = "fake_dl_cover"
+            label = "Fake DL Cover Source"
+            badge = "FD"
+            book_source_tag = "fake_dl_cover"
+            has_quota = False
+
+            def __init__(self, payload: bytes, filename: str) -> None:
+                self._payload = payload
+                self._filename = filename
+
+            @property
+            def enabled(self) -> bool:
+                return True
+
+            def validate_id(self, book_id: str) -> str:
+                return book_id
+
+            async def search_page(self, q, count=20, page=1, ext="", lang=""):
+                return {"results": [], "page": page, "total_pages": 1, "has_more": False}
+
+            async def download(self, book_id, on_progress=None, expected_size=None):
+                return self._payload, {"_filename": self._filename}
+
+            async def fetch_cover(self, url: str, prefer_full: bool = False):
+                cover_calls.append((url, prefer_full))
+                return fake_jpg, "jpg"
+
+        db.init()
+        with db.conn() as con:
+            con.execute("INSERT OR IGNORE INTO users(id, username, role) VALUES(1, 'seam_user', 'user')")
+            cur = con.execute(
+                "INSERT INTO download_jobs"
+                "(user_id, zlib_id, title, authors, ext, cover_url, source, status) "
+                "VALUES(1, 'cov-1', 'Cover Book', 'Auth', 'epub', 'https://src.example/c.jpg', 'fake_dl_cover', 'downloading')"
+            )
+            job_ok = dict(con.execute("SELECT * FROM download_jobs WHERE id=?", (cur.lastrowid,)).fetchone())
+            cur2 = con.execute(
+                "INSERT INTO download_jobs"
+                "(user_id, zlib_id, title, authors, ext, source, status) "
+                "VALUES(1, 'cov-bad', 'Bad Magic', 'Auth', 'pdf', 'fake_dl_cover', 'downloading')"
+            )
+            job_bad = dict(con.execute("SELECT * FROM download_jobs WHERE id=?", (cur2.lastrowid,)).fetchone())
+
+        self.addCleanup(lambda: main.registry._sources.pop("fake_dl_cover", None))
+
+        async def _fake_meta(_path, _orig):
+            return {
+                "title": "Cover Book", "authors": "Auth", "isbn": "", "language": "en",
+                "categories": "", "description": "", "year": None, "series": None,
+                "series_index": None, "cover": None, "cover_ext": None,
+            }
+
+        main.registry.register(_DownloadingCoverSource(b"PK\x03\x04epub-bytes", "CoverBook.epub"))
+        with mock.patch.object(metadata, "build_metadata", side_effect=_fake_meta):
+            asyncio.run(main._run_job(job_ok))
+
+        with db.conn() as con:
+            after_ok = dict(con.execute("SELECT * FROM download_jobs WHERE id=?", (job_ok["id"],)).fetchone())
+            book = dict(con.execute("SELECT * FROM books WHERE zlib_id='cov-1'").fetchone())
+        self.assertEqual(after_ok["status"], "done")
+        self.assertEqual(cover_calls, [("https://src.example/c.jpg", True)])
+        self.assertEqual(book["cover_ext"], "jpg")
+        self.assertEqual(book["source"], "fake_dl_cover")
+
+        # Bad magic bytes preserve readable worker error message
+        main.registry.register(_DownloadingCoverSource(b"not a pdf", "Fake.pdf"))
+        asyncio.run(main._run_job(job_bad))
+        with db.conn() as con:
+            after_bad = dict(con.execute("SELECT * FROM download_jobs WHERE id=?", (job_bad["id"],)).fetchone())
+        self.assertEqual(after_bad["status"], "failed")
+        self.assertEqual(after_bad["error"], "downloaded file does not match expected format 'pdf'")
+
+    def test_run_job_libgen_non_mirror_cover_falls_back_but_mirror_does_not(self):
+        from app import ingestion, settings
+
+        fake_jpg = b"\xff\xd8\xff\xe0" + b"jpegdata"
+        settings.set("libgen.enabled", "1")
+        settings.set("libgen.mirrors", "https://m1.example")
+
+        lg = main.registry.get("libgen")
+        self.assertIsNotNone(lg)
+        db.init()
+        with db.conn() as con:
+            con.execute("INSERT OR IGNORE INTO users(id, username, role) VALUES(1, 'seam_user', 'user')")
+            cur_ext = con.execute(
+                "INSERT INTO download_jobs"
+                "(user_id, zlib_id, title, authors, ext, cover_url, source, status) "
+                "VALUES(1, 'lg-ext-1', 'Ext Cover', 'Auth', 'epub', 'https://covers.openlibrary.org/b/id/1.jpg', 'libgen', 'downloading')"
+            )
+            job_ext = dict(con.execute("SELECT * FROM download_jobs WHERE id=?", (cur_ext.lastrowid,)).fetchone())
+            cur_mir = con.execute(
+                "INSERT INTO download_jobs"
+                "(user_id, zlib_id, title, authors, ext, cover_url, source, status) "
+                "VALUES(1, 'lg-mir-1', 'Mir Cover', 'Auth', 'epub', 'https://m1.example/covers/99.jpg', 'libgen', 'downloading')"
+            )
+            job_mir = dict(con.execute("SELECT * FROM download_jobs WHERE id=?", (cur_mir.lastrowid,)).fetchone())
+
+        async def _fake_meta(_path, orig):
+            return {
+                "title": orig, "authors": "Auth", "isbn": "", "language": "en",
+                "categories": "", "description": "", "year": None, "series": None,
+                "series_index": None, "cover": None, "cover_ext": None,
+            }
+
+        # Non-mirror cover URL: LibGen rejects it, worker falls back to default_cover_fetcher
+        default_mock = mock.AsyncMock(return_value=(fake_jpg, "jpg"))
+        with (
+            mock.patch.object(lg, "download", mock.AsyncMock(return_value=(b"PK\x03\x04ext-epub", {"_filename": "Ext.epub"}))),
+            mock.patch.object(metadata, "build_metadata", side_effect=_fake_meta),
+            mock.patch.object(ingestion, "default_cover_fetcher", default_mock),
+        ):
+            asyncio.run(main._run_job(job_ext))
+
+        default_mock.assert_awaited_once_with("https://covers.openlibrary.org/b/id/1.jpg")
+        with db.conn() as con:
+            after_ext = dict(con.execute("SELECT * FROM download_jobs WHERE id=?", (job_ext["id"],)).fetchone())
+            book_ext = dict(con.execute("SELECT * FROM books WHERE zlib_id='lg-ext-1'").fetchone())
+        self.assertEqual(after_ext["status"], "done")
+        self.assertEqual(book_ext["cover_ext"], "jpg")
+
+        # Mirror cover URL that fails mirror fetch: must NOT double-fetch via default_cover_fetcher
+        default_mock.reset_mock()
+        with (
+            mock.patch.object(lg, "download", mock.AsyncMock(return_value=(b"PK\x03\x04mir-epub", {"_filename": "Mir.epub"}))),
+            mock.patch.object(metadata, "build_metadata", side_effect=_fake_meta),
+            mock.patch("app.sources.libgen.fetch_bytes_with_meta", mock.AsyncMock(return_value=None)),
+            mock.patch.object(ingestion, "default_cover_fetcher", default_mock),
+        ):
+            asyncio.run(main._run_job(job_mir))
+
+        default_mock.assert_not_awaited()
+        with db.conn() as con:
+            after_mir = dict(con.execute("SELECT * FROM download_jobs WHERE id=?", (job_mir["id"],)).fetchone())
+            book_mir = dict(con.execute("SELECT * FROM books WHERE zlib_id='lg-mir-1'").fetchone())
+        self.assertEqual(after_mir["status"], "done")
+        self.assertEqual(book_mir["cover_ext"], "svg")
 
 
 if __name__ == "__main__":

@@ -16,7 +16,7 @@ from pypdf import PdfReader
 
 from . import settings
 from .ai import ai_enabled, ai_extract
-from .webfetch import _fetch_bytes
+from .webfetch import fetch_bytes
 
 EXTS = {"pdf", "epub", "mobi", "azw", "azw3", "prc", "fb2", "cbz"}
 MAX_ZIP_ENTRY_BYTES = 20 * 1024 * 1024
@@ -109,7 +109,7 @@ def from_epub(path: Path, meta: dict) -> None:
                 break
     if item is not None:
         raw = item.get_content()
-        if raw and (ext := _image_kind(raw)):
+        if raw and (ext := image_kind(raw)):
             meta["cover"] = raw
             meta["cover_ext"] = ext
 
@@ -209,7 +209,7 @@ def _mobi_uint(items: dict, rtype: int) -> int | None:
     return None if val == 0xFFFFFFFF else val
 
 
-def _image_kind(data: bytes) -> str | None:
+def image_kind(data: bytes) -> str | None:
     """Browser-displayable image extension from magic bytes, else None."""
     if data[:3] == b"\xff\xd8\xff":
         return "jpg"
@@ -270,7 +270,7 @@ def from_mobi(path: Path, meta: dict) -> None:
             data = record(hd0["resourceStart"] + off)
         except IndexError:
             return
-        if ext := _image_kind(data):
+        if ext := image_kind(data):
             meta["cover"], meta["cover_ext"] = data, ext
 
 
@@ -316,7 +316,7 @@ def from_fb2(path: Path, meta: dict) -> None:
         data = base64.b64decode("".join((chosen.text or "").split()))
     except Exception:
         return
-    if ext := _image_kind(data):
+    if ext := image_kind(data):
         meta["cover"], meta["cover_ext"] = data, ext
 
 
@@ -343,7 +343,7 @@ def from_cbz(path: Path, meta: dict) -> None:
                                   for t in re.split(r"(\d+)", n)])
         try:
             raw = _safe_zip_read(z, names[0], MAX_ZIP_ENTRY_BYTES)
-            if raw and (ext := _image_kind(raw)):
+            if raw and (ext := image_kind(raw)):
                 meta["cover"], meta["cover_ext"] = raw, ext
         except (KeyError, OSError):
             pass
@@ -745,8 +745,8 @@ async def enrich(meta: dict) -> None:
         _fill(meta, got2)
         cover_url = cover_url or got2.get("cover_url")
     if meta.get("cover") is None and cover_url:
-        img = await _fetch_bytes(cover_url)
-        if img and (ext := _image_kind(img)):
+        img = await fetch_bytes(cover_url)
+        if img and (ext := image_kind(img)):
             meta["cover"] = img
             meta["cover_ext"] = ext
 

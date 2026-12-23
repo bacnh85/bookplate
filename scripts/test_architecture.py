@@ -16,16 +16,8 @@ ALLOWED_ROUTER_IMPORTS: set[tuple[str, str, str]] = {
 }
 
 # Functions in app/mcp_server.py still pending separate out-of-scope specs:
-# Reading Activity, Book Ingestion/Metadata/Cover mutations, and Notebook/Annotations.
+# Reading Activity and Notebook/Annotations.
 ALLOWED_MCP_LAZY_FUNCS = {
-    "_mcp_max_upload_bytes",
-    "remetadata",
-    "refetch_cover",
-    "update_book",
-    "upload_book",
-    "search_metadata_candidates",
-    "apply_metadata",
-    "set_book_locks",
     "update_book_journal",
     "get_reading_stats",
     "list_annotations",
@@ -52,6 +44,21 @@ ALLOWED_MCP_LAZY_FUNCS = {
 ALLOWED_API_TOKEN_FILES = {"app/auth.py", "app/db.py"}
 ALLOWED_API_TOKEN_MAIN_FUNCS = {"token_create", "token_list", "token_delete"}
 
+# Transport-edge modules directly under app/ that may depend on FastAPI/Starlette/app.auth.
+# Every other app/*.py and app/sources/*.py module is auto-discovered as a pure domain module.
+TRANSPORT_EDGE_MODULES = {"__init__", "assets", "auth", "db", "main", "mcp_server", "oidc"}
+
+# Pre-existing legacy cross-module private accesses inside app/ (shrink as modules expose public APIs).
+ALLOWED_CROSS_MODULE_PRIVATE_ACCESS = {
+    ("app/auth.py", "services._ITERATIONS"),
+    ("app/broadcast.py", "kindle._smtp_config"),
+    ("app/broadcast.py", "kindle._ascii_name"),
+    ("app/routers/kobo.py", "oidc._is_trusted_proxy"),
+    ("app/routers/kobo.py", "oidc._forwarded_proto"),
+    ("app/routers/reader_tools.py", "ai._cfg"),
+    ("app/routers/sharing.py", "auth._secret"),
+}
+
 
 def _imported_modules(path: pathlib.Path) -> set[str]:
     tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
@@ -68,33 +75,21 @@ def _imported_modules(path: pathlib.Path) -> set[str]:
 
 class TestDomainImportBoundaries(unittest.TestCase):
     def _domain_files(self) -> list[pathlib.Path]:
-        candidates = [
-            ROOT / "app" / "errors.py",
-            ROOT / "app" / "services.py",
-            ROOT / "app" / "library.py",
-            ROOT / "app" / "collections.py",
-            ROOT / "app" / "sharing.py",
-            ROOT / "app" / "download_queue.py",
-            ROOT / "app" / "kindle.py",
-            ROOT / "app" / "reading_activity.py",
+        files = [
+            p for p in sorted((ROOT / "app").glob("*.py"))
+            if p.stem not in TRANSPORT_EDGE_MODULES
         ]
-        files = [p for p in candidates if p.exists()]
         files.extend(sorted((ROOT / "app" / "sources").glob("*.py")))
         return files
 
     def _domain_modules(self) -> list[str]:
-        candidates = [
-            "app.errors",
-            "app.services",
-            "app.library",
-            "app.collections",
-            "app.sharing",
-            "app.download_queue",
-            "app.kindle",
-            "app.reading_activity",
-            "app.sources",
+        mods = [
+            f"app.{p.stem}"
+            for p in sorted((ROOT / "app").glob("*.py"))
+            if p.stem not in TRANSPORT_EDGE_MODULES
         ]
-        return candidates
+        mods.append("app.sources")
+        return mods
 
     def test_no_forbidden_static_imports_in_domain_modules(self):
         violations: list[str] = []
@@ -201,6 +196,54 @@ class TestDomainImportBoundaries(unittest.TestCase):
             [],
             "Migrated MCP tools must call domain modules directly:\n" + "\n".join(violations),
         )
+
+    def test_no_new_cross_module_private_access(self):
+        violations: list[str] = []
+        for path in sorted((ROOT / "app").rglob("*.py")):
+            rel = path.relative_to(ROOT).as_posix()
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            imported_mods: dict[str, str] = {}
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ImportFrom):
+                    mod = node.module or ""
+                    mod_short = mod.split(".")[-1] if mod else ""
+                    if node.level > 0 or mod == "app" or mod.startswith("app."):
+                        for alias in node.names:
+                            if alias.name.startswith("_") and not alias.name.startswith("__"):
+                                key = f"{mod_short}.{alias.name}" if mod_short else alias.name
+                                if (rel, key) not in ALLOWED_CROSS_MODULE_PRIVATE_ACCESS:
+                                    violations.append(f"{rel}:{node.lineno} imports private {key}")
+                            elif node.level > 0 and not mod:
+                                imported_mods[alias.asname or alias.name] = alias.name
+                elif isinstance(node, ast.Import):
+                    for alias in node.names:
+                        if alias.name.startswith("app."):
+                            imported_mods[alias.asname or alias.name.split(".")[-1]] = alias.name.split(".")[-1]
+            for node in ast.walk(tree):
+                if (
+                    isinstance(node, ast.Attribute)
+                    and node.attr.startswith("_")
+                    and not node.attr.startswith("__")
+                    and isinstance(node.value, ast.Name)
+                    and node.value.id in imported_mods
+                ):
+                    key = f"{imported_mods[node.value.id]}.{node.attr}"
+                    if (rel, key) not in ALLOWED_CROSS_MODULE_PRIVATE_ACCESS:
+                        violations.append(f"{rel}:{node.lineno} accesses private {key}")
+        self.assertEqual(
+            violations,
+            [],
+            "Cross-module private symbol accesses must use public APIs:\n" + "\n".join(violations),
+        )
+
+    def test_agents_md_context_pointers_exist(self):
+        import re
+
+        agents = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
+        refs = sorted(set(re.findall(r"`((?:docs/agents/[^`]+|GLOSSARY)\.md)`", agents)))
+        self.assertTrue(refs, "Expected AGENTS.md to reference steering markdown files")
+        missing = [r for r in refs if not (ROOT / r).is_file()]
+        self.assertEqual(missing, [], f"Broken AGENTS.md context pointers: {missing}")
 
 
 if __name__ == "__main__":
