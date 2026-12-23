@@ -60,6 +60,7 @@ export function createAiAssistant({
   let error = "";
   let activeCtrl = null;
   let streamGen = 0;
+  let sessionGen = 0;
   const actionMap = new Map();
   const listeners = new Set();
 
@@ -114,10 +115,10 @@ export function createAiAssistant({
     const entry = { card, raw: a, meta };
     actionMap.set(id, entry);
     if (a.type === "update_meta") {
-      const gen = streamGen;
+      const sGen = sessionGen;
       const fields = Object.entries(a.fields || {});
-      transport.request(`/api/books/${a.book_id}`).then((b) => {
-        if (gen !== streamGen || card.resolved || card.dismissed) return;
+      transport.request(`/api/books/${encodeURIComponent(a.book_id)}`).then((b) => {
+        if (sGen !== sessionGen || actionMap.get(id) !== entry || card.resolved || card.dismissed) return;
         card.diff = fields.map(([field, after]) => ({
           field,
           before: b?.[field] ?? "—",
@@ -126,7 +127,7 @@ export function createAiAssistant({
         }));
         notify();
       }).catch(() => {
-        if (gen !== streamGen || card.resolved || card.dismissed) return;
+        if (sGen !== sessionGen || actionMap.get(id) !== entry || card.resolved || card.dismissed) return;
         card.diff = fields.map(([field, after]) => ({
           field,
           before: null,
@@ -144,7 +145,8 @@ export function createAiAssistant({
     if (!entry) return;
     const { card, raw: a, meta } = entry;
     if (card.busy || card.resolved || card.dismissed) return;
-    const gen = streamGen;
+    const sGen = sessionGen;
+    const isStale = () => sGen !== sessionGen || actionMap.get(cardId) !== entry;
     card.busy = true;
     error = "";
     notify();
@@ -152,7 +154,7 @@ export function createAiAssistant({
     try {
       if (a.type === "queue") {
         const j = await downloadQueue.enqueue(a);
-        if (gen !== streamGen) return;
+        if (isStale()) return;
         if (j?.status === "failed") {
           card.status = "warn";
           card.detail = j.error || "The queue rejected this item";
@@ -165,13 +167,13 @@ export function createAiAssistant({
         if (a.type === "collection_create" && !meta.created) {
           try {
             const res = await transport.request("/api/collections", { method: "POST", json: { name: a.name } });
-            if (gen !== streamGen) return;
+            if (isStale()) return;
             meta.cid = res.id;
           } catch (e) {
-            if (gen !== streamGen) return;
+            if (isStale()) return;
             if (e?.status !== 409 && !/already exists/i.test(e?.message || "")) throw e;
             const cols = await transport.request("/api/collections");
-            if (gen !== streamGen) return;
+            if (isStale()) return;
             const target = String(a.name || "").toLowerCase();
             const found = (Array.isArray(cols) ? cols : []).find((c) => String(c?.name || "").toLowerCase() === target);
             if (!found) throw e;
@@ -190,7 +192,7 @@ export function createAiAssistant({
           } catch {
             still.push(bid);
           }
-          if (gen !== streamGen) return;
+          if (isStale()) return;
         }
         meta.failed = still;
         onCollectionsChanged?.();
@@ -206,11 +208,11 @@ export function createAiAssistant({
           card.resolved = false;
         }
       } else if (a.type === "remetadata") {
-        const out = await transport.request(`/api/books/${a.book_id}/remetadata`, {
+        const out = await transport.request(`/api/books/${encodeURIComponent(a.book_id)}/remetadata`, {
           method: "POST",
           json: { query: a.query || "" },
         });
-        if (gen !== streamGen) return;
+        if (isStale()) return;
         const beforeTitle = out?.before?.title;
         const afterTitle = out?.after?.title;
         const changedCount = Array.isArray(out?.changed) ? out.changed.length : 0;
@@ -222,33 +224,33 @@ export function createAiAssistant({
         card.resolved = true;
         onShelfChanged?.();
       } else if (a.type === "refetch_cover") {
-        const out = await transport.request(`/api/books/${a.book_id}/cover`, {
+        const out = await transport.request(`/api/books/${encodeURIComponent(a.book_id)}/cover`, {
           method: "POST",
           json: {},
         });
-        if (gen !== streamGen) return;
+        if (isStale()) return;
         card.detail = out?.updated ? "Cover updated ✓" : "No better cover found";
         card.status = "done";
         card.resolved = true;
         onShelfChanged?.();
       } else if (a.type === "update_meta") {
-        await transport.request(`/api/books/${a.book_id}`, {
+        await transport.request(`/api/books/${encodeURIComponent(a.book_id)}`, {
           method: "PATCH",
           json: a.fields || {},
         });
-        if (gen !== streamGen) return;
+        if (isStale()) return;
         card.detail = "Fields updated ✓";
         card.status = "done";
         card.resolved = true;
         onShelfChanged?.();
       }
     } catch (e) {
-      if (gen !== streamGen) return;
+      if (isStale()) return;
       card.status = "error";
       card.detail = e?.message || String(e);
       error = card.detail;
     } finally {
-      if (gen === streamGen) {
+      if (!isStale()) {
         card.busy = false;
         notify();
       }
@@ -388,7 +390,8 @@ export function createAiAssistant({
     activeCtrl?.abort();
   }
 
-  function clear() {
+  function resetStateInternal({ removeStorage = false } = {}) {
+    sessionGen++;
     streamGen++;
     const ctrl = activeCtrl;
     activeCtrl = null;
@@ -399,25 +402,22 @@ export function createAiAssistant({
     messages = [];
     history = [];
     actionMap.clear();
-    saveHistory();
+    if (removeStorage) {
+      try {
+        storage?.remove?.(AI_HISTORY_STORAGE_KEY);
+      } catch { /* ignore storage failure */ }
+    } else {
+      saveHistory();
+    }
     notify();
   }
 
+  function clear() {
+    resetStateInternal({ removeStorage: false });
+  }
+
   function resetSession() {
-    streamGen++;
-    const ctrl = activeCtrl;
-    activeCtrl = null;
-    ctrl?.abort();
-    pending = false;
-    typing = false;
-    error = "";
-    messages = [];
-    history = [];
-    actionMap.clear();
-    try {
-      storage?.remove?.(AI_HISTORY_STORAGE_KEY);
-    } catch { /* ignore storage failure */ }
-    notify();
+    resetStateInternal({ removeStorage: true });
   }
 
   return {

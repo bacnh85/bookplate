@@ -273,6 +273,59 @@ function createFakeTransport(handlers) {
   assert.equal(limitCalls(), 3);
   assert.equal(q.getSnapshot().quotaText, "");
   assert.equal(q.getSnapshot().quota, null);
+  assert.equal(q.getSnapshot().quotaLoading, false);
+}
+
+// Slice 6: refreshQuota() failure clears stale quotaText & tracks quotaLoading;
+// enqueue() returning failed followed by throwing retry still records the failed job
+{
+  const scheduler = createFakeScheduler();
+  let failLimits = false;
+  let resolveLimits = null;
+  const tQuota = createFakeTransport(({ path }) => {
+    if (path === "/api/zlib/limits") {
+      if (failLimits) return Promise.reject(new Error("unconfigured"));
+      return new Promise((resolve) => { resolveLimits = resolve; });
+    }
+    return { jobs: [] };
+  });
+  const qQuota = createDownloadQueue({ transport: tQuota, scheduler });
+  assert.equal(qQuota.getSnapshot().quotaLoading, false);
+
+  const pQuota = qQuota.refreshQuota();
+  assert.equal(qQuota.getSnapshot().quotaLoading, true);
+  resolveLimits({ daily_remaining: 5, daily_allowed: 10 });
+  await pQuota;
+  assert.equal(qQuota.getSnapshot().quotaLoading, false);
+  assert.equal(qQuota.getSnapshot().quotaText, "Daily quota: 5 of 10 downloads left");
+
+  // Subsequent error clears stale quota and quotaText
+  failLimits = true;
+  await qQuota.refreshQuota();
+  assert.equal(qQuota.getSnapshot().quotaLoading, false);
+  assert.equal(qQuota.getSnapshot().quota, null);
+  assert.equal(qQuota.getSnapshot().quotaText, "");
+
+  // enqueue() returning failed followed by throwing retry still records the failed job in state
+  const tRetryErr = createFakeTransport(({ path, method }) => {
+    if (method === "POST" && path.endsWith("/queue")) {
+      return { id: 77, zlib_id: "500", status: "failed", error: "initial reject" };
+    }
+    if (method === "POST" && path === "/api/zlib/queue/77/retry") {
+      throw new Error("retry network boom");
+    }
+    return { jobs: [] };
+  });
+  const qRetryErr = createDownloadQueue({ transport: tRetryErr, scheduler });
+  await assert.rejects(
+    () => qRetryErr.enqueue({ id: "500", source: "zlibrary", name: "Doomed Book" }),
+    /retry network boom/,
+  );
+  const recorded = qRetryErr.getJob("500");
+  assert.ok(recorded, "failed job must still be tracked when auto-retry throws");
+  assert.equal(recorded.id, 77);
+  assert.equal(recorded.status, "failed");
+  assert.equal(recorded.error, "initial reject");
 }
 
 // Slice 5: retryJob, removeJob immediate updates, and resetSession stale-response guard

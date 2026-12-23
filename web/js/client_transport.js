@@ -64,8 +64,7 @@ function makeAbortError(signal) {
 function buildResponseError(status, statusText, data) {
   const detail = data?.detail ?? (statusText || "");
   const message = typeof detail === "string" ? detail : (statusText || `HTTP ${status}`);
-  const err = new Error(message || `HTTP ${status}`);
-  err.status = status;
+  const err = makeHttpError(status, message);
   err.detail = detail;
   return err;
 }
@@ -102,6 +101,7 @@ export function createClientTransport({ fetchImpl, onUnauthorized } = {}) {
     const ctype = (r.headers.get("content-type") || "").toLowerCase();
     if (!ctype.includes("text/event-stream") || !r.body) {
       const data = await r.json().catch(() => ({}));
+      if (signal?.aborted) throw makeAbortError(signal);
       yield {
         type: "done",
         reply: data?.reply,
@@ -115,6 +115,14 @@ export function createClientTransport({ fetchImpl, onUnauthorized } = {}) {
     const decoder = new TextDecoder();
     let buf = "";
     let finished = false;
+    async function* yieldLines(lines) {
+      for (const line of lines) {
+        for (const ev of parseSSELine(line)) {
+          if (signal?.aborted) throw makeAbortError(signal);
+          yield ev;
+        }
+      }
+    }
     try {
       while (true) {
         if (signal?.aborted) throw makeAbortError(signal);
@@ -123,23 +131,13 @@ export function createClientTransport({ fetchImpl, onUnauthorized } = {}) {
         if (done) {
           finished = true;
           buf += decoder.decode();
-          for (const tail of buf.split("\n")) {
-            for (const ev of parseSSELine(tail)) {
-              if (signal?.aborted) throw makeAbortError(signal);
-              yield ev;
-            }
-          }
+          yield* yieldLines(buf.split("\n"));
           break;
         }
         buf += decoder.decode(value, { stream: true });
         const lines = buf.split("\n");
         buf = lines.pop() || "";
-        for (const line of lines) {
-          for (const ev of parseSSELine(line)) {
-            if (signal?.aborted) throw makeAbortError(signal);
-            yield ev;
-          }
-        }
+        yield* yieldLines(lines);
       }
     } finally {
       if (!finished) {

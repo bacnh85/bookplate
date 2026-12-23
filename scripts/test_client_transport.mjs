@@ -205,6 +205,30 @@ function makeSseResponse(chunks, { status = 200, statusText = "OK", contentType 
       data: { reply: "fallback reply", actions: [{ type: "refetch_cover", book_id: 7 }] },
     },
   ]);
+
+  // Abort while reading non-SSE JSON fallback body throws AbortError and yields nothing
+  const fallbackCtrl = new AbortController();
+  const transportAbortFallback = createClientTransport({
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      statusText: "OK",
+      headers: new Headers({ "Content-Type": "application/json" }),
+      body: null,
+      async json() {
+        fallbackCtrl.abort();
+        return { reply: "should not yield", actions: [] };
+      },
+    }),
+  });
+  await assert.rejects(
+    async () => {
+      for await (const _ev of transportAbortFallback.streamSSE("/api/ai/chat/stream", { signal: fallbackCtrl.signal })) {
+        assert.fail("should not yield when aborted while reading non-SSE fallback JSON");
+      }
+    },
+    (err) => err.name === "AbortError",
+  );
 }
 
 // 7. AbortSignal cancellation on streamSSE (pre-aborted and mid-stream)

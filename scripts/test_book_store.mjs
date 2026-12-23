@@ -487,6 +487,36 @@ function createFakeDownloadQueue() {
   assert.equal(store.getSnapshot().error, null);
   assert.equal(store.getSnapshot().page, 2);
   assert.deepEqual(store.getSnapshot().rows.map((r) => r.name), ["After Retry", "Page 2 OK"]);
+
+  // Page 1 partial warning with 0 results followed by failing retryPage() clears partialWarning, sets error, keeps resultCount === 0
+  let p1RetryAttempt = 0;
+  const p1PartialStore = createBookStore({
+    transport: createFakeTransport(async () => {
+      p1RetryAttempt += 1;
+      if (p1RetryAttempt === 1) {
+        return {
+          results: [],
+          total_pages: 1,
+          has_more: false,
+          errors: { libgen: "503" },
+        };
+      }
+      throw new Error("still down");
+    }),
+    downloadQueue: createFakeDownloadQueue(),
+    storage: createFakeStorage(),
+    scheduler: createFakeScheduler(),
+  });
+  await p1PartialStore.search("ghost", 1);
+  assert.equal(p1PartialStore.getSnapshot().page, 1);
+  assert.equal(p1PartialStore.getSnapshot().resultCount, 0);
+  assert.equal(p1PartialStore.getSnapshot().partialEnd, true);
+  assert.equal(p1PartialStore.getSnapshot().partialWarning, "Partial results on page 1 — LibGen: 503");
+  await p1PartialStore.retryPage();
+  assert.equal(p1PartialStore.getSnapshot().partialWarning, "");
+  assert.equal(p1PartialStore.getSnapshot().error, "still down");
+  assert.equal(p1PartialStore.getSnapshot().resultCount, 0);
+  assert.equal(p1PartialStore.getSnapshot().hasMore, false);
 }
 
 // Slice 7: decoupled related-author search & enqueueBook delegation
