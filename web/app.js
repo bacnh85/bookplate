@@ -4,6 +4,7 @@ import { appendInlineMd, renderMarkdownDOM } from "/js/markdown.js?v=1";
 import { initNotebook } from "/js/notebook.js?v=3";
 import { createClientTransport } from "/js/client_transport.js?v=1";
 import { createDownloadQueue, QUEUE_TERMINAL, formatQuota } from "/js/download_queue.js?v=1";
+import { createAiAssistant } from "/js/ai_assistant.js?v=1";
 import {
   STORE_EXTS,
   STORE_MAX_EMPTY_SKIPS,
@@ -34,6 +35,18 @@ const bookStore = createBookStore({
   isActive: () => currentView === "store",
 });
 
+const aiAssistant = createAiAssistant({
+  transport,
+  downloadQueue,
+  storage: {
+    get: lsGet,
+    set: lsSet,
+    remove: (k) => { try { localStorage.removeItem(k); } catch {} },
+  },
+  onCollectionsChanged: () => loadCollections(),
+  onShelfChanged: () => rerenderView(),
+});
+
 function api(path, opts = {}) {
   return transport.request(path, opts);
 }
@@ -41,11 +54,11 @@ function api(path, opts = {}) {
 async function logout() {
   downloadQueue.resetSession();
   bookStore.resetSession();
+  aiAssistant.resetSession();
   try { await fetch("/api/auth/logout", { method: "POST", credentials: "same-origin", headers: { "X-Requested-With": "fetch" } }); } catch { /* best-effort */ }
   try {
     localStorage.removeItem("token");
     localStorage.removeItem("logged_in");
-    localStorage.removeItem("ai-history");
     for (const k of Object.keys(localStorage)) {
       if (k.startsWith("progress-")) localStorage.removeItem(k);
     }
@@ -3614,366 +3627,172 @@ $("#downloads-dialog").addEventListener("click", (e) => {
 $("#downloads-dialog").addEventListener("close", () => downloadQueue.setDialogOpen(false));  // re-evaluate polling
 
 /* ---------- AI assistant chat ---------- */
-let aiHistory = [];   // {role, content} — persisted in localStorage; server stores nothing
-try {
-  const saved = JSON.parse(lsGet("ai-history") || "[]");
-  if (Array.isArray(saved)) aiHistory = saved.filter((m) => m && (m.role === "user" || m.role === "assistant") && typeof m.content === "string").slice(-20);
-} catch {}
-let aiPending = false;
 let aiTyping = null;
-let aiCtrl = null;
-let aiStreamGen = 0;
-
-function saveAiHistory() { lsSet("ai-history", JSON.stringify(aiHistory.slice(-20))); }
-function appendAiMessageEl(role, text, actions = null) {
-  const wrap = document.createElement("div");
-  wrap.className = `ai-msg ${role === "user" ? "ai-user" : "ai-ai"}`;
-  if (role === "user") {
-    wrap.textContent = text;
-  } else {
-    const body = document.createElement("div");
-    body.className = "ai-text";
-    body.append(renderMarkdownDOM(text));
-    wrap.append(body);
-    if (actions && actions.length) {
-      const cards = document.createElement("div");
-      cards.className = "ai-actions";
-      actions.forEach((a) => cards.append(aiActionCard(a)));
-      wrap.append(cards);
-    }
-  }
-  $("#ai-messages").append(wrap);
-  return wrap;
-}
-function hydrateAiMessages() {
-  const box = $("#ai-messages");
-  if (box.childElementCount || !aiHistory.length) return;
-  for (const m of aiHistory) appendAiMessageEl(m.role, m.content);
-}
-
-$("#ai-btn").onclick = () => {
-  hydrateAiMessages();
-  $("#ai-dialog").showModal();
-  $("#ai-starters").hidden = aiHistory.length > 0 || aiPending;
-  scrollAi();
-  $("#ai-input").focus();
-};
-$("#ai-close").onclick = () => $("#ai-dialog").close();
-$("#ai-clear").onclick = () => {
-  aiStreamGen++;
-  aiCtrl?.abort();
-  aiHistory = [];
-  saveAiHistory();
-  $("#ai-messages").innerHTML = "";
-  $("#ai-error").textContent = "";
-  $("#ai-starters").hidden = false;
-};
-$("#ai-stop").onclick = () => { aiCtrl?.abort(); };
-$("#ai-dialog").addEventListener("click", (e) => {
-  if (e.target === e.currentTarget) e.currentTarget.close();  // backdrop click
-});
-document.querySelectorAll(".ai-starter").forEach((b) => { b.onclick = () => aiSend(b.textContent); });
-$("#ai-form").onsubmit = (e) => {
-  e.preventDefault();
-  const text = $("#ai-input").value.trim();
-  $("#ai-input").value = "";
-  aiSend(text);
-};
 
 function scrollAi() {
   const box = $("#ai-messages");
   box.scrollTop = box.scrollHeight;
 }
 
-function setAiPending() {
-  $("#ai-send").disabled = aiPending;
-  $("#ai-input").disabled = aiPending;
-  $("#ai-stop").hidden = !aiPending;
-  if (aiPending && !aiTyping) {
-    aiTyping = document.createElement("div");
-    aiTyping.className = "ai-msg ai-ai ai-typing";
-    aiTyping.setAttribute("aria-label", "AI is thinking");
-    aiTyping.append(...[0, 1, 2].map(() => document.createElement("span")));
-    $("#ai-messages").append(aiTyping);
+function renderAiActionCard(card) {
+  const row = document.createElement("div");
+  row.className = "ai-action";
+  row.dataset.cardId = card.id;
+  const main = document.createElement("div");
+  main.className = "ai-action-main";
+
+  const title = document.createElement("div");
+  title.className = "ai-action-title";
+  title.textContent = card.label;
+  main.append(title);
+
+  if (card.subtitle && card.status === "idle") {
+    const sub = document.createElement("div");
+    sub.className = "result-sub";
+    sub.textContent = card.subtitle;
+    main.append(sub);
   }
-  if (!aiPending && aiTyping) { aiTyping.remove(); aiTyping = null; }
+
+  if (card.diff && card.diff.length && card.status !== "done") {
+    const diffBox = document.createElement("div");
+    for (const d of card.diff) {
+      const line = document.createElement("div");
+      line.className = "ai-diff";
+      line.append(document.createTextNode(d.hasBefore ? `${d.field}: ${String(d.before)} → ` : `${d.field} → `));
+      const strong = document.createElement("b");
+      strong.textContent = String(d.after);
+      line.append(strong);
+      diffBox.append(line);
+    }
+    main.append(diffBox);
+  }
+
+  if (card.detail && (card.status === "done" || card.status === "warn")) {
+    const status = document.createElement("div");
+    status.className = card.status === "done" ? "ai-done" : "ai-warn";
+    if (card.type === "remetadata" && card.metaResult && card.metaResult.beforeTitle !== card.metaResult.afterTitle) {
+      status.append(document.createTextNode(`${card.metaResult.beforeTitle} → `));
+      const strong = document.createElement("b");
+      strong.textContent = card.metaResult.afterTitle;
+      status.append(strong);
+    } else {
+      status.textContent = card.detail;
+    }
+    main.append(status);
+  }
+
+  row.append(main);
+  if (!card.resolved) {
+    const apply = document.createElement("button");
+    apply.className = "btn-primary";
+    apply.type = "button";
+    apply.textContent = card.applyLabel;
+    apply.disabled = card.busy;
+    apply.onclick = () => aiAssistant.applyAction(card.id);
+
+    const dismiss = document.createElement("button");
+    dismiss.className = "btn-ghost";
+    dismiss.type = "button";
+    dismiss.textContent = "Dismiss";
+    dismiss.disabled = card.busy;
+    dismiss.onclick = () => aiAssistant.dismissAction(card.id);
+
+    row.append(apply, dismiss);
+  }
+  return row;
+}
+
+function renderAi(snap) {
+  const box = $("#ai-messages");
+  $("#ai-send").disabled = snap.pending;
+  $("#ai-input").disabled = snap.pending;
+  $("#ai-stop").hidden = !snap.pending;
+  $("#ai-error").textContent = snap.error;
+  $("#ai-starters").hidden = snap.messages.length > 0 || snap.pending;
+
+  const activeIds = new Set(snap.messages.map((m) => m.id));
+  for (const el of Array.from(box.querySelectorAll(".ai-msg[data-msg-id]"))) {
+    if (!activeIds.has(el.dataset.msgId)) el.remove();
+  }
+
+  for (const m of snap.messages) {
+    let wrap = box.querySelector(`.ai-msg[data-msg-id="${m.id}"]`);
+    if (!wrap) {
+      wrap = document.createElement("div");
+      wrap.className = `ai-msg ${m.role === "user" ? "ai-user" : "ai-ai"}`;
+      wrap.dataset.msgId = m.id;
+      box.append(wrap);
+    }
+    if (m.role === "user") {
+      if (wrap.textContent !== m.content) wrap.textContent = m.content;
+    } else {
+      let body = wrap.querySelector(":scope > .ai-text");
+      if (!body) {
+        body = document.createElement("div");
+        body.className = "ai-text";
+        wrap.prepend(body);
+      }
+      const modeKey = m.streaming ? "stream" : "md";
+      if (body.dataset.renderedText !== m.content || body.dataset.renderedMode !== modeKey) {
+        if (m.streaming) {
+          body.textContent = m.content;
+        } else {
+          body.replaceChildren(renderMarkdownDOM(m.content));
+        }
+        body.dataset.renderedText = m.content;
+        body.dataset.renderedMode = modeKey;
+      }
+      const visibleActions = m.actions.filter((c) => !c.dismissed);
+      let cardsBox = wrap.querySelector(":scope > .ai-actions");
+      if (visibleActions.length) {
+        if (!cardsBox) {
+          cardsBox = document.createElement("div");
+          cardsBox.className = "ai-actions";
+          wrap.append(cardsBox);
+        }
+        cardsBox.replaceChildren(...visibleActions.map(renderAiActionCard));
+      } else if (cardsBox) {
+        cardsBox.remove();
+      }
+    }
+  }
+
+  if (snap.typing) {
+    if (!aiTyping) {
+      aiTyping = document.createElement("div");
+      aiTyping.className = "ai-msg ai-ai ai-typing";
+      aiTyping.setAttribute("aria-label", "AI is thinking");
+      aiTyping.append(...[0, 1, 2].map(() => document.createElement("span")));
+    }
+    box.append(aiTyping);
+  } else if (aiTyping) {
+    aiTyping.remove();
+    aiTyping = null;
+  }
   scrollAi();
 }
 
-async function aiSend(text) {
-  if (aiPending || !text) return;
-  const gen = ++aiStreamGen;
-  $("#ai-error").textContent = "";
-  $("#ai-starters").hidden = true;
-  appendAiMessageEl("user", text);
-  aiHistory.push({ role: "user", content: text });
-  saveAiHistory();
-  aiPending = true;
-  setAiPending();
-  aiCtrl = new AbortController();
-  let streamWrap = null, streamBody = null, accText = "";
-  try {
-    const r = await fetch("/api/ai/chat/stream", {
-      method: "POST",
-      credentials: "same-origin",
-      headers: { "Content-Type": "application/json", "X-Requested-With": "fetch" },
-      body: JSON.stringify({ messages: aiHistory.slice(-16) }),
-      signal: aiCtrl.signal,
-    });
-    if (gen !== aiStreamGen) return;
-    if (r.status === 401) { logout(); throw new Error("signed out"); }
-    if (!r.ok) {
-      const errData = await r.json().catch(() => ({}));
-      throw new Error(errData.detail || r.statusText);
-    }
-    const ctype = (r.headers.get("content-type") || "").toLowerCase();
-    if (!ctype.includes("text/event-stream") || !r.body) {
-      const out = await r.json();
-      if (gen !== aiStreamGen) return;
-      aiHistory.push({ role: "assistant", content: out.reply });
-      saveAiHistory();
-      appendAiMessageEl("assistant", out.reply, out.actions);
-    } else {
-      const reader = r.body.getReader();
-      const dec = new TextDecoder();
-      let buf = "", finalDone = null;
-      const processLine = (line) => {
-        if (gen !== aiStreamGen || !line.startsWith("data:")) return;
-        const payload = line.slice(5).trim();
-        if (!payload) return;
-        let ev;
-        try { ev = JSON.parse(payload); } catch { return; }
-        if (ev.error) throw new Error(ev.error);
-        if (ev.delta) {
-          if (aiTyping) { aiTyping.remove(); aiTyping = null; }
-          if (!streamWrap) {
-            streamWrap = document.createElement("div");
-            streamWrap.className = "ai-msg ai-ai";
-            streamBody = document.createElement("div");
-            streamBody.className = "ai-text";
-            streamWrap.append(streamBody);
-            $("#ai-messages").append(streamWrap);
-          }
-          accText += ev.delta;
-          streamBody.textContent = accText;
-          scrollAi();
-        }
-        if (ev.done) finalDone = ev;
-      };
-      while (true) {
-        const { done, value } = await reader.read();
-        if (gen !== aiStreamGen) return;
-        if (done) {
-          buf += dec.decode();
-          for (const tail of buf.split("\n")) processLine(tail);
-          break;
-        }
-        buf += dec.decode(value, { stream: true });
-        const lines = buf.split("\n");
-        buf = lines.pop() || "";
-        for (const line of lines) processLine(line);
-      }
-      if (gen !== aiStreamGen) return;
-      const reply = finalDone?.reply || accText || "(empty reply)";
-      const actions = finalDone?.actions || [];
-      aiHistory.push({ role: "assistant", content: reply });
-      saveAiHistory();
-      if (streamWrap) {
-        streamBody.innerHTML = "";
-        streamBody.append(renderMarkdownDOM(reply));
-        if (actions.length) {
-          const cards = document.createElement("div");
-          cards.className = "ai-actions";
-          actions.forEach((a) => cards.append(aiActionCard(a)));
-          streamWrap.append(cards);
-        }
-      } else {
-        appendAiMessageEl("assistant", reply, actions);
-      }
-      scrollAi();
-    }
-  } catch (e) {
-    if (gen !== aiStreamGen) return;
-    if (e.name === "AbortError") {
-      if (accText) {
-        const stoppedReply = accText + " (stopped)";
-        aiHistory.push({ role: "assistant", content: stoppedReply });
-        saveAiHistory();
-        if (streamBody) {
-          streamBody.innerHTML = "";
-          streamBody.append(renderMarkdownDOM(stoppedReply));
-        }
-      }
-    } else {
-      if (streamWrap) streamWrap.remove();
-      $("#ai-error").textContent = e.message;
-    }
-  } finally {
-    aiCtrl = null;
-    aiPending = false;
-    setAiPending();
-  }
-}
+aiAssistant.subscribe(renderAi);
 
-function aiActionCard(a) {
-  if (a.type === "remetadata" || a.type === "refetch_cover" || a.type === "update_meta") {
-    return aiMetaCard(a);  // metadata/cover cards live below
-  }
-  const row = document.createElement("div");
-  row.className = "ai-action";
-  const main = document.createElement("div");
-  main.className = "ai-action-main";
-  const apply = document.createElement("button");
-  apply.className = "btn-primary"; apply.type = "button";
-  const dismiss = document.createElement("button");
-  dismiss.className = "btn-ghost"; dismiss.type = "button"; dismiss.textContent = "Dismiss";
-  dismiss.onclick = () => row.remove();
-
-  if (a.type === "queue") {
-    const src = a.source === "libgen" ? "libgen" : (a.source === "zlibrary" || a.source === "zlib" ? "zlib" : a.source);
-    const queueUrl = SOURCES[src]?.queue || `/api/sources/${encodeURIComponent(a.source)}/queue`;
-    main.innerHTML = `
-      <div class="ai-action-title">${esc(a.name || a.id)}</div>
-      <div class="result-sub">${esc([a.authors, (a.extension || "").toUpperCase(), a.size].filter(Boolean).join(" · "))}</div>`;
-    apply.textContent = "Add to queue";
-    apply.onclick = async () => {
-      apply.disabled = true;
-      try {
-        let j = await api(queueUrl, { method: "POST", json: {
-          id: a.id, name: a.name, authors: a.authors, cover: a.cover,
-          extension: a.extension, size: a.size,
-          isbn: a.isbn || "", year: a.year || "", language: a.language || "",
-          publisher: a.publisher || "", description: a.description || "" } });
-        if (j.status === "failed") {  // same as the manual Get-later path
-          j = await api(`/api/zlib/queue/${j.id}/retry`, { method: "POST" });
-        }
-        if (j.status === "failed") {
-          main.innerHTML = `<div class="ai-action-title">${esc(a.name || a.id)}</div>
-            <div class="ai-warn">${esc(j.error || "The queue rejected this item")}</div>`;
-        } else {
-          main.innerHTML = `<div class="ai-action-title">${esc(a.name || a.id)}</div>
-            <div class="ai-done">Queued ✓ — see Downloads</div>`;
-        }
-        apply.remove(); dismiss.remove();
-        refreshQueue();
-      } catch (e) {
-        apply.disabled = false;
-        $("#ai-error").textContent = e.message;
-      }
-    };
-  } else if (a.type === "collection_create" || a.type === "collection_add") {
-    const n = (a.book_ids || []).length;
-    const label = a.type === "collection_create"
-      ? `Create collection "${a.name}"${n ? ` with ${n} book${n === 1 ? "" : "s"}` : ""}`
-      : `Add ${n} book${n === 1 ? "" : "s"} to collection #${a.collection_id}`;
-    main.innerHTML = `<div class="ai-action-title">${esc(label)}</div>`;
-    apply.textContent = "Apply";
-    // ids may be stale/hallucinated (shelf context is truncated) — apply what
-    // works, report the rest, and never re-create on retry (that would 409)
-    let cid = a.collection_id, created = false, reused = false, failed = [...(a.book_ids || [])];
-    const applyMissing = async () => {
-      if (a.type === "collection_create" && !created) {
-        try {
-          cid = (await api("/api/collections", { method: "POST", json: { name: a.name } })).id;
-        } catch (e) {
-          // 409: a same-named collection exists — file the books into it
-          if (e.status !== 409 && !/already exists/i.test(e.message || "")) throw e;
-          const cols = await api("/api/collections");
-          const found = cols.find((c) => c.name.toLowerCase() === a.name.toLowerCase());
-          if (!found) throw e;
-          cid = found.id; reused = true;
-        }
-        created = true;
-      }
-      const still = [];
-      for (const bid of failed) {
-        try { await api(`/api/collections/${cid}/books`, { method: "POST", json: { book_id: bid } }); }
-        catch (e) { still.push(bid); }
-      }
-      failed = still;
-      loadCollections();
-      return failed.length;
-    };
-    apply.onclick = async () => {
-      apply.disabled = true;
-      try {
-        const missing = await applyMissing();
-        if (!missing) {
-          main.innerHTML = `<div class="ai-action-title">${esc(label)}</div>
-            <div class="ai-done">${reused ? "Added to existing ✓" : "Done ✓"}</div>`;
-          apply.remove(); dismiss.remove();
-        } else {
-          main.innerHTML = `<div class="ai-action-title">${esc(label)}</div>
-            <div class="ai-warn">${missing} of ${n} couldn't be added — not on your shelf?</div>`;
-          apply.disabled = false; apply.textContent = "Retry missing";
-        }
-      } catch (e) {  // creation itself failed — retry is safe (nothing created)
-        apply.disabled = false;
-        $("#ai-error").textContent = e.message;
-      }
-    };
-  } else {
-    return document.createDocumentFragment();  // unknown type — skip silently
-  }
-  row.append(main, apply, dismiss);
-  return row;
-}
-
-function aiMetaCard(a) {
-  const row = document.createElement("div");
-  row.className = "ai-action";
-  const main = document.createElement("div");
-  main.className = "ai-action-main";
-  const apply = document.createElement("button");
-  apply.className = "btn-primary"; apply.type = "button";
-  const dismiss = document.createElement("button");
-  dismiss.className = "btn-ghost"; dismiss.type = "button"; dismiss.textContent = "Dismiss";
-  dismiss.onclick = () => row.remove();
-  const bid = a.book_id;
-  const label = a.type === "remetadata"
-    ? `Re-fetch metadata for #${bid}${a.query ? ` — hint: "${a.query}"` : ""}`
-    : a.type === "refetch_cover" ? `Re-fetch cover for #${bid}`
-    : "Correct book fields";
-  main.innerHTML = `<div class="ai-action-title">${esc(label)}</div>`;
-  if (a.type === "update_meta") {
-    const diffBox = document.createElement("div");
-    main.append(diffBox);
-    api(`/api/books/${bid}`).then((b) => {  // honest old → new diff from the shelf
-      diffBox.innerHTML = Object.entries(a.fields).map(([k, v]) =>
-        `<div class="ai-diff">${esc(k)}: ${esc(String(b[k] ?? "—"))} → <b>${esc(String(v))}</b></div>`).join("");
-    }).catch(() => {
-      diffBox.innerHTML = Object.entries(a.fields).map(([k, v]) =>
-        `<div class="ai-diff">${esc(k)} → <b>${esc(String(v))}</b></div>`).join("");
-    });
-  }
-  apply.textContent = a.type === "refetch_cover" ? "Re-fetch" : "Apply";
-  apply.onclick = async () => {
-    apply.disabled = true;
-    try {
-      if (a.type === "remetadata") {
-        const out = await api(`/api/books/${bid}/remetadata`, { method: "POST", json: { query: a.query || "" } });
-        const line = out.before.title !== out.after.title
-          ? `${esc(out.before.title)} → <b>${esc(out.after.title)}</b>`
-          : `refreshed ✓${out.changed && out.changed.length ? ` (${out.changed.length} fields)` : ""}`;
-        main.innerHTML = `<div class="ai-action-title">${esc(label)}</div><div class="ai-done">${line}</div>`;
-      } else if (a.type === "refetch_cover") {
-        const out = await api(`/api/books/${bid}/cover`, { method: "POST", json: {} });
-        main.innerHTML = `<div class="ai-action-title">${esc(label)}</div>
-          <div class="ai-done">${out.updated ? "Cover updated ✓" : "No better cover found"}</div>`;
-      } else {
-        await api(`/api/books/${bid}`, { method: "PATCH", json: a.fields });
-        main.innerHTML = `<div class="ai-action-title">${esc(label)}</div><div class="ai-done">Fields updated ✓</div>`;
-      }
-      apply.remove(); dismiss.remove();
-      rerenderView();
-    } catch (e) {
-      apply.disabled = false;
-      $("#ai-error").textContent = e.message;
-    }
-  };
-  row.append(main, apply, dismiss);
-  return row;
-}
+$("#ai-btn").onclick = () => {
+  renderAi(aiAssistant.getSnapshot());
+  $("#ai-dialog").showModal();
+  scrollAi();
+  $("#ai-input").focus();
+};
+$("#ai-close").onclick = () => $("#ai-dialog").close();
+$("#ai-clear").onclick = () => aiAssistant.clear();
+$("#ai-stop").onclick = () => aiAssistant.stop();
+$("#ai-dialog").addEventListener("click", (e) => {
+  if (e.target === e.currentTarget) e.currentTarget.close();  // backdrop click
+});
+document.querySelectorAll(".ai-starter").forEach((b) => { b.onclick = () => aiAssistant.send(b.textContent); });
+$("#ai-form").onsubmit = (e) => {
+  e.preventDefault();
+  const text = $("#ai-input").value.trim();
+  $("#ai-input").value = "";
+  aiAssistant.send(text);
+};
 
 /* ---------- reader ---------- */
 function openReader(id, cfi = "") {

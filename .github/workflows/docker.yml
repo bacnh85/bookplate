@@ -30,7 +30,7 @@ jobs:
         continue-on-error: true
         run: pip-audit -r requirements.txt
       - name: JS syntax checks
-        run: node --check web/reader.js web/app.js web/sw.js web/js/utils.js web/js/markdown.js web/js/notebook.js web/js/client_transport.js web/js/download_queue.js web/js/book_store.js
+        run: node --check web/reader.js web/app.js web/sw.js web/js/utils.js web/js/markdown.js web/js/notebook.js web/js/client_transport.js web/js/download_queue.js web/js/book_store.js web/js/ai_assistant.js
       - name: Run Node UI tests
         run: for f in scripts/test_*.mjs; do node "$f"; done
       - name: Run Python test suites
