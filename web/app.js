@@ -24,25 +24,23 @@ const downloadQueue = createDownloadQueue({
   canFetchQuota: () => Boolean(me_sources.zlib),
 });
 
+const appStorage = {
+  get: lsGet,
+  set: lsSet,
+  remove: (k) => { try { localStorage.removeItem(k); } catch {} },
+};
+
 const bookStore = createBookStore({
   transport,
   downloadQueue,
-  storage: {
-    get: lsGet,
-    set: lsSet,
-    remove: (k) => { try { localStorage.removeItem(k); } catch {} },
-  },
+  storage: appStorage,
   isActive: () => currentView === "store",
 });
 
 const aiAssistant = createAiAssistant({
   transport,
   downloadQueue,
-  storage: {
-    get: lsGet,
-    set: lsSet,
-    remove: (k) => { try { localStorage.removeItem(k); } catch {} },
-  },
+  storage: appStorage,
   onCollectionsChanged: () => loadCollections(),
   onShelfChanged: () => rerenderView(),
 });
@@ -3113,66 +3111,51 @@ function renderStoreFooter(snap) {
     footer.append(makeStoreSkeletons(3));
     return;
   }
-  if (snap.error) {
+  function renderNotice({ className = "store-feed-notice", role = "status", text, buttonLabel, onClick }) {
     footer.hidden = false;
     const notice = document.createElement("div");
-    notice.className = "store-feed-notice is-error";
-    notice.setAttribute("role", "alert");
+    notice.className = className;
+    notice.setAttribute("role", role);
     const msg = document.createElement("span");
-    msg.textContent = snap.page === 0 && snap.resultCount === 0
-      ? `Search failed: ${snap.error}`
-      : `Could not load more results: ${snap.error}`;
+    msg.textContent = text;
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = "btn-ghost";
-    btn.textContent = "Retry";
-    btn.onclick = () => bookStore.retryError();
+    btn.textContent = buttonLabel;
+    btn.onclick = onClick;
     notice.append(msg, btn);
     footer.append(notice);
     if (snap.restoreFocus === "footer") {
       btn.focus({ preventScroll: true });
       bookStore.clearRestoreFocus();
     }
+  }
+  if (snap.error) {
+    renderNotice({
+      className: "store-feed-notice is-error",
+      role: "alert",
+      text: snap.page === 0 && snap.resultCount === 0
+        ? `Search failed: ${snap.error}`
+        : `Could not load more results: ${snap.error}`,
+      buttonLabel: "Retry",
+      onClick: () => bookStore.retryError(),
+    });
     return;
   }
   if (snap.partialEnd) {
-    footer.hidden = false;
-    const notice = document.createElement("div");
-    notice.className = "store-feed-notice";
-    notice.setAttribute("role", "status");
-    const msg = document.createElement("span");
-    msg.textContent = `Some sources failed on page ${snap.page}; more results may be available.`;
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = "btn-ghost";
-    btn.textContent = "Retry page";
-    btn.onclick = () => bookStore.retryPage();
-    notice.append(msg, btn);
-    footer.append(notice);
-    if (snap.restoreFocus === "footer") {
-      btn.focus({ preventScroll: true });
-      bookStore.clearRestoreFocus();
-    }
+    renderNotice({
+      text: `Some sources failed on page ${snap.page}; more results may be available.`,
+      buttonLabel: "Retry page",
+      onClick: () => bookStore.retryPage(),
+    });
     return;
   }
   if (snap.pausedEmpty && snap.hasMore) {
-    footer.hidden = false;
-    const notice = document.createElement("div");
-    notice.className = "store-feed-notice";
-    notice.setAttribute("role", "status");
-    const msg = document.createElement("span");
-    msg.textContent = `No matches on the last ${STORE_MAX_EMPTY_SKIPS} pages for the current filter.`;
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = "btn-ghost";
-    btn.textContent = "Keep searching next page";
-    btn.onclick = () => bookStore.continueAfterEmptyPause();
-    notice.append(msg, btn);
-    footer.append(notice);
-    if (snap.restoreFocus === "footer") {
-      btn.focus({ preventScroll: true });
-      bookStore.clearRestoreFocus();
-    }
+    renderNotice({
+      text: `No matches on the last ${STORE_MAX_EMPTY_SKIPS} pages for the current filter.`,
+      buttonLabel: "Keep searching next page",
+      onClick: () => bookStore.continueAfterEmptyPause(),
+    });
     return;
   }
   if (!snap.hasMore && snap.resultCount > 0) {
@@ -3190,14 +3173,14 @@ function renderStoreFooter(snap) {
 function renderRelated(rel) {
   const key = `${rel.bookId}|${rel.author}|${rel.loading}|${rel.hidden}|${rel.items.map((x) => x.id).join(",")}`;
   if (key === renderedRelatedKey) return;
-  renderedRelatedKey = key;
   const section = $("#detail-related");
   if (!section) return;
+  if (detailBook && rel.bookId !== null && String(detailBook.id) !== String(rel.bookId)) return;
+  renderedRelatedKey = key;
   if (rel.hidden) {
     section.hidden = true;
     return;
   }
-  if (detailBook && rel.bookId !== null && String(detailBook.id) !== String(rel.bookId)) return;
   $("#related-title").textContent = `More by ${rel.author}`;
   const strip = $("#related-strip");
   if (rel.loading) {
@@ -3233,7 +3216,7 @@ function renderStoreSnapshot(snap) {
     if (snap.partialWarning) {
       errEl.textContent = snap.partialWarning;
       errEl.classList.add("store-warn");
-    } else if (snap.error && snap.page === 0 && snap.resultCount === 0) {
+    } else if (snap.error && snap.resultCount === 0) {
       errEl.classList.remove("store-warn");
       errEl.textContent = snap.error;
     } else if (!snap.error) {
@@ -3586,16 +3569,17 @@ function renderQueue(jobs, activeCount = 0) {
   $("#downloads-badge").textContent = activeCount;
 }
 
-function renderQuota(q) {
+function renderQuota(q, quotaLoading = false) {
+  if (quotaLoading && !q) return;
   const t = $("#store-zlib-quota"); if (t) t.textContent = q;
   $("#downloads-quota").textContent = q;
   if (!detailBook || rowSource(detailBook) === "zlib") $("#detail-quota").textContent = q;
 }
 
-function mirrorDetail(jobs) {
+function mirrorDetail() {
   if (!detailBook || !$("#detail-dialog").open) return;
   const btn = $("#detail-download");
-  const j = jobs.find((x) => x.zlib_id === String(detailBook.id));
+  const j = downloadQueue.getJob(detailBook.id);
   if (detailBook.in_library || j?.in_library) {
     btn.textContent = "On shelf ✓";
     btn.disabled = true;
@@ -3611,9 +3595,9 @@ function mirrorDetail(jobs) {
 
 downloadQueue.subscribe((snap) => {
   renderQueue(snap.jobs, snap.activeCount);
-  mirrorDetail(snap.jobs);
+  mirrorDetail();
   updateStoreRowStates();
-  renderQuota(snap.quotaText);
+  renderQuota(snap.quotaText, snap.quotaLoading);
 });
 
 $("#downloads-btn").onclick = () => {
@@ -3628,6 +3612,7 @@ $("#downloads-dialog").addEventListener("close", () => downloadQueue.setDialogOp
 
 /* ---------- AI assistant chat ---------- */
 let aiTyping = null;
+let aiLastScrollKey = { count: 0, textLen: 0, typing: false };
 
 function scrollAi() {
   const box = $("#ai-messages");
@@ -3769,7 +3754,13 @@ function renderAi(snap) {
     aiTyping.remove();
     aiTyping = null;
   }
-  scrollAi();
+  const msgCount = snap.messages.length;
+  const textLen = snap.messages.reduce((n, m) => n + (m.content ? m.content.length : 0), 0);
+  const grew = msgCount > aiLastScrollKey.count
+    || textLen > aiLastScrollKey.textLen
+    || (Boolean(snap.typing) && !aiLastScrollKey.typing);
+  aiLastScrollKey = { count: msgCount, textLen, typing: Boolean(snap.typing) };
+  if (grew) scrollAi();
 }
 
 aiAssistant.subscribe(renderAi);

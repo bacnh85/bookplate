@@ -707,4 +707,173 @@ await test("update_meta falls back cleanly when diff GET fails", async () => {
   ]);
 });
 
+// --- Slice 6: sessionGen vs streamGen regression tests & URL encoding ---
+await test("sending a new chat message mid-applyAction still finishes, clears busy, marks resolved, and invokes refresh callbacks", async () => {
+  const applyGate = deferred();
+  let shelfRefreshes = 0;
+  let streamCall = 0;
+  const transport = makeTransport({
+    async requestImpl(path, opts = {}) {
+      if (path === "/api/books/10/remetadata" && opts.method === "POST") {
+        await applyGate.promise;
+        return { before: { title: "Old" }, after: { title: "New" }, changed: ["title"] };
+      }
+      return {};
+    },
+    async *streamImpl() {
+      streamCall++;
+      if (streamCall === 1) {
+        yield { type: "done", reply: "Fix it?", actions: [{ type: "remetadata", book_id: 10, query: "" }] };
+      } else {
+        yield { type: "done", reply: "Second reply", actions: [] };
+      }
+    },
+  });
+  const ai = createAiAssistant({
+    transport,
+    downloadQueue: makeQueue(),
+    storage: makeStorage(),
+    onShelfChanged: () => shelfRefreshes++,
+  });
+
+  await ai.send("first");
+  const card = ai.getSnapshot().messages[1].actions[0];
+  const applyPromise = ai.applyAction(card.id);
+  assert.equal(ai.getSnapshot().messages[1].actions[0].busy, true);
+
+  await ai.send("follow-up while applying");
+  assert.equal(ai.getSnapshot().messages.length, 4);
+
+  applyGate.resolve();
+  await applyPromise;
+
+  const updatedCard = ai.getSnapshot().messages[1].actions[0];
+  assert.equal(updatedCard.busy, false);
+  assert.equal(updatedCard.resolved, true);
+  assert.equal(updatedCard.status, "done");
+  assert.equal(updatedCard.detail, "Old → New");
+  assert.equal(shelfRefreshes, 1);
+});
+
+await test("sending a new chat message mid-update_meta diff fetch still populates diff", async () => {
+  const diffGate = deferred();
+  let streamCall = 0;
+  const transport = makeTransport({
+    async requestImpl(path, opts = {}) {
+      if (path === "/api/books/11" && (!opts.method || opts.method === "GET")) {
+        await diffGate.promise;
+        return { title: "Before Title" };
+      }
+      return {};
+    },
+    async *streamImpl() {
+      streamCall++;
+      if (streamCall === 1) {
+        yield { type: "done", reply: "Check diff", actions: [{ type: "update_meta", book_id: 11, fields: { title: "After Title" } }] };
+      } else {
+        yield { type: "done", reply: "Another answer", actions: [] };
+      }
+    },
+  });
+  const ai = createAiAssistant({ transport, downloadQueue: makeQueue(), storage: makeStorage() });
+
+  await ai.send("first");
+  assert.equal(ai.getSnapshot().messages[1].actions[0].diff, null);
+
+  await ai.send("second while diff loads");
+  diffGate.resolve();
+  await new Promise((r) => setTimeout(r, 0));
+
+  const card = ai.getSnapshot().messages[1].actions[0];
+  assert.deepEqual(card.diff, [
+    { field: "title", before: "Before Title", after: "After Title", hasBefore: true },
+  ]);
+});
+
+await test("clear() and resetSession() mid-applyAction and mid-update_meta diff ignore stale completions", async () => {
+  for (const mode of ["clear", "resetSession"]) {
+    const diffGate = deferred();
+    const applyGate = deferred();
+    let shelfRefreshes = 0;
+    const notifications = [];
+    const transport = makeTransport({
+      async requestImpl(path, opts = {}) {
+        if (path === "/api/books/12" && (!opts.method || opts.method === "GET")) {
+          await diffGate.promise;
+          return { title: "Stale Before" };
+        }
+        if (path === "/api/books/13/cover" && opts.method === "POST") {
+          await applyGate.promise;
+          return { updated: true };
+        }
+        return {};
+      },
+      async *streamImpl() {
+        yield {
+          type: "done",
+          reply: "Actions",
+          actions: [
+            { type: "update_meta", book_id: 12, fields: { title: "Stale After" } },
+            { type: "refetch_cover", book_id: 13 },
+          ],
+        };
+      },
+    });
+    const ai = createAiAssistant({
+      transport,
+      downloadQueue: makeQueue(),
+      storage: makeStorage(),
+      onShelfChanged: () => shelfRefreshes++,
+    });
+    await ai.send("go");
+    const coverCard = ai.getSnapshot().messages[1].actions[1];
+    const applyPromise = ai.applyAction(coverCard.id);
+
+    ai.subscribe((s) => notifications.push(s));
+    ai[mode]();
+    const countAfterReset = notifications.length;
+
+    diffGate.resolve();
+    applyGate.resolve();
+    await applyPromise;
+    await new Promise((r) => setTimeout(r, 0));
+
+    assert.equal(shelfRefreshes, 0, `${mode} must suppress stale shelf refresh`);
+    assert.equal(notifications.length, countAfterReset, `${mode} must suppress stale notifications`);
+    assert.deepEqual(ai.getSnapshot().messages, []);
+    assert.equal(ai.getSnapshot().error, "");
+  }
+});
+
+await test("book endpoints encode book_id with encodeURIComponent", async () => {
+  const seen = [];
+  const transport = makeTransport({
+    async requestImpl(path, opts = {}) {
+      seen.push({ method: opts.method || "GET", path });
+      return { before: { title: "A" }, after: { title: "A" }, changed: [], updated: false };
+    },
+    async *streamImpl() {
+      yield {
+        type: "done",
+        reply: "Special ids",
+        actions: [
+          { type: "update_meta", book_id: "12/3?x=1", fields: { title: "T" } },
+          { type: "remetadata", book_id: "a b", query: "" },
+          { type: "refetch_cover", book_id: "c#d" },
+        ],
+      };
+    },
+  });
+  const ai = createAiAssistant({ transport, downloadQueue: makeQueue(), storage: makeStorage() });
+  await ai.send("encode");
+  const cards = ai.getSnapshot().messages[1].actions;
+  for (const c of cards) await ai.applyAction(c.id);
+  await new Promise((r) => setTimeout(r, 0));
+
+  assert.ok(seen.some((r) => r.method === "GET" && r.path === "/api/books/12%2F3%3Fx%3D1"));
+  assert.ok(seen.some((r) => r.method === "PATCH" && r.path === "/api/books/12%2F3%3Fx%3D1"));
+  assert.ok(seen.some((r) => r.method === "POST" && r.path === "/api/books/a%20b/remetadata"));
+  assert.ok(seen.some((r) => r.method === "POST" && r.path === "/api/books/c%23d/cover"));
+});
+
 console.log(`${passed} AI assistant tests passed`);

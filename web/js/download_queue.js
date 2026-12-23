@@ -70,6 +70,7 @@ export function createDownloadQueue({
   let dialogOpen = false;
   let quota = null;
   let quotaText = "";
+  let quotaLoading = false;
   let timer = null;
   let sessionGen = 0;
   const listeners = new Set();
@@ -94,6 +95,7 @@ export function createDownloadQueue({
       polling: timer !== null,
       quota,
       quotaText,
+      quotaLoading,
     };
   }
 
@@ -142,21 +144,29 @@ export function createDownloadQueue({
   async function refreshQuota() {
     const gen = sessionGen;
     if (!canFetchQuota()) {
-      if (quota !== null || quotaText !== "") {
+      if (quota !== null || quotaText !== "" || quotaLoading) {
         quota = null;
         quotaText = "";
+        quotaLoading = false;
         notify();
       }
       return "";
     }
+    quotaLoading = true;
+    notify();
     try {
       const l = await transport.request("/api/zlib/limits");
       if (gen !== sessionGen) return quotaText;
       quota = l ?? null;
       quotaText = formatQuotaFn(l);
+      quotaLoading = false;
       notify();
     } catch {
-      /* unconfigured — surfaced on download */
+      if (gen !== sessionGen) return quotaText;
+      quota = null;
+      quotaText = "";
+      quotaLoading = false;
+      notify();
     }
     return quotaText;
   }
@@ -206,6 +216,10 @@ export function createDownloadQueue({
       json: buildEnqueuePayload(item),
     });
     if (job?.status === "failed") {
+      if (gen === sessionGen) {
+        upsertJob(job, item?.id);
+        notify();
+      }
       const retried = await transport.request(`/api/zlib/queue/${encodeURIComponent(job.id)}/retry`, {
         method: "POST",
       });
@@ -229,9 +243,7 @@ export function createDownloadQueue({
     const existing = jobs.find((j) => String(j.id) === String(id));
     if (existing) {
       const next = applyRetryResponse(existing, res);
-      jobs = jobs.map((j) => (String(j.id) === String(id) ? next : j));
-      rebuildMap();
-      if (next.id != null && next.status) prevStatuses.set(next.id, next.status);
+      upsertJob(next);
       syncPolling();
       notify();
     }
@@ -264,6 +276,7 @@ export function createDownloadQueue({
     dialogOpen = false;
     quota = null;
     quotaText = "";
+    quotaLoading = false;
     notify();
   }
 
