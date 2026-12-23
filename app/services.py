@@ -15,6 +15,7 @@ from .reading_activity import (
     validate_half_star as validate_half_star,
     validate_iso_date as validate_iso_date,
 )
+from .shelf_matcher import norm_title as norm_title
 from .storage import book_path, cover_path, linearized_path
 
 _ITERATIONS = 200_000
@@ -254,11 +255,6 @@ def collapse_work_groups(
         ]
         out.append(rep)
     return out
-
-
-def norm_title(s: str) -> str:
-    """Fold titles for logical-dup detection: strip parentheticals, punctuation, case."""
-    return re.sub(r"[^a-z0-9]+", " ", re.sub(r"\([^)]*\)", "", s).lower()).strip()
 
 
 def editable_book(con, book_id: int, user):

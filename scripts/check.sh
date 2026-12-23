@@ -5,15 +5,35 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
 LINT_ONLY=0
-for arg in "$@"; do
-  case "$arg" in
-    --lint-only) LINT_ONLY=1 ;;
+ONLY_FILES=()
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --lint-only)
+      LINT_ONLY=1
+      shift
+      ;;
+    --only)
+      shift
+      if [[ $# -eq 0 ]]; then
+        echo "usage: $0 [--lint-only] [--only <test-file> ...]" >&2
+        exit 2
+      fi
+      while [[ $# -gt 0 && "$1" != --* ]]; do
+        ONLY_FILES+=("$1")
+        shift
+      done
+      ;;
     *)
-      echo "usage: $0 [--lint-only]" >&2
+      echo "usage: $0 [--lint-only] [--only <test-file> ...]" >&2
       exit 2
       ;;
   esac
 done
+
+if [[ "$LINT_ONLY" -eq 1 && "${#ONLY_FILES[@]}" -gt 0 ]]; then
+  echo "usage: $0 [--lint-only] [--only <test-file> ...]" >&2
+  exit 2
+fi
 
 VENV_DIR="$ROOT/.venv"
 if [[ ! -d "$VENV_DIR" ]]; then
@@ -49,6 +69,24 @@ elif command -v ruff >/dev/null 2>&1; then
 else
   echo "ruff not found — install dev dependencies with: pip install -r requirements-dev.txt" >&2
   exit 1
+fi
+
+if [[ "${#ONLY_FILES[@]}" -gt 0 ]]; then
+  for f in "${ONLY_FILES[@]}"; do
+    if [[ ! -f "$f" ]]; then
+      echo "test file not found: $f" >&2
+      exit 2
+    fi
+    case "$f" in
+      *.py) "$PYTHON" "$f" ;;
+      *.mjs) node "$f" ;;
+      *)
+        echo "unsupported test file extension: $f (expected .py or .mjs)" >&2
+        exit 2
+        ;;
+    esac
+  done
+  exit 0
 fi
 
 echo "==> ruff check"

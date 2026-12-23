@@ -22,10 +22,9 @@ import os  # noqa: E402
 os.environ["BOOKPLATE_ADMIN_USER"] = "rootadmin"
 os.environ["BOOKPLATE_ADMIN_PASS"] = "bootpass1"
 
-from fastapi import HTTPException  # noqa: E402
 from pydantic import ValidationError  # noqa: E402
 
-from app import main  # noqa: E402  (runs db.init on the temp dir)
+from app import errors, main  # noqa: E402  (runs db.init on the temp dir)
 from app.auth import hash_password  # noqa: E402
 
 
@@ -68,9 +67,8 @@ class AnnotationTests(unittest.TestCase):
         self.assertEqual(rows[0]["text"], "a line")
 
     def test_visibility_404(self):  # bob can't see alice's book
-        with self.assertRaises(HTTPException) as cm:
+        with self.assertRaises(errors.NotFoundError):
             main.list_annotations(self.b1, {"id": self.u2})
-        self.assertEqual(cm.exception.status_code, 404)
 
     def test_shared_book_visible_but_own_list(self):
         with db.conn() as con:
@@ -85,9 +83,8 @@ class AnnotationTests(unittest.TestCase):
         out = main.update_annotation(a["id"], main.AnnotationPatch(note="edited", color="blue"), {"id": self.u1})
         self.assertEqual(out["note"], "edited")
         self.assertEqual(out["color"], "blue")
-        with self.assertRaises(HTTPException) as cm:  # bob doesn't own it
+        with self.assertRaises(errors.NotFoundError):  # bob doesn't own it
             main.update_annotation(a["id"], main.AnnotationPatch(note="x"), {"id": self.u2})
-        self.assertEqual(cm.exception.status_code, 404)
         self.assertEqual(main.delete_annotation(a["id"], {"id": self.u1}), {"ok": True})
         self.assertEqual(main.list_annotations(self.b1, {"id": self.u1}), [])
 
@@ -142,8 +139,7 @@ class AnnotationTests(unittest.TestCase):
         self.assertIn("Check fig 1", md)
         obs = main.export_annotations(book_id=self.b1, format="obsidian", user={"id": self.u1}).body.decode()
         self.assertIn("PDF passage", obs)
-        from app.routers.reader_tools import export_annotations_json
-        rw = export_annotations_json(book_id=self.b1, user={"id": self.u1})
+        rw = main.export_annotations_json(book_id=self.b1, user={"id": self.u1})
         self.assertEqual(rw[0]["location"], "pdf:p0:o12:48")
 
 

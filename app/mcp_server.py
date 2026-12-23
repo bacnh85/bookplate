@@ -23,7 +23,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 from starlette.datastructures import Headers
 from starlette.responses import JSONResponse
 
-from . import auth, collections, db, download_queue, ingestion, kindle, library, services, sharing, webfetch
+from . import auth, collections, db, download_queue, ingestion, kindle, library, notebook, services, sharing, webfetch
 
 # Injectable SMTP sender hook for MCP tests (passed to kindle.send_book_to_device).
 _KINDLE_SENDER_VAR: ContextVar = ContextVar("bookplate_mcp_kindle_sender", default=None)
@@ -614,10 +614,9 @@ async def get_reading_stats(ctx: Context = None) -> dict:
 async def list_annotations(book_id: int, include_shared: bool = False,
                            ctx: Context = None) -> list[dict]:
     """List highlights, underlines, and bookmarks on a visible book."""
-    return await _call(
-        _lazy("list_annotations"),
-        book_id=book_id,
-        user=_tool_user(ctx),
+    return notebook.list_annotations(
+        _tool_user(ctx)["id"],
+        book_id,
         include_shared=1 if include_shared else 0,
     )
 
@@ -627,8 +626,9 @@ async def create_annotation(book_id: int, cfi: str, text: str = "", note: str = 
                             color: str = "yellow", kind: str = "highlight",
                             shared: bool = False, ctx: Context = None) -> dict:
     """Create a highlight, underline, or bookmark annotation on a visible book."""
-    from .main import AnnotationReq
-    req = AnnotationReq(
+    return notebook.create_annotation(
+        _tool_user(ctx)["id"],
+        book_id,
         cfi=cfi,
         text=text,
         note=note,
@@ -636,13 +636,12 @@ async def create_annotation(book_id: int, cfi: str, text: str = "", note: str = 
         kind=kind,
         shared=shared,
     )
-    return await _call(_lazy("create_annotation"), book_id, req, user=_tool_user(ctx))
 
 
 @mcp.tool()
 async def delete_annotation(annotation_id: int, ctx: Context = None) -> dict:
     """Delete one of your own annotations."""
-    return await _call(_lazy("delete_annotation"), aid=annotation_id, user=_tool_user(ctx))
+    return notebook.delete_annotation(_tool_user(ctx)["id"], annotation_id)
 
 
 @mcp.tool()
@@ -651,21 +650,10 @@ async def export_annotations(book_id: int | None = None, format: str = "markdown
     """Export your annotations as Markdown, Obsidian callouts, or Readwise-compatible JSON ('markdown'|'obsidian'|'json')."""
     if format not in ("markdown", "obsidian", "json"):
         raise ValueError("format must be 'markdown', 'obsidian', or 'json'")
-    user = _tool_user(ctx)
+    res = notebook.export_annotations(_tool_user(ctx)["id"], book_id=book_id, format=format)
     if format == "json":
-        items = await _call(
-            _lazy_mod("app.routers.reader_tools", "export_annotations_json"),
-            book_id=book_id,
-            user=user,
-        )
-        return {"format": "json", "book_id": book_id, "items": items}
-    resp = await _call(
-        _lazy("export_annotations"),
-        book_id=book_id,
-        format=format,
-        user=user,
-    )
-    return {"format": format, "book_id": book_id, "content": resp.body.decode("utf-8")}
+        return {"format": "json", "book_id": book_id, "items": res.items}
+    return {"format": format, "book_id": book_id, "content": res.body}
 
 
 @mcp.tool()
@@ -673,7 +661,6 @@ async def update_annotation(annotation_id: int, note: str | None = None,
                             color: str | None = None, kind: str | None = None,
                             shared: bool | None = None, ctx: Context = None) -> dict:
     """Update an existing annotation's note, color, kind, or Book Club sharing flag."""
-    from .main import AnnotationPatch
     kwargs = {
         k: v
         for k, v in (("note", note), ("color", color), ("kind", kind), ("shared", shared))
@@ -681,12 +668,7 @@ async def update_annotation(annotation_id: int, note: str | None = None,
     }
     if not kwargs:
         raise ValueError("nothing to update")
-    return await _call(
-        _lazy("update_annotation"),
-        aid=annotation_id,
-        req=AnnotationPatch(**kwargs),
-        user=_tool_user(ctx),
-    )
+    return notebook.update_annotation(_tool_user(ctx)["id"], annotation_id, **kwargs)
 
 
 @mcp.tool()
@@ -976,24 +958,20 @@ async def search_notebook(
     ctx: Context = None,
 ) -> dict:
     """Search your Notebook highlights, notes, bookmarks, and external clippings."""
-    return await _call(
-        _lazy_mod("app.routers.notebook", "list_notebook_highlights"),
+    return notebook.list_notebook_highlights(
+        _tool_user(ctx)["id"],
         q=query,
         book_id=book_id,
         tag=tag,
         source=source,
         limit=limit,
-        user=_tool_user(ctx),
     )
 
 
 @mcp.tool()
 async def list_notebook_tags(ctx: Context = None) -> list[dict]:
     """List tag counts across your Notebook highlights and vocabulary deck."""
-    return await _call(
-        _lazy_mod("app.routers.notebook", "list_notebook_tags"),
-        user=_tool_user(ctx),
-    )
+    return notebook.list_notebook_tags(_tool_user(ctx)["id"])
 
 
 @mcp.tool()
@@ -1004,11 +982,11 @@ async def link_external_highlights(
     ctx: Context = None,
 ) -> dict:
     """Link unlinked external Kindle/Kobo highlights and vocab to a shelf book."""
-    from .routers.notebook import LinkExternalReq
-    return await _call(
-        _lazy_mod("app.routers.notebook", "link_external_highlights"),
-        req=LinkExternalReq(book_id=book_id, source_title=source_title, source_authors=source_authors),
-        user=_tool_user(ctx),
+    return notebook.link_external_highlights(
+        _tool_user(ctx)["id"],
+        book_id,
+        source_title=source_title,
+        source_authors=source_authors,
     )
 
 
@@ -1021,13 +999,12 @@ async def list_vocab(
     ctx: Context = None,
 ) -> dict:
     """List or search saved vocabulary flashcards."""
-    return await _call(
-        _lazy_mod("app.routers.notebook", "list_vocab"),
+    return notebook.list_vocab(
+        _tool_user(ctx)["id"],
         q=query,
         tag=tag,
         state=state,
         limit=limit,
-        user=_tool_user(ctx),
     )
 
 
@@ -1045,41 +1022,30 @@ async def save_vocab(
     ctx: Context = None,
 ) -> dict:
     """Save a word or phrase to your Vocabulary deck (merges cleanly if it already exists)."""
-    from .routers.notebook import VocabCreateReq
-    return await _call(
-        _lazy_mod("app.routers.notebook", "save_vocab"),
-        req=VocabCreateReq(
-            word=word,
-            definition=definition,
-            translation=translation,
-            target_lang=target_lang,
-            context_sentence=context_sentence,
-            notes=notes,
-            tags=tags,
-            book_id=book_id,
-            cfi=cfi,
-        ),
-        user=_tool_user(ctx),
+    return notebook.save_vocab(
+        _tool_user(ctx)["id"],
+        word=word,
+        definition=definition,
+        translation=translation,
+        target_lang=target_lang,
+        context_sentence=context_sentence,
+        notes=notes,
+        tags=tags,
+        book_id=book_id,
+        cfi=cfi,
     )
 
 
 @mcp.tool()
 async def delete_vocab(vocab_id: int, ctx: Context = None) -> dict:
     """Delete a vocabulary card by id."""
-    return await _call(
-        _lazy_mod("app.routers.notebook", "delete_vocab"),
-        vocab_id=vocab_id,
-        user=_tool_user(ctx),
-    )
+    return notebook.delete_vocab(_tool_user(ctx)["id"], vocab_id)
 
 
 @mcp.tool()
 async def get_daily_review(ctx: Context = None) -> dict:
     """Get today's due Daily Review highlights and SM-2 vocabulary flashcards."""
-    return await _call(
-        _lazy_mod("app.routers.notebook", "get_daily_review"),
-        user=_tool_user(ctx),
-    )
+    return notebook.get_daily_review(_tool_user(ctx)["id"])
 
 
 @mcp.tool()
@@ -1090,11 +1056,11 @@ async def submit_review(
     ctx: Context = None,
 ) -> dict:
     """Submit a Daily Review action for a highlight (keep/favorite/snooze/archive) or vocab card (again/hard/good/easy)."""
-    from .routers.notebook import ReviewSubmitReq
-    return await _call(
-        _lazy_mod("app.routers.notebook", "submit_review"),
-        req=ReviewSubmitReq(item_type=item_type, item_id=item_id, action=action),
-        user=_tool_user(ctx),
+    return notebook.submit_review(
+        _tool_user(ctx)["id"],
+        item_type=item_type,
+        item_id=item_id,
+        action=action,
     )
 
 

@@ -1,5 +1,4 @@
-"""Reader power-up endpoints: inline AI translation, neural TTS proxy,
-custom reader fonts, and Readwise-compatible annotation JSON export."""
+"""Reader power-up endpoints: inline AI translation, neural TTS proxy, and custom reader fonts."""
 import re
 from pathlib import Path
 
@@ -274,35 +273,3 @@ def get_font(filename: str, user=UserDep):
             "Cache-Control": "private, max-age=3600",
         },
     )
-
-
-# ---------- Readwise-compatible JSON Annotation Export ----------
-
-@router.get("/annotations/export.json")
-def export_annotations_json(book_id: int | None = None, user=UserDep):
-    """Annotations as a Readwise-compatible JSON array."""
-    with db.conn() as con:
-        if book_id is not None and not services.book_visible(con, user["id"], book_id):
-            raise HTTPException(404, "not found")
-        params: list = [user["id"], user["id"], user["id"], user["id"]]
-        sql = f"""SELECT a.*, b.title, b.authors FROM annotations a
-                 JOIN books b ON b.id=a.book_id
-                 WHERE a.user_id=? AND a.book_id IN ({services.visible_book_ids_sql('?')})"""
-        if book_id is not None:
-            sql += " AND a.book_id=?"
-            params.append(book_id)
-        sql += " ORDER BY b.title, a.id"
-        rows = [dict(r) for r in con.execute(sql, params)]
-    return [
-        {
-            "text": r["text"],
-            "title": r["title"],
-            "author": r["authors"],
-            "note": r["note"],
-            "location": r["cfi"],
-            "color": r["color"],
-            "kind": r["kind"],
-            "highlighted_at": r["created_at"],
-        }
-        for r in rows
-    ]

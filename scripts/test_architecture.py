@@ -1,11 +1,17 @@
 """Architecture guardrail tests for module import boundaries and shared seams."""
 import ast
 import pathlib
+import re
+import shutil
 import subprocess
 import sys
+import tempfile
+import tomllib
 import unittest
+from unittest.mock import patch
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
 FORBIDDEN_TOP_LEVEL = {"fastapi", "starlette"}
 FORBIDDEN_APP_SUBMODULES = {"routers", "auth"}
 
@@ -15,30 +21,17 @@ ALLOWED_ROUTER_IMPORTS: set[tuple[str, str, str]] = {
     ("koreader", "journal", "journal"),
 }
 
-# Functions in app/mcp_server.py still pending separate out-of-scope specs:
-# Reading Activity and Notebook/Annotations.
+# Functions in app/mcp_server.py still pending separate out-of-scope spec:
+# Reading Activity.
 ALLOWED_MCP_LAZY_FUNCS = {
     "update_book_journal",
     "get_reading_stats",
-    "list_annotations",
-    "create_annotation",
-    "delete_annotation",
-    "export_annotations",
-    "update_annotation",
     "update_reading_progress",
     "get_reading_goals",
     "set_reading_goals",
     "list_read_logs",
     "add_read_log",
     "delete_read_log",
-    "search_notebook",
-    "list_notebook_tags",
-    "link_external_highlights",
-    "list_vocab",
-    "save_vocab",
-    "delete_vocab",
-    "get_daily_review",
-    "submit_review",
 }
 
 ALLOWED_API_TOKEN_FILES = {"app/auth.py", "app/db.py"}
@@ -58,6 +51,105 @@ ALLOWED_CROSS_MODULE_PRIVATE_ACCESS = {
     ("app/routers/reader_tools.py", "ai._cfg"),
     ("app/routers/sharing.py", "auth._secret"),
 }
+
+# Pre-existing legacy private app.* accesses inside scripts/test_*.py (shrink as tests move to public seams).
+ALLOWED_TEST_PRIVATE_ACCESS = {
+    ("scripts/test_admin.py", "auth._secret"),
+    ("scripts/test_admin.py", "auth._user_from_basic"),
+    ("scripts/test_admin.py", "main._set_status"),
+    ("scripts/test_ai.py", "ai._cfg"),
+    ("scripts/test_ai.py", "main._AI_RATE"),
+    ("scripts/test_ai.py", "main._ai_throttle"),
+    ("scripts/test_book_source_seam.py", "main._run_job"),
+    ("scripts/test_domain_errors_and_auth.py", "auth._user_from_basic"),
+    ("scripts/test_domain_errors_and_auth.py", "koreader._koreader_user"),
+    ("scripts/test_domain_errors_and_auth.py", "mcp_server._tool_user"),
+    ("scripts/test_libgen.py", "libgen._is_blocked"),
+    ("scripts/test_linearize.py", "main._LIN_FAILED"),
+    ("scripts/test_linearize.py", "main._LIN_FAIL_TTL"),
+    ("scripts/test_notebook.py", "ai._run_tool"),
+    ("scripts/test_oidc.py", "auth._user_from_basic"),
+    ("scripts/test_oidc.py", "oidc._discovery_cache"),
+    ("scripts/test_oidc.py", "oidc._states"),
+    ("scripts/test_phase2.py", "main._claim_next_job"),
+    ("scripts/test_phase2.py", "storage._LIN_LOCKS"),
+    ("scripts/test_phase2.py", "storage._MAX_LIN_LOCKS"),
+    ("scripts/test_phase2.py", "storage._get_lin_lock"),
+    ("scripts/test_security.py", "auth._user_from_basic"),
+    ("scripts/test_security.py", "oidc._states"),
+    ("scripts/test_zlibrary.py", "db._seed_zlib_accounts"),
+}
+
+
+def _find_private_accesses(
+    paths: list[pathlib.Path],
+    *,
+    allowlist: set[tuple[str, str]],
+    include_relative: bool,
+) -> list[str]:
+    violations: list[str] = []
+    for path in paths:
+        rel = path.relative_to(ROOT).as_posix()
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        imported_mods: dict[str, str] = {}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom):
+                mod = node.module or ""
+                mod_short = mod.split(".")[-1] if mod else ""
+                in_scope = (include_relative and node.level > 0) or mod == "app" or mod.startswith("app.")
+                if in_scope:
+                    for alias in node.names:
+                        if alias.name.startswith("_") and not alias.name.startswith("__"):
+                            key = f"{mod_short}.{alias.name}" if mod_short else alias.name
+                            if (rel, key) not in allowlist:
+                                violations.append(f"{rel}:{node.lineno} imports private {key}")
+                        elif (include_relative and node.level > 0 and not mod) or (
+                            not include_relative and mod in {"app", "app.routers", "app.sources"}
+                        ):
+                            imported_mods[alias.asname or alias.name] = alias.name
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name.startswith("app."):
+                        imported_mods[alias.asname or alias.name.split(".")[-1]] = alias.name.split(".")[-1]
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Attribute)
+                and node.attr.startswith("_")
+                and not node.attr.startswith("__")
+                and isinstance(node.value, ast.Name)
+                and node.value.id in imported_mods
+            ):
+                key = f"{imported_mods[node.value.id]}.{node.attr}"
+                if (rel, key) not in allowlist:
+                    violations.append(f"{rel}:{node.lineno} accesses private {key}")
+    return violations
+
+
+def _invalid_samples_for_field(field_info) -> list[tuple[str, object]]:
+    """Synthesize out-of-bounds values from Pydantic v2 FieldInfo metadata."""
+    import annotated_types
+
+    samples: list[tuple[str, object]] = []
+    for meta in getattr(field_info, "metadata", ()):
+        if isinstance(meta, annotated_types.MaxLen):
+            samples.append((f"max_length={meta.max_length}", "a" * (meta.max_length + 1)))
+        elif isinstance(meta, annotated_types.MinLen) and meta.min_length >= 1:
+            samples.append((f"min_length={meta.min_length}", ""))
+        elif isinstance(meta, annotated_types.Ge):
+            samples.append((f"ge={meta.ge}", meta.ge - 1))
+        elif isinstance(meta, annotated_types.Le):
+            samples.append((f"le={meta.le}", meta.le + 1))
+        else:
+            pat = getattr(meta, "pattern", None)
+            if pat is not None:
+                samples.append((f"pattern={pat}", "__invalid__"))
+            max_len = getattr(meta, "max_length", None)
+            if max_len is not None:
+                samples.append((f"max_length={max_len}", "a" * (max_len + 1)))
+            min_len = getattr(meta, "min_length", None)
+            if min_len is not None and min_len >= 1:
+                samples.append((f"min_length={min_len}", ""))
+    return samples
 
 
 def _imported_modules(path: pathlib.Path) -> set[str]:
@@ -198,47 +290,110 @@ class TestDomainImportBoundaries(unittest.TestCase):
         )
 
     def test_no_new_cross_module_private_access(self):
-        violations: list[str] = []
-        for path in sorted((ROOT / "app").rglob("*.py")):
-            rel = path.relative_to(ROOT).as_posix()
-            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-            imported_mods: dict[str, str] = {}
-            for node in ast.walk(tree):
-                if isinstance(node, ast.ImportFrom):
-                    mod = node.module or ""
-                    mod_short = mod.split(".")[-1] if mod else ""
-                    if node.level > 0 or mod == "app" or mod.startswith("app."):
-                        for alias in node.names:
-                            if alias.name.startswith("_") and not alias.name.startswith("__"):
-                                key = f"{mod_short}.{alias.name}" if mod_short else alias.name
-                                if (rel, key) not in ALLOWED_CROSS_MODULE_PRIVATE_ACCESS:
-                                    violations.append(f"{rel}:{node.lineno} imports private {key}")
-                            elif node.level > 0 and not mod:
-                                imported_mods[alias.asname or alias.name] = alias.name
-                elif isinstance(node, ast.Import):
-                    for alias in node.names:
-                        if alias.name.startswith("app."):
-                            imported_mods[alias.asname or alias.name.split(".")[-1]] = alias.name.split(".")[-1]
-            for node in ast.walk(tree):
-                if (
-                    isinstance(node, ast.Attribute)
-                    and node.attr.startswith("_")
-                    and not node.attr.startswith("__")
-                    and isinstance(node.value, ast.Name)
-                    and node.value.id in imported_mods
-                ):
-                    key = f"{imported_mods[node.value.id]}.{node.attr}"
-                    if (rel, key) not in ALLOWED_CROSS_MODULE_PRIVATE_ACCESS:
-                        violations.append(f"{rel}:{node.lineno} accesses private {key}")
+        violations = _find_private_accesses(
+            sorted((ROOT / "app").rglob("*.py")),
+            allowlist=ALLOWED_CROSS_MODULE_PRIVATE_ACCESS,
+            include_relative=True,
+        )
         self.assertEqual(
             violations,
             [],
             "Cross-module private symbol accesses must use public APIs:\n" + "\n".join(violations),
         )
 
-    def test_agents_md_context_pointers_exist(self):
-        import re
+    def test_no_new_test_private_access(self):
+        violations = _find_private_accesses(
+            sorted((ROOT / "scripts").glob("test_*.py")),
+            allowlist=ALLOWED_TEST_PRIVATE_ACCESS,
+            include_relative=False,
+        )
+        self.assertEqual(
+            violations,
+            [],
+            "New test private app.* accesses must use public seams:\n" + "\n".join(violations),
+        )
 
+    def test_no_stale_ruff_per_file_ignores(self):
+        cfg = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+        ignores = cfg.get("tool", {}).get("ruff", {}).get("lint", {}).get("per-file-ignores", {})
+        ruff_bin = pathlib.Path(sys.executable).parent / "ruff"
+        ruff = str(ruff_bin) if ruff_bin.is_file() else shutil.which("ruff")
+        self.assertTrue(ruff, "ruff executable not found")
+        stale: list[str] = []
+        for rel_path, rules in sorted(ignores.items()):
+            target = ROOT / rel_path
+            self.assertTrue(target.is_file(), f"pyproject.toml per-file-ignore targets missing file: {rel_path}")
+            for rule in rules:
+                proc = subprocess.run(
+                    [ruff, "check", "--isolated", "--select", rule, str(target)],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                )
+                if proc.returncode == 0:
+                    stale.append(f"{rel_path} [{rule}]")
+        self.assertEqual(stale, [], "Remove stale pyproject.toml per-file-ignores entries:\n" + "\n".join(stale))
+
+    def test_mcp_bypassed_pydantic_bounds_enforced_in_domain(self):
+        from app import db, errors, notebook, sharing
+        from app.routers import notebook as notebook_router, sharing as sharing_router
+
+        with tempfile.TemporaryDirectory(prefix="bookplate-arch-test-") as tmp:
+            tmp_path = pathlib.Path(tmp)
+            orig_data_dir, orig_db_path = db.DATA_DIR, db.DB_PATH
+            db.DATA_DIR = tmp_path
+            db.DB_PATH = tmp_path / "ebook.db"
+            try:
+                from app import main
+            finally:
+                db.DATA_DIR, db.DB_PATH = orig_data_dir, orig_db_path
+
+        pairs = [
+            (main.AnnotationReq, notebook.create_annotation, {"user_id": 1, "book_id": 1, "cfi": "epubcfi(/6/2)"}),
+            (main.AnnotationPatch, notebook.update_annotation, {"user_id": 1, "annotation_id": 1}),
+            (notebook_router.VocabCreateReq, notebook.save_vocab, {"user_id": 1, "word": "alpha"}),
+            (notebook_router.VocabPatchReq, notebook.update_vocab, {"user_id": 1, "vocab_id": 1}),
+            (notebook_router.ReviewSettingsReq, notebook.update_review_settings, {"user_id": 1}),
+            (
+                notebook_router.ReviewSubmitReq,
+                notebook.submit_review,
+                {"user_id": 1, "item_type": "highlight", "item_id": 1, "action": "keep"},
+            ),
+            (sharing_router.PublicLinkReq, sharing.create_public_link, {"user_id": 1, "target_type": "book", "target_id": 1}),
+        ]
+
+        def _forbid_db(*_args, **_kwargs):
+            raise AssertionError("DB accessed before validating bounded input")
+
+        failures: list[str] = []
+        with patch.object(db, "conn", side_effect=_forbid_db):
+            for model_cls, domain_fn, base_kwargs in pairs:
+                for field_name, field_info in model_cls.model_fields.items():
+                    for label, bad_val in _invalid_samples_for_field(field_info):
+                        kwargs = dict(base_kwargs)
+                        kwargs[field_name] = bad_val
+                        try:
+                            domain_fn(**kwargs)
+                        except errors.ValidationError:
+                            continue
+                        except Exception as exc:  # noqa: BLE001
+                            failures.append(
+                                f"{model_cls.__name__}.{field_name} ({label}) -> "
+                                f"{domain_fn.__name__} raised {type(exc).__name__}: {exc}"
+                            )
+                        else:
+                            failures.append(
+                                f"{model_cls.__name__}.{field_name} ({label}) -> "
+                                f"{domain_fn.__name__} accepted out-of-bounds value"
+                            )
+        self.assertEqual(
+            failures,
+            [],
+            "Domain functions bypassed by MCP must enforce paired Pydantic bounds before DB access:\n"
+            + "\n".join(failures),
+        )
+
+    def test_agents_md_context_pointers_exist(self):
         agents = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
         refs = sorted(set(re.findall(r"`((?:docs/agents/[^`]+|GLOSSARY)\.md)`", agents)))
         self.assertTrue(refs, "Expected AGENTS.md to reference steering markdown files")

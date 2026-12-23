@@ -18,7 +18,7 @@ from fastapi import BackgroundTasks, Body, FastAPI, File, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 
-from . import ai, broadcast, collections, db, download_queue, errors, ingest_watch, ingestion, kindle, library, metadata, oidc, reading_activity, services, settings, sharing
+from . import ai, broadcast, collections, db, download_queue, errors, ingest_watch, ingestion, kindle, library, metadata, notebook, oidc, reading_activity, services, settings, sharing
 from .assets import AssetDelivery
 from .sources import SourceConfigError, SourceError, SourceQuotaExhausted, SourceUnavailable, libgen_source, parse_size, registry, zlib_source
 from .sources.libgen import DEFAULT_MIRRORS as LIBGEN_DEFAULT_MIRRORS, validate_mirror_urls
@@ -603,226 +603,65 @@ class AnnotationPatch(BaseModel):
 
 @app.get("/api/books/{book_id}/annotations")
 def list_annotations(book_id: int, user=UserDep, include_shared: int = 0):
-    with db.conn() as con:
-        if not services.book_visible(con, user["id"], book_id):
-            raise HTTPException(404, "not found")
-        if include_shared:
-            rows = con.execute(
-                """SELECT a.*, u.username,
-                          CASE WHEN a.user_id=? THEN 1 ELSE 0 END AS is_own
-                   FROM annotations a
-                   JOIN users u ON u.id=a.user_id
-                   WHERE a.book_id=? AND (a.user_id=? OR a.shared=1)
-                   ORDER BY a.id""",
-                (user["id"], book_id, user["id"]),
-            ).fetchall()
-            out = []
-            for r in rows:
-                d = dict(r)
-                d["is_own"] = bool(d["is_own"])
-                out.append(d)
-            return out
-        rows = con.execute(
-            "SELECT * FROM annotations WHERE user_id=? AND book_id=? ORDER BY id",
-            (user["id"], book_id)).fetchall()
-    return [dict(r) for r in rows]
+    return notebook.list_annotations(user["id"], book_id, include_shared=include_shared)
 
 
 @app.post("/api/books/{book_id}/annotations", status_code=201)
 def create_annotation(book_id: int, req: AnnotationReq, user=UserDep):
-    tags = services.normalize_tags(req.tags)
-    with db.conn() as con:
-        if not services.book_visible(con, user["id"], book_id):
-            raise HTTPException(404, "not found")
-        next_rev = "datetime('now', '+1 day')" if req.kind in ("highlight", "underline") else "NULL"
-        cur = con.execute(
-            f"""INSERT INTO annotations(user_id, book_id, cfi, text, note, color, kind, shared, tags, next_review_at)
-               VALUES(?,?,?,?,?,?,?,?,?,{next_rev})""",
-            (user["id"], book_id, req.cfi, req.text, req.note, req.color, req.kind, 1 if req.shared else 0, tags))
-        row = con.execute("SELECT * FROM annotations WHERE id=?", (cur.lastrowid,)).fetchone()
-    return dict(row)
-
-
-def _own_annotation(con, aid: int, user_id: int):
-    row = con.execute("SELECT * FROM annotations WHERE id=?", (aid,)).fetchone()
-    if not row or row["user_id"] != user_id:
-        _raise404()
-    return row
+    return notebook.create_annotation(
+        user["id"],
+        book_id,
+        cfi=req.cfi,
+        text=req.text,
+        note=req.note,
+        color=req.color,
+        kind=req.kind,
+        shared=req.shared,
+        tags=req.tags,
+    )
 
 
 @app.patch("/api/annotations/{aid}")
 def update_annotation(aid: int, req: AnnotationPatch, user=UserDep):
-    fields = {k: v for k, v in req.model_dump().items() if v is not None}
-    if not fields:
-        raise HTTPException(400, "nothing to update")
-    if "shared" in fields:
-        fields["shared"] = 1 if fields["shared"] else 0
-    if "favorited" in fields:
-        fields["favorited"] = 1 if fields["favorited"] else 0
-    if "tags" in fields:
-        fields["tags"] = services.normalize_tags(fields["tags"])
-    with db.conn() as con:
-        _own_annotation(con, aid, user["id"])
-        sets = ", ".join(f"{k}=?" for k in fields)
-        con.execute(f"UPDATE annotations SET {sets} WHERE id=?", (*fields.values(), aid))
-        row = con.execute("SELECT * FROM annotations WHERE id=?", (aid,)).fetchone()
-    return dict(row)
+    return notebook.update_annotation(
+        user["id"],
+        aid,
+        note=req.note,
+        color=req.color,
+        kind=req.kind,
+        shared=req.shared,
+        tags=req.tags,
+        favorited=req.favorited,
+        review_state=req.review_state,
+    )
 
 
 @app.delete("/api/annotations/{aid}")
 def delete_annotation(aid: int, user=UserDep):
-    with db.conn() as con:
-        _own_annotation(con, aid, user["id"])
-        con.execute("DELETE FROM annotations WHERE id=?", (aid,))
-    return {"ok": True}
+    return notebook.delete_annotation(user["id"], aid)
 
 
 def _raise404():
     raise HTTPException(404, "not found")
 
 
-def _yaml_scalar(val) -> str:
-    return json.dumps("" if val is None else str(val))
-
-
-def _obsidian_callout(kind_tag: str, body_lines: list[str]) -> str:
-    out = [f"> [!{kind_tag}]"]
-    for line in body_lines:
-        if line == "":
-            out.append(">")
-        else:
-            out.append(f"> {line}")
-    return "\n".join(out) + "\n"
-
-
-def _format_obsidian_export(con, user_id: int, book_id: int | None) -> str:
-    params: list = [user_id, user_id, user_id, user_id]
-    sql = f"""SELECT a.*, b.title, b.authors, b.isbn, b.series, b.series_index,
-                    m.status, m.rating, m.tags AS book_tags, m.started_at, m.finished_at
-             FROM annotations a
-             JOIN books b ON b.id=a.book_id
-             LEFT JOIN user_book_meta m ON m.book_id=a.book_id AND m.user_id=a.user_id
-             WHERE a.user_id=? AND a.book_id IN ({services.visible_book_ids_sql('?')})"""
-    if book_id is not None:
-        sql += " AND a.book_id=?"
-        params.append(book_id)
-    sql += " ORDER BY b.title, a.id"
-    rows = [dict(r) for r in con.execute(sql, params)]
-
-    lines: list[str] = []
-    if book_id is not None:
-        meta = con.execute(
-            """SELECT b.title, b.authors, b.isbn, b.series, b.series_index,
-                      m.status, m.rating, m.tags, m.started_at, m.finished_at
-               FROM books b
-               LEFT JOIN user_book_meta m ON m.book_id=b.id AND m.user_id=?
-               WHERE b.id=?""",
-            (user_id, book_id),
-        ).fetchone()
-        m = dict(meta) if meta else {}
-        series_val = (m.get("series") or "").strip()
-        if series_val and m.get("series_index") is not None:
-            idx = m["series_index"]
-            idx_str = str(int(idx)) if float(idx).is_integer() else str(idx)
-            series_val = f"{series_val} #{idx_str}"
-        tag_list = [t.strip() for t in (m.get("tags") or "").split(",") if t.strip()]
-        rating_val = m.get("rating")
-        lines.extend([
-            "---",
-            f"title: {_yaml_scalar(m.get('title'))}",
-            f"authors: {_yaml_scalar(m.get('authors'))}",
-            f"isbn: {_yaml_scalar(m.get('isbn'))}",
-            f"series: {_yaml_scalar(series_val)}",
-            f"status: {_yaml_scalar(m.get('status'))}",
-            f"rating: {rating_val if rating_val is not None else 'null'}",
-            f"tags: [{', '.join(_yaml_scalar(t) for t in tag_list)}]",
-            f"started_at: {_yaml_scalar(m.get('started_at'))}",
-            f"finished_at: {_yaml_scalar(m.get('finished_at'))}",
-            "---",
-            "",
-            f"# {m.get('title') or 'Untitled'}",
-            "",
-        ])
-    else:
-        lines.extend([
-            "---",
-            'title: "My notes"',
-            'source: "Bookplate"',
-            "---",
-            "",
-            "# My notes",
-            "",
-        ])
-
-    last_bid = None
-    for r in rows:
-        if book_id is None and r["book_id"] != last_bid:
-            lines.append(f"## {r['title']}")
-            meta_bits = []
-            if r.get("authors"):
-                meta_bits.append(f"by {r['authors']}")
-            if r.get("status"):
-                meta_bits.append(f"status: {r['status']}")
-            if r.get("rating") is not None:
-                meta_bits.append(f"rating: {r['rating']}/5")
-            if r.get("book_tags"):
-                meta_bits.append(f"tags: {r['book_tags']}")
-            if meta_bits:
-                lines.append(f"*{' · '.join(meta_bits)}*")
-            lines.append("")
-            last_bid = r["book_id"]
-
-        if r["kind"] == "bookmark":
-            b_lines = [f"Location: `{r['cfi']}`"]
-            if r.get("note"):
-                b_lines.extend(["", *str(r["note"]).splitlines()])
-            lines.append(_obsidian_callout("bookmark", b_lines))
-        else:
-            q_lines = str(r.get("text") or "").splitlines() or [""]
-            if r.get("note"):
-                note_lines = str(r["note"]).splitlines()
-                q_lines.append("")
-                q_lines.append(f"**Note:** {note_lines[0]}" if note_lines else "**Note:**")
-                q_lines.extend(note_lines[1:])
-            lines.append(_obsidian_callout("quote", q_lines))
-    return "\n".join(lines).rstrip() + "\n"
-
-
 @app.get("/api/annotations/export.md")
 def export_annotations(book_id: int | None = None, format: str = "markdown", user=UserDep):
     """Notes as a Markdown download — one book or the whole shelf."""
-    with db.conn() as con:
-        if book_id is not None and not services.book_visible(con, user["id"], book_id):
-            raise HTTPException(404, "not found")
-        if format == "obsidian":
-            body = _format_obsidian_export(con, user["id"], book_id)
-            fname = "notes-obsidian" if book_id is None else f"notes-book-{book_id}-obsidian"
-            return Response(body, media_type="text/markdown; charset=utf-8",
-                            headers={"Content-Disposition": f'attachment; filename="{fname}.md"'})
-        params: list = [user["id"], user["id"], user["id"], user["id"]]
-        sql = f"""SELECT a.*, b.title FROM annotations a JOIN books b ON b.id=a.book_id
-                 WHERE a.user_id=? AND a.book_id IN ({services.visible_book_ids_sql('?')})"""
-        if book_id is not None:
-            sql += " AND a.book_id=?"
-            params.append(book_id)
-        sql += " ORDER BY b.title, a.id"
-        rows = [dict(r) for r in con.execute(sql, params)]
-    lines = ["# My notes\n"]
-    last_title = None
-    for r in rows:
-        if r["title"] != last_title:
-            lines.append(f"\n## {r['title']}\n")
-            last_title = r["title"]
-        if r["kind"] == "bookmark":
-            lines.append(f"- Bookmark at {r['cfi']}")
-            continue
-        lines.append(f"> {r['text']}\n")
-        if r["note"]:
-            lines.append(f"{r['note']}\n")
-    body = "\n".join(lines) + "\n"
-    fname = "notes" if book_id is None else f"notes-book-{book_id}"
-    return Response(body, media_type="text/markdown; charset=utf-8",
-                    headers={"Content-Disposition": f'attachment; filename="{fname}.md"'})
+    fmt = "obsidian" if format == "obsidian" else "markdown"
+    res = notebook.export_annotations(user["id"], book_id=book_id, format=fmt)
+    return Response(
+        content=res.body,
+        media_type=res.media_type,
+        headers={"Content-Disposition": f'attachment; filename="{res.filename}"'},
+    )
+
+
+@app.get("/api/annotations/export.json")
+def export_annotations_json(book_id: int | None = None, user=UserDep):
+    """Annotations as a Readwise-compatible JSON array."""
+    res = notebook.export_annotations(user["id"], book_id=book_id, format="json")
+    return res.items
 
 
 class BookMetaReq(BaseModel):
@@ -1547,7 +1386,7 @@ def _build_ai_chat_inputs(req: ChatReq, user_id: int):
         return await adapter.search(query, count=8, ext=ext)
 
     def search_notebook(query: str, kind: str = "all") -> dict:
-        return notebook_router.search_notebook_for_ai(user_id, query, kind=kind, limit=8)
+        return notebook.search_notebook_for_ai(user_id, query, kind=kind, limit=8)
 
     src_enum = "|".join(f'"{s}"' for s in registry.ids())
     src_labels = " / ".join(s.label for s in registry.all())

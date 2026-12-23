@@ -14,7 +14,7 @@ Single-context layout (`GLOSSARY.md` and `docs/adr/` at the repo root). See `doc
 
 ### Architecture
 
-Non-obvious cross-cutting couplings (MCP direct handler calls, domain import boundaries, dynamic SW asset injection, direct-call offline tests, sandboxed git in worktrees): see `docs/agents/architecture.md`.
+Non-obvious cross-cutting couplings (MCP direct handler calls, domain import boundaries, dynamic SW asset injection, direct-call offline tests, linked-worktree Python/git): see `docs/agents/architecture.md`.
 
 ## Layout
 
@@ -23,4 +23,4 @@ Non-obvious cross-cutting couplings (MCP direct handler calls, domain import bou
 ## Verification
 
 - Tests live in `scripts/test_*.py` and `scripts/test_*.mjs` (e2e in `scripts/selftest.py`) and run under `.venv/bin/python`.
-- Run `scripts/check.sh` for lint, JS syntax, and unit suites (`scripts/check.sh --lint-only` for fast lint + syntax).
+- Run `scripts/check.sh` for lint, JS syntax, and unit suites (`--lint-only` for fast lint + syntax; `--only <test-file>` for targeted `.py`/`.mjs` runs in primary or linked worktrees).

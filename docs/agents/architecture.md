@@ -25,7 +25,7 @@ All `app/*.py` and `app/sources/*.py` modules (auto-discovered by `scripts/test_
 
 ## Offline direct-call tests bypass FastAPI exception handlers
 
-Older offline suites (`scripts/test_admin.py`, `scripts/test_ai.py`, `scripts/test_collections.py`, `scripts/test_libgen.py`, `scripts/test_phase3.py`, `scripts/test_tokens.py`, `scripts/test_zlibrary.py`) call FastAPI route functions directly in Python without `TestClient`, so they bypass `@app.exception_handler(errors.DomainError)`. Migrating a route to raise `app.errors.*` requires updating direct-call `assertRaises(HTTPException)` assertions in those suites (while `TestClient` suites pass automatically).
+Any `scripts/test_*.py` calling FastAPI route functions directly in Python without `TestClient` bypasses `@app.exception_handler(errors.DomainError)`. When migrating a route to raise `app.errors.*`, grep `scripts/test_*.py` for direct calls to that handler and update `assertRaises(HTTPException)` assertions to the corresponding `errors.*` exception (`TestClient` suites pass automatically).
 
 ## Dynamic asset delivery & SW shell
 
@@ -39,6 +39,7 @@ Older offline suites (`scripts/test_admin.py`, `scripts/test_ai.py`, `scripts/te
 
 ## Sandboxed git and searches in linked worktrees
 
+- For targeted single-test runs in linked worktrees (which lack their own `.venv`), use `bash scripts/check.sh --only <test-file>` (resolves the shared `.venv`).
 - Repo `.git/config` already carries author identity. Prefix git commands with `GIT_CONFIG_GLOBAL=/dev/null` to avoid sandbox errors reading `~/.gitconfig`.
 - Git write operations in linked worktrees (`worktree add/remove`, `commit`, `merge`, `branch`) lock files under `<main-repo>/.git/worktrees/` and `.git/refs/`; keep them isolated from build/test chains since they require `BypassSandbox: true`.
 - Prefer `/usr/bin/grep -rn` over `rg` inside the sandbox.

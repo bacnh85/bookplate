@@ -11,7 +11,6 @@
 Run: .venv/bin/python scripts/test_notebook.py
 """
 import asyncio
-import io
 import json
 import os
 import pathlib
@@ -33,9 +32,8 @@ os.environ["BOOKPLATE_ADMIN_PASS"] = "bootpass1"
 
 from fastapi.testclient import TestClient  # noqa: E402
 
-from app import ai, ingestion, main, mcp_server, services, settings  # noqa: E402
+from app import ai, errors, ingestion, main, mcp_server, notebook as nb, services, settings  # noqa: E402
 from app.auth import hash_password, make_token  # noqa: E402
-from app.routers import notebook as nb  # noqa: E402
 
 
 def mk_user(username, role="user"):
@@ -547,6 +545,10 @@ The impediment to action advances action.
         with patch.object(mcp_server, "_tool_user", return_value={"id": self.u1, "username": "alice", "role": "user"}):
             saved = asyncio.run(mcp_server.save_vocab(word="heuristic", definition="practical shortcut", tags="thinking"))
             self.assertEqual(saved["item"]["word"], "heuristic")
+            with self.assertRaises(errors.ValidationError):
+                asyncio.run(mcp_server.save_vocab(word="x" * 201))
+            with self.assertRaises(errors.ValidationError):
+                asyncio.run(mcp_server.save_vocab(word="verbiage", tags="t" * 501))
             vlist = asyncio.run(mcp_server.list_vocab(query="heuristic"))
             self.assertEqual(vlist["total"], 1)
             tags = asyncio.run(mcp_server.list_notebook_tags())
@@ -666,8 +668,8 @@ The impediment to action advances action.
         r_plain = self.client.post("/api/vocab", json={"word": "cafe", "definition": "ASCII"}, headers=self.h1)
         self.assertFalse(r_plain.json()["merged"])
         # Indic / Thai combining marks preserved
-        self.assertTrue(nb._norm_word("नमस्ते").endswith("े"))
-        self.assertTrue(nb._norm_word("สวัสดี").endswith("ี"))
+        self.assertTrue(nb.norm_word("नमस्ते").endswith("े"))
+        self.assertTrue(nb.norm_word("สวัสดี").endswith("ี"))
 
     def test_export_safety_filters_and_over_500_items(self):
         # Formula injection in CSV + leading '#' in Anki TSV + state/favorited filtering
@@ -694,7 +696,7 @@ The impediment to action advances action.
     def test_sm2_overflow_cap_and_bookmark_reject(self):
         ef, interval, reps, lapses = 2.5, 1.0, 0, 0
         for _ in range(25):
-            ef, interval, reps, lapses, state = nb._apply_sm2(ef, interval, reps, lapses, "easy")
+            ef, interval, reps, lapses, state = nb.apply_sm2(ef, interval, reps, lapses, "easy")
             self.assertLessEqual(interval, 3650.0)
             self.assertEqual(state, "review")
         # hard / good / snooze / keep + bookmark reject
@@ -727,7 +729,7 @@ El Quijote (Cervantes)
 - Tu marcador en la página 5 | Añadido el lunes
 ==========
 """
-        parsed = nb._parse_kindle_clippings(clippings)
+        parsed = nb.parse_kindle_clippings(clippings)
         self.assertEqual(len(parsed), 2)
         self.assertEqual(parsed[0]["note"], "Remember this!")
         self.assertEqual(parsed[1]["kind"], "bookmark")
@@ -821,6 +823,67 @@ El Quijote (Cervantes)
             settings.set("ai.enabled", "0")
             settings.set("ai.api_key", "")
         self.assertTrue(any(ev.get("done") and "streamed insight" in ev.get("reply", "") for ev in events))
+
+    def test_imports_use_shared_shelf_matcher_isbn10_and_inverted_author(self):
+        # Shelf has ISBN-13 for Atomic Habits (self.b1: 9780735211292) and "Frank Herbert" for Dune
+        b_dune = mk_book("Dune", "Frank Herbert", self.u1, f"sha-{self.u1}-dune-inv")
+        b_amb1 = mk_book("The Awakening", "Kate Chopin", self.u1, f"sha-{self.u1}-amb1")
+        mk_book("The Awakening", "Nora Roberts", self.u1, f"sha-{self.u1}-amb2")
+
+        # Kobo import carries ISBN-10 (0735211299) with a different edition title -> matches self.b1 via ISBN-13/10
+        kobo_path = _TMP / "KoboIsbn10.sqlite"
+        con = sqlite3.connect(kobo_path)
+        con.executescript("""
+            CREATE TABLE content(ContentID TEXT, Title TEXT, Attribution TEXT, ISBN TEXT);
+            CREATE TABLE Bookmark(VolumeID TEXT, Text TEXT, Annotation TEXT, StartContainerPath TEXT, Hidden TEXT);
+            INSERT INTO content VALUES('v-isbn10', 'Atomic Habits: Tiny Changes', 'James Clear', '0735211299');
+            INSERT INTO Bookmark VALUES('v-isbn10', 'ISBN-10 matched highlight', '', 'ch1#1', 'false');
+        """)
+        con.commit()
+        con.close()
+        r_kobo = self.client.post(
+            "/api/notebook/import/kobo",
+            files={"file": ("KoboReader.sqlite", kobo_path.read_bytes(), "application/x-sqlite3")},
+            data={"dry_run": "true"},
+            headers=self.h1,
+        )
+        self.assertEqual(r_kobo.status_code, 200)
+        self.assertEqual([m["book_id"] for m in r_kobo.json()["matched_books"]], [self.b1])
+
+        # Kindle import: inverted author links to Dune; ambiguous title w/o author stays unmatched;
+        # matching author resolves ambiguity; mismatched author on unique title stays unmatched
+        clippings = """Dune (Herbert, Frank)
+- Your Highlight on Location 10-12 | Added on Monday, January 1, 2024 10:00:00 AM
+
+Fear is the mind-killer.
+==========
+The Awakening ()
+- Your Highlight on Location 20-22 | Added on Monday, January 1, 2024 10:05:00 AM
+
+Ambiguous without author.
+==========
+The Awakening (Chopin, Kate)
+- Your Highlight on Location 30-32 | Added on Monday, January 1, 2024 10:06:00 AM
+
+Resolved by inverted author.
+==========
+Dune (Someone Else)
+- Your Highlight on Location 40-42 | Added on Monday, January 1, 2024 10:07:00 AM
+
+Wrong author should not link.
+==========
+"""
+        r_kindle = self.client.post(
+            "/api/notebook/import/kindle",
+            files={"file": ("My Clippings.txt", clippings.encode("utf-8"), "text/plain")},
+            data={"dry_run": "true"},
+            headers=self.h1,
+        )
+        self.assertEqual(r_kindle.status_code, 200)
+        dj = r_kindle.json()
+        matched_ids = {m["book_id"]: m["count"] for m in dj["matched_books"]}
+        self.assertEqual(matched_ids, {b_dune: 1, b_amb1: 1})
+        self.assertEqual(len(dj["unmatched_books"]), 2)
 
     def test_db_init_rebuilds_missing_fts_table(self):
         with db.conn() as con:

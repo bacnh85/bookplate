@@ -16,7 +16,7 @@ import httpx
 from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 from pydantic import BaseModel, Field, field_validator
 
-from .. import db, library, reading_activity, services
+from .. import db, library, reading_activity, services, shelf_matcher
 from ..auth import UserDep
 
 router = APIRouter(prefix="/api")
@@ -166,59 +166,7 @@ def delete_wishlist_item(item_id: int, user=UserDep):
 
 # ---------- Importers (Goodreads / StoryGraph / Calibre) ----------
 
-def _clean_isbn(raw: str | None) -> str:
-    if not raw:
-        return ""
-    cleaned = re.sub(r"[^0-9Xx]", "", str(raw)).upper()
-    return cleaned if len(cleaned) in (10, 13) else ""
-
-
-def _isbn13_to_10(isbn13: str) -> str | None:
-    if len(isbn13) != 13 or not isbn13.startswith("978") or not isbn13[:12].isdigit():
-        return None
-    core = isbn13[3:12]
-    total = sum((10 - i) * int(ch) for i, ch in enumerate(core))
-    rem = (11 - (total % 11)) % 11
-    chk = "X" if rem == 10 else str(rem)
-    return core + chk
-
-
-def _isbn_keys(raw: str | None) -> list[str]:
-    c = _clean_isbn(raw)
-    if not c:
-        return []
-    keys = [c]
-    if len(c) == 13:
-        c10 = _isbn13_to_10(c)
-        if c10:
-            keys.append(c10)
-    return keys
-
-
-def _norm_author_variants(authors: str) -> list[str]:
-    """Return normalized primary-author forms (handles 'First Last' and 'Last, First')."""
-    raw = (authors or "").strip()
-    if not raw:
-        return []
-    parts = [p.strip() for p in re.split(r"[;,&]", raw) if p.strip()]
-    variants: list[str] = []
-    if parts:
-        first = re.sub(r"[^a-z0-9]+", " ", parts[0].lower()).strip()
-        if first:
-            variants.append(first)
-            words = sorted(first.split())
-            if words:
-                variants.append(" ".join(words))
-    # Handle "Last, First" stored as a single author in Goodreads/Calibre
-    if len(parts) == 2:
-        combined = re.sub(r"[^a-z0-9]+", " ", f"{parts[1]} {parts[0]}".lower()).strip()
-        if combined and combined not in variants:
-            variants.append(combined)
-            variants.append(" ".join(sorted(combined.split())))
-    return list(dict.fromkeys(variants))
-
-
-def _load_shelf_index(con: sqlite3.Connection, user_id: int) -> tuple[dict[str, dict], dict[tuple[str, str], dict], dict[str, dict]]:
+def _load_visible_shelf_index(con: sqlite3.Connection, user_id: int) -> shelf_matcher.ShelfIndex:
     rows = con.execute(
         f"""SELECT b.id, b.title, b.norm_title, b.authors, b.isbn, b.series, b.series_index,
                   b.description, b.locked_fields, b.added_by
@@ -227,44 +175,7 @@ def _load_shelf_index(con: sqlite3.Connection, user_id: int) -> tuple[dict[str, 
            ORDER BY b.id ASC""",
         (user_id, user_id, user_id),
     ).fetchall()
-    by_isbn: dict[str, dict] = {}
-    by_ta: dict[tuple[str, str], dict] = {}
-    by_title_only: dict[str, list[dict]] = {}
-    for r in rows:
-        b = dict(r)
-        for k in _isbn_keys(b.get("isbn")):
-            by_isbn.setdefault(k, b)
-        nt = services.norm_title(b.get("title") or "")
-        if nt:
-            by_title_only.setdefault(nt, []).append(b)
-            for av in _norm_author_variants(b.get("authors") or ""):
-                by_ta.setdefault((nt, av), b)
-    unique_titles = {nt: lst[0] for nt, lst in by_title_only.items() if len(lst) == 1}
-    return by_isbn, by_ta, unique_titles
-
-
-def _match_book(
-    by_isbn: dict[str, dict],
-    by_ta: dict[tuple[str, str], dict],
-    unique_titles: dict[str, dict],
-    *,
-    isbns: list[str],
-    title: str,
-    authors: str,
-) -> dict | None:
-    for raw_isbn in isbns:
-        for k in _isbn_keys(raw_isbn):
-            if k in by_isbn:
-                return by_isbn[k]
-    nt = services.norm_title(title)
-    if not nt:
-        return None
-    for av in _norm_author_variants(authors):
-        if (nt, av) in by_ta:
-            return by_ta[(nt, av)]
-    if not authors.strip() and nt in unique_titles:
-        return unique_titles[nt]
-    return None
+    return shelf_matcher.build_shelf_index(dict(r) for r in rows)
 
 
 def _load_wishlist_keys(con: sqlite3.Connection, user_id: int) -> tuple[set[str], set[tuple[str, str]]]:
@@ -272,10 +183,10 @@ def _load_wishlist_keys(con: sqlite3.Connection, user_id: int) -> tuple[set[str]
     isbns: set[str] = set()
     tas: set[tuple[str, str]] = set()
     for r in rows:
-        for k in _isbn_keys(r["isbn"]):
+        for k in shelf_matcher.isbn_keys(r["isbn"]):
             isbns.add(k)
         nt = services.norm_title(r["title"] or "")
-        avs = _norm_author_variants(r["authors"] or "")
+        avs = shelf_matcher.norm_author_variants(r["authors"] or "")
         tas.add((nt, avs[0] if avs else ""))
     return isbns, tas
 
@@ -297,11 +208,11 @@ def _add_wishlist_if_new(
     clean_t = title.strip()
     if not clean_t:
         return False
-    iks = _isbn_keys(isbn)
+    iks = shelf_matcher.isbn_keys(isbn)
     if any(k in wl_isbns for k in iks):
         return False
     nt = services.norm_title(clean_t)
-    avs = _norm_author_variants(authors)
+    avs = shelf_matcher.norm_author_variants(authors)
     ta_key = (nt, avs[0] if avs else "")
     if ta_key in wl_tas:
         return False
@@ -436,7 +347,7 @@ async def import_goodreads_or_storygraph(
     }
 
     with db.conn() as con:
-        by_isbn, by_ta, unique_titles = _load_shelf_index(con, user["id"])
+        shelf_index = _load_visible_shelf_index(con, user["id"])
         wl_isbns, wl_tas = _load_wishlist_keys(con, user["id"])
 
         for raw_row in rows:
@@ -480,10 +391,8 @@ async def import_goodreads_or_storygraph(
                 tags = services.normalize_tags(row.get("Tags", ""))
                 reread_count = 0
 
-            book = _match_book(
-                by_isbn,
-                by_ta,
-                unique_titles,
+            book = shelf_matcher.match_book(
+                shelf_index,
                 isbns=isbns,
                 title=title,
                 authors=authors,
@@ -504,7 +413,7 @@ async def import_goodreads_or_storygraph(
                 ):
                     updated += 1
             elif add_unmatched_to_wishlist:
-                best_isbn = next((k for x in isbns for k in _isbn_keys(x)), "")
+                best_isbn = next((k for x in isbns for k in shelf_matcher.isbn_keys(x)), "")
                 if _add_wishlist_if_new(
                     con,
                     user["id"],
@@ -681,17 +590,15 @@ async def import_calibre_db(
     skipped = 0
 
     with db.conn() as con:
-        by_isbn, by_ta, unique_titles = _load_shelf_index(con, user["id"])
+        shelf_index = _load_visible_shelf_index(con, user["id"])
         wl_isbns, wl_tas = _load_wishlist_keys(con, user["id"])
 
         for cb in cal_books:
             if not cb["title"]:
                 continue
             total_books += 1
-            book = _match_book(
-                by_isbn,
-                by_ta,
-                unique_titles,
+            book = shelf_matcher.match_book(
+                shelf_index,
                 isbns=cb["isbns"],
                 title=cb["title"],
                 authors=cb["authors"],
@@ -720,7 +627,7 @@ async def import_calibre_db(
                         and (updates.get("series") or (book.get("series") or "").strip())
                     ):
                         updates["series_index"] = cb["series_index"]
-                    best_isbn = next((k for x in cb["isbns"] for k in _isbn_keys(x)), "")
+                    best_isbn = next((k for x in cb["isbns"] for k in shelf_matcher.isbn_keys(x)), "")
                     if best_isbn and "isbn" not in locked and not (book.get("isbn") or "").strip():
                         updates["isbn"] = best_isbn
                     if updates:
@@ -730,7 +637,7 @@ async def import_calibre_db(
                 if meta_changed or book_changed:
                     updated += 1
             elif add_unmatched_to_wishlist:
-                best_isbn = next((k for x in cb["isbns"] for k in _isbn_keys(x)), "")
+                best_isbn = next((k for x in cb["isbns"] for k in shelf_matcher.isbn_keys(x)), "")
                 if _add_wishlist_if_new(
                     con,
                     user["id"],
@@ -855,7 +762,7 @@ async def scrobble_to_hardcover(user_id: int, book: dict, meta: dict) -> bool:
         if status_id is None and rating is None:
             return False
 
-        isbn = _clean_isbn(book.get("isbn"))
+        isbn = shelf_matcher.clean_isbn(book.get("isbn"))
         query_str = isbn or f"{book.get('title') or ''} {book.get('authors') or ''}".strip()
         if not query_str:
             return False
