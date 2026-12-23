@@ -58,7 +58,6 @@ assert.equal(links[0].rel, "noopener noreferrer");
 // 2. Phase 4 UI & workflow assertions
 const indexHtml = read("web/index.html");
 const appJs = read("web/app.js");
-const swJs = read("web/sw.js");
 const dockerfile = read("Dockerfile");
 const workflow = read(".github/workflows/docker.yml");
 
@@ -70,16 +69,11 @@ for (const id of [
   assert.ok(indexHtml.includes(`id="${id}"`), `index.html missing #${id}`);
 }
 
-assert.ok(/from "\/js\/utils\.js\?v=\d+"/.test(appJs) && /from "\/js\/markdown\.js\?v=\d+"/.test(appJs),
+assert.ok(appJs.includes('from "/js/utils.js"') && appJs.includes('from "/js/markdown.js"'),
   "app.js imports extracted ES modules");
 assert.ok(appJs.includes("/api/goals") && appJs.includes("/api/trash") && appJs.includes("/api/admin/gc") && appJs.includes("/api/admin/audit"),
   "app.js wires goals, trash, GC, and audit endpoints");
 assert.ok(appJs.includes("?trash=1") && appJs.includes("Move to Trash"), "book menu includes soft-delete to Trash");
-
-assert.ok(/const VERSION = "bookplate-v(?:8|9|\d{2,})";/.test(swJs) && swJs.includes('"/js/utils.js"') && swJs.includes('"/js/markdown.js"'),
-  "sw.js precaches extracted JS modules on >=v8");
-assert.ok(swJs.includes("koreader") && swJs.includes("health") && swJs.includes("trash"),
-  "sw.js excludes health, koreader, and trash endpoints from API cache");
 
 assert.ok(dockerfile.includes("/api/health"), "Dockerfile HEALTHCHECK uses /api/health");
 assert.ok(workflow.includes("unit-tests:") && workflow.includes("needs: [unit-tests, test]"),

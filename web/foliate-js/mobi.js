@@ -1,4 +1,4 @@
-import { sanitizeDocument } from './sanitize.js?v=4'
+import { sanitizeDocument } from './sanitize.js'
 
 const unescapeHTML = str => {
     if (!str) return ''

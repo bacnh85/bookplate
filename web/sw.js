@@ -1,15 +1,15 @@
 /* Bookplate service worker — offline shell + offline reading.
    Static shell: cache-first with background revalidate.
-   Library JSON: network-first, cache fallback (offline shows cached shelf).
-   Book files: cached whole on first full-body fetch; Range requests are
-   answered by slicing the cached body (206 + Content-Range synthesized).
-   Never cached: anything but GET, auth/admin/store endpoints, /api/me. */
-const VERSION = "bookplate-v22";
+   Offline-safe API reads (explicit allowlist only):
+   - Shelf list, book detail, cover, annotations, collections, custom fonts:
+     network-first, cache fallback (offline shows cached shelf/reader data).
+   - Book files: cached whole on first full-body fetch; Range requests are
+     answered by slicing the cached body (206 + Content-Range synthesized).
+   Fail closed: anything but GET and any non-allowlisted /api/ or server route
+   bypasses the service worker completely. */
+const VERSION = "bookplate-dev";
 const SHELL = [
   "/", "/index.html", "/reader.html", "/app.css", "/app.js", "/reader.js",
-  "/js/utils.js", "/js/markdown.js", "/js/notebook.js",
-  "/js/client_transport.js", "/js/download_queue.js", "/js/book_store.js",
-  "/js/ai_assistant.js",
   "/manifest.webmanifest", "/fonts/Literata-VF.woff2",
   "/fonts/Literata-Italic-VF.woff2", "/icons/icon-192.png", "/icons/icon-512.png",
 ];
@@ -27,7 +27,47 @@ self.addEventListener("activate", (e) => {
       .then(() => self.clients.claim()));
 });
 
-const isBookFile = (url) => /^\/api\/books\/\d+\/file/.test(url.pathname);
+const BOOK_FILE_RE = /^\/api\/books\/\d+\/file$/;
+const isBookFile = (url) => BOOK_FILE_RE.test(url.pathname);
+
+const OFFLINE_CACHEABLE_API_PATTERNS = [
+  /^\/api\/books$/,
+  /^\/api\/books\/\d+$/,
+  /^\/api\/books\/\d+\/cover$/,
+  BOOK_FILE_RE,
+  /^\/api\/books\/\d+\/annotations$/,
+  /^\/api\/collections$/,
+];
+
+function isAllowedFontPath(pathname) {
+  if (pathname === "/api/fonts") return true;
+  if (!pathname.startsWith("/api/fonts/")) return false;
+  const rawName = pathname.slice("/api/fonts/".length);
+  if (!rawName || rawName.includes("/")) return false;
+  let name;
+  try {
+    name = decodeURIComponent(rawName);
+  } catch {
+    return false;
+  }
+  if (!name || name.includes("/") || name.includes("\\") || name.includes("..") || name.startsWith(".")) {
+    return false;
+  }
+  return /\.(?:woff2|ttf|otf)$/i.test(name);
+}
+
+function isOfflineCacheableApi(urlOrPath) {
+  let pathname;
+  try {
+    pathname = new URL(urlOrPath, "http://local").pathname;
+  } catch {
+    return false;
+  }
+  return (
+    isAllowedFontPath(pathname) ||
+    OFFLINE_CACHEABLE_API_PATTERNS.some((re) => re.test(pathname))
+  );
+}
 
 async function respondWithRange(request, url) {
   const cache = await caches.open(API_CACHE);
@@ -61,9 +101,21 @@ self.addEventListener("fetch", (e) => {
   const path = url.pathname;
 
   if (e.request.method !== "GET") return;
-  // never touch auth/admin/store/koreader/kobo/health/trash or sensitive user endpoints
-  if (path.startsWith("/kobo/") || path.startsWith("/s/")) return;
-  if (/^\/api\/(auth|admin|zlib|sources|me|tokens|mcp|kindle|kobo|integrations|oidc|ai|downloads|health|koreader|trash|translate|tts|public-links|notebook|vocab|review|annotations\/export\.(?:md|json))/.test(path) || path === "/mcp") return;
+  // bypass non-static server endpoints
+  if (
+    path.startsWith("/kobo/") ||
+    path.startsWith("/s/") ||
+    path === "/mcp" ||
+    path === "/opds" ||
+    path.startsWith("/opds/") ||
+    path === "/docs" ||
+    path.startsWith("/docs/") ||
+    path === "/redoc" ||
+    path === "/openapi.json"
+  ) return;
+
+  // fail closed: only explicitly allowlisted offline-safe GET /api/ endpoints are cached
+  if (path.startsWith("/api/") && !isOfflineCacheableApi(url)) return;
 
   // book files: serve Range requests from the cache; cache whole bodies
   if (isBookFile(url)) {

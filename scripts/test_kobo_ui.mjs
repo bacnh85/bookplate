@@ -36,9 +36,8 @@ assert.ok(docsHtml.includes('<section data-doc="kobo"'), "web/docs.html missing 
 assert.ok(docsHtml.includes("Kobo eReader.conf"), "web/docs.html missing Kobo eReader.conf instructions");
 assert.ok(docsHtml.includes("api_endpoint="), "web/docs.html missing api_endpoint= instructions");
 
-// 3. Service worker excludes /kobo/ and /api/kobo
+// 3. Service worker excludes /kobo/
 assert.ok(swJs.includes('path.startsWith("/kobo/")'), "web/sw.js must bypass /kobo/ paths");
-assert.ok(swJs.includes("|kobo|") || /api\\\/.*kobo/.test(swJs), "web/sw.js must include kobo in never-cached /api/ regex");
 
 // 4. API & UI wiring in web/app.js
 for (const needle of [

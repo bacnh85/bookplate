@@ -10,7 +10,6 @@ const readerHtml = fs.readFileSync(path.join(WEB, "reader.html"), "utf8");
 const readerJs = fs.readFileSync(path.join(WEB, "reader.js"), "utf8");
 const appJs = fs.readFileSync(path.join(WEB, "app.js"), "utf8");
 const nbJs = fs.readFileSync(path.join(WEB, "js/notebook.js"), "utf8");
-const swJs = fs.readFileSync(path.join(WEB, "sw.js"), "utf8");
 
 // 1. Sidebar, Home Daily Review card, Notebook tabs & dialogs in index.html
 for (const id of [
@@ -35,7 +34,7 @@ assert.ok(readerJs.includes("/api/vocab"), "reader.js must POST to /api/vocab");
 assert.ok(readerJs.includes('$("#note-tags")'), "reader.js must wire #note-tags");
 
 // 3. app.js routing & integration
-assert.match(appJs, /import \{ initNotebook \} from "\/js\/notebook\.js\?v=\d+"/);
+assert.ok(appJs.includes('import { initNotebook } from "/js/notebook.js";'));
 assert.match(appJs, /initNotebook\(\{[\s\S]*?\bconfirmDialog\b[\s\S]*?\}\)/, "app.js must pass confirmDialog into initNotebook");
 assert.ok(appJs.includes('notebook: "#notebook-view"'));
 assert.ok(appJs.includes("encodeURIComponent(cfi)"));
@@ -56,10 +55,6 @@ for (const ep of [
 ]) {
   assert.ok(nbJs.includes(ep), `notebook.js missing endpoint ${ep}`);
 }
-
-// 5. Service worker caches shell module and bypasses notebook/vocab/review APIs
-assert.ok(swJs.includes('"/js/notebook.js"'), "sw.js SHELL must include /js/notebook.js");
-assert.ok(swJs.includes("notebook|vocab|review"), "sw.js must exclude notebook/vocab/review from API cache");
 
 import { parsePdfCfi } from "../web/js/utils.js";
 

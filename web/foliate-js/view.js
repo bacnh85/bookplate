@@ -81,7 +81,7 @@ export const makeBook = async file => {
     let book
     if (file.isDirectory) {
         const loader = await makeDirectoryLoader(file)
-        const { EPUB } = await import('./epub.js?v=5')
+        const { EPUB } = await import('./epub.js')
         book = await new EPUB(loader).init()
     }
     else if (!file.size) throw new NotFoundError('File not found')
@@ -92,29 +92,29 @@ export const makeBook = async file => {
             book = makeComicBook(loader, file)
         }
         else if (isFBZ(file)) {
-            const { makeFB2 } = await import('./fb2.js?v=5')
+            const { makeFB2 } = await import('./fb2.js')
             const { entries } = loader
             const entry = entries.find(entry => entry.filename.endsWith('.fb2'))
             const blob = await loader.loadBlob((entry ?? entries[0]).filename)
             book = await makeFB2(blob)
         }
         else {
-            const { EPUB } = await import('./epub.js?v=5')
+            const { EPUB } = await import('./epub.js')
             book = await new EPUB(loader).init()
         }
     }
     else if (await isPDF(file)) {
-        const { makePDF } = await import('./pdf.js?v=2')
+        const { makePDF } = await import('./pdf.js')
         book = await makePDF(file)
     }
     else {
-        const { isMOBI, MOBI } = await import('./mobi.js?v=5')
+        const { isMOBI, MOBI } = await import('./mobi.js')
         if (await isMOBI(file)) {
             const fflate = await import('./vendor/fflate.js')
             book = await new MOBI({ unzlib: fflate.unzlibSync }).open(file)
         }
         else if (isFB2(file)) {
-            const { makeFB2 } = await import('./fb2.js?v=5')
+            const { makeFB2 } = await import('./fb2.js')
             book = await makeFB2(file)
         }
     }
@@ -252,10 +252,10 @@ export class View extends HTMLElement {
 
         this.isFixedLayout = this.book.rendition?.layout === 'pre-paginated'
         if (this.isFixedLayout) {
-            await import('./fixed-layout.js?v=5')
+            await import('./fixed-layout.js')
             this.renderer = document.createElement('foliate-fxl')
         } else {
-            await import('./paginator.js?v=4')
+            await import('./paginator.js')
             this.renderer = document.createElement('foliate-paginator')
         }
         this.renderer.setAttribute('exportparts', 'head,foot,filter')

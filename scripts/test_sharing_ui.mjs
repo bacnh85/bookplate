@@ -58,9 +58,8 @@ assert.match(readerJs, /#note-shared/, 'reader.js must wire #note-shared')
 assert.match(readerJs, /#anno-include-shared/, 'reader.js must wire #anno-include-shared')
 assert.match(readerJs, /anno-author/, 'reader.js must render author badge for shared annotations')
 
-// 5. sw.js excludes /s/ and public-links
+// 5. sw.js excludes /s/
 assert.match(swJs, /path\.startsWith\("\/s\/"\)/, 'sw.js must skip caching /s/ routes')
-assert.match(swJs, /public-links/, 'sw.js must skip caching /api/public-links')
 
 // 6. app.css styles present
 for (const cls of ['.col-shared-pill', '.share-tabs', '.pl-url-row', '.note-share-row', '.anno-club-toggle', '.anno-author']) {

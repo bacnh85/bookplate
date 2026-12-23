@@ -10,8 +10,6 @@ const readerJs = read("web/reader.js");
 const appJs = read("web/app.js");
 const swJs = read("web/sw.js");
 const appCss = read("web/app.css");
-const indexHtml = read("web/index.html");
-const readerHtml = read("web/reader.html");
 
 // 1. Reader TTS, safe insets, popovers, search labels, TOC sync, localStorage guards
 assert.ok(readerJs.includes("tts = view.tts;"), "ttsReinit must bind tts = view.tts");
@@ -40,13 +38,10 @@ assert.ok(appJs.includes('dlg.returnValue = ""'), "dialogs must reset returnValu
 assert.ok(!/[^.\w]localStorage\.(get|set)Item/.test(appJs.replace(/try\s*\{[^}]*localStorage[^}]*\}\s*catch/g, "")),
   "all localStorage get/set calls in app.js must be guarded");
 
-// 3. CSS & Service Worker & asset stamps
+// 3. CSS & Service Worker
 assert.ok(appCss.includes(".series-group .strip .tile { flex: 0 0 136px; }"), "series strip tiles need fixed width");
-assert.ok(/const VERSION = "bookplate-v(?:5|6|7|8|9|\d{2,})";/.test(swJs), "sw cache version must be bumped past v4");
 assert.ok(swJs.includes("catch {\n      const anyVersion = await caches.match(e.request, { ignoreSearch: true });"),
   "ignoreSearch fallback must only run in offline catch");
-assert.ok(/\/app\.css\?v=\d+/.test(indexHtml) && /\/app\.js\?v=\d+/.test(indexHtml), "index.html stamps present");
-assert.ok(/\/app\.css\?v=\d+/.test(readerHtml) && /\/reader\.js\?v=\d+/.test(readerHtml), "reader.html stamps present");
 
 // 4. Find next in series
 assert.equal(nextSeriesNumber([]), null);

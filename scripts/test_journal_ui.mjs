@@ -8,7 +8,6 @@ const read = (rel) => fs.readFileSync(path.join(ROOT, rel), "utf8");
 const indexHtml = read("web/index.html");
 const appJs = read("web/app.js");
 const appCss = read("web/app.css");
-const swJs = read("web/sw.js");
 
 // 1. All new Feature 4 DOM IDs must exist in web/index.html
 const requiredIds = [
@@ -66,8 +65,6 @@ for (const id of requiredIds) {
 }
 
 assert.ok(indexHtml.includes('data-tab="import"'), 'web/index.html missing data-tab="import"');
-assert.ok(/\/app\.css\?v=(2[1-9]|[3-9]\d)/.test(indexHtml), "web/index.html must reference /app.css?v>=21");
-assert.ok(/\/app\.js\?v=(4[1-9]|[5-9]\d)/.test(indexHtml), "web/index.html must reference /app.js?v>=41");
 
 // 2. API & UI wiring in web/app.js
 for (const needle of [
@@ -90,11 +87,10 @@ for (const needle of [
   assert.ok(appJs.includes(needle), `web/app.js missing expected Feature 4 wiring: ${needle}`);
 }
 
-// 3. CSS classes & SW bypass
+// 3. CSS classes
 for (const cls of [".star-slot", ".tile-formats", ".wl-card", ".import-card", ".sd-reread-row"]) {
   assert.ok(appCss.includes(cls), `web/app.css missing ${cls}`);
 }
-assert.ok(swJs.includes("|integrations|") || swJs.includes("integrations"), "web/sw.js must bypass /api/integrations");
 
 // 4. Hygiene checks
 assert.ok(!/\son[a-z]+\s*=/i.test(indexHtml), "index.html must not contain inline event handlers");

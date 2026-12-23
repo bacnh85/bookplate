@@ -9,7 +9,7 @@ import {
   buildPdfSearchRegex,
   getPdfTextOffset,
   wrapPdfTextSpan,
-} from "/js/utils.js?v=2";
+} from "/js/utils.js";
 const $ = (s) => document.querySelector(s);
 let Overlayer = null;  // drawn types for annotations — set when foliate loads (openFoliate)
 const urlParams = new URLSearchParams(location.search);
@@ -1476,10 +1476,8 @@ seek.addEventListener("input", () => {
 });
 
 async function openFoliate(file) {
-  // ?v=3 defeats any stale-cached foliate (Cloudflare pins static JS for 1y if
-  // Browser Cache TTL misconfigures to override the origin's no-cache)
-  await import("/foliate-js/view.js?v=6");  // side-effect: defines <foliate-view>
-  ({ Overlayer } = await import("/foliate-js/overlayer.js?v=4"));
+  await import("/foliate-js/view.js");  // side-effect: defines <foliate-view>
+  ({ Overlayer } = await import("/foliate-js/overlayer.js"));
   view = document.createElement("foliate-view");
   $("#viewer").prepend(view);
   await view.open(file);

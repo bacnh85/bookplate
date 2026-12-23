@@ -15,7 +15,6 @@ const readerHtml = read("web/reader.html");
 const readerJs = read("web/reader.js");
 const indexHtml = read("web/index.html");
 const appJs = read("web/app.js");
-const swJs = read("web/sw.js");
 
 // 1. Reader HTML IDs
 for (const id of [
@@ -42,7 +41,6 @@ for (const id of [
 ]) {
   assert.ok(readerHtml.includes(`id="${id}"`), `web/reader.html missing #${id}`);
 }
-assert.ok(/\/reader\.js\?v=(2[6-9]|[3-9]\d)/.test(readerHtml), "web/reader.html must reference /reader.js?v>=26");
 
 // 2. Reader JS wiring
 for (const needle of [
@@ -76,8 +74,6 @@ for (const id of [
   assert.ok(indexHtml.includes(`id="${id}"`), `web/index.html missing #${id}`);
 }
 assert.ok(indexHtml.includes('data-clear="tts.api_key"'), 'web/index.html missing data-clear="tts.api_key"');
-assert.ok(/\/app\.css\?v=(2[2-9]|[3-9]\d)/.test(indexHtml), "web/index.html must reference /app.css?v>=22");
-assert.ok(/\/app\.js\?v=(4[2-9]|[5-9]\d)/.test(indexHtml), "web/index.html must reference /app.js?v>=42");
 
 for (const needle of [
   '"tts.api_key"',
@@ -92,15 +88,9 @@ for (const needle of [
   assert.ok(appJs.includes(needle), `web/app.js missing wiring: ${needle}`);
 }
 
-// 4. Service worker excludes new uncacheable endpoints
-for (const needle of ["translate", "tts", "export\\.(?:md|json)"]) {
-  assert.ok(swJs.includes(needle), `web/sw.js missing API cache exclusion: ${needle}`);
-}
-
-// 5. PDF text search and highlight hooks + JS unit execution tests
+// 4. PDF text search and highlight hooks + JS unit execution tests
 const pdfJs = read("web/foliate-js/pdf.js");
 const fxlJs = read("web/foliate-js/fixed-layout.js");
-const viewJs = read("web/foliate-js/view.js");
 for (const needle of [
   "pdf-text-rendered",
   "book.getPageText",
@@ -118,8 +108,6 @@ for (const needle of [
 ]) {
   assert.ok(fxlJs.includes(needle), `web/foliate-js/fixed-layout.js missing ${needle}`);
 }
-assert.ok(viewJs.includes("./pdf.js?v="), "view.js must cache-bust pdf.js");
-assert.ok(viewJs.includes("./fixed-layout.js?v="), "view.js must cache-bust fixed-layout.js");
 for (const needle of [
   "parsePdfCfi",
   "getPdfTextOffset",

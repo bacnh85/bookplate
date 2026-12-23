@@ -1,4 +1,4 @@
-import { sanitizeDocument } from './sanitize.js?v=4'
+import { sanitizeDocument } from './sanitize.js'
 
 const normalizeWhitespace = str => str ? str
     .replace(/[\t\n\f\r ]+/g, ' ')

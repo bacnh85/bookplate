@@ -1,5 +1,5 @@
 import * as CFI from './epubcfi.js'
-import { sanitizeDocument } from './sanitize.js?v=4'
+import { sanitizeDocument } from './sanitize.js'
 
 const NS = {
     CONTAINER: 'urn:oasis:names:tc:opendocument:xmlns:container',

@@ -21,10 +21,10 @@ from xml.etree import ElementTree as ET
 
 from fastapi import BackgroundTasks, Body, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
-from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 
 from . import ai, broadcast, db, epub_tools, ingest_watch, metadata, oidc, opds, reading_activity, services, settings
+from .assets import AssetDelivery
 from .sources import SourceConfigError, SourceError, SourceQuotaExhausted, SourceUnavailable, libgen_source, parse_size, registry, zlib_source
 from .sources.libgen import DEFAULT_MIRRORS as LIBGEN_DEFAULT_MIRRORS, validate_mirror_urls
 from .auth import (
@@ -2868,16 +2868,4 @@ opds_catalog = opds_router.opds_catalog
 
 # ---------- frontend ----------
 
-class NoCacheStaticFiles(StaticFiles):
-    """Revalidate every asset each load (ETag -> 304 when unchanged): browsers
-    otherwise heuristic-cache JS/HTML and keep running a stale frontend after a
-    deploy. Stamp every file response rather than intercepting routes — a
-    catch-all route 404s sibling files (reader.html was the casualty)."""
-
-    def file_response(self, *args, **kwargs):
-        resp = super().file_response(*args, **kwargs)
-        resp.headers["Cache-Control"] = "no-cache"
-        return resp
-
-
-app.mount("/", NoCacheStaticFiles(directory=WEB_DIR, html=True), name="web")
+app.mount("/", AssetDelivery(WEB_DIR), name="web")

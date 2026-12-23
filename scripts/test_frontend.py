@@ -33,33 +33,6 @@ class TestIndexHtml(unittest.TestCase):
         dupes = sorted({i for i in parser.ids if parser.ids.count(i) > 1})
         self.assertEqual(dupes, [], f"duplicate ids in index.html: {dupes}")
 
-    def test_script_cache_bust_present(self):
-        self.assertRegex(INDEX.read_text(), r'src="/app\.js\?v=\d+"')
-
-
-class TestAssetVersioning(unittest.TestCase):
-    """Cloudflare may override the origin's Cache-Control: no-cache with a 1-year
-    browser TTL on static assets, pinning stale JS after every deploy (it did).
-    HTML is served no-cache, so stamped asset URLs (?v=N) are the propagation
-    mechanism: new HTML must always reference versioned JS/CSS. Bump ?v= on
-    every app.js/app.css/reader.js change."""
-
-    READER_HTML = WEB / "reader.html"
-
-    def test_reader_html_stamps_assets(self):
-        src = self.READER_HTML.read_text()
-        self.assertRegex(src, r'href="/app\.css\?v=\d+"')
-        self.assertRegex(src, r'src="/reader\.js\?v=\d+"')
-
-    def test_index_html_stamps_css(self):
-        self.assertRegex(INDEX.read_text(), r'href="/app\.css\?v=\d+"')
-
-    def test_foliate_entry_import_stamped(self):
-        # the view.js entry import must carry ?v= too (relative imports inside
-        # the foliate tree resolve fresh only when the tree dir is swapped)
-        self.assertRegex(READER.read_text(),
-                         r'import\("/foliate-js/view\.js\?v=\d+"\)')
-
 
 class TestTheme(unittest.TestCase):
     """Library-shell theme feature (Auto/Day/Sepia/Night): the same tokens as
@@ -322,16 +295,6 @@ class TestPlatform(unittest.TestCase):
                        "display-mode: standalone", "visualViewport",
                        "probeSafeInset", "syncThemeColor"]:
             self.assertIn(needle, src, f"reader.js lost platform handling: {needle}")
-
-    def test_sw_version_bumped(self):
-        m = re.search(r'const VERSION = "bookplate-v(\d+)";', (WEB / "sw.js").read_text())
-        self.assertIsNotNone(m)
-        self.assertGreaterEqual(int(m.group(1)), 9)
-
-    def test_reader_js_stamp_bumped(self):
-        m = re.search(r"/reader\.js\?v=(\d+)", self.READER_HTML)
-        self.assertIsNotNone(m)
-        self.assertGreaterEqual(int(m.group(1)), 27)
 
     def test_app_height_clamped_on_ios(self):
         # iOS 26 floating chrome sometimes reports the FULL screen height —

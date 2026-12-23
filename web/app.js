@@ -1,17 +1,17 @@
 /* Shelf frontend — vanilla JS, no build step. */
-import { lsGet, lsSet, fmtBytes, safeHttpUrl, toast, nextSeriesNumber } from "/js/utils.js?v=2";
-import { appendInlineMd, renderMarkdownDOM } from "/js/markdown.js?v=1";
-import { initNotebook } from "/js/notebook.js?v=3";
-import { createClientTransport } from "/js/client_transport.js?v=1";
-import { createDownloadQueue, QUEUE_TERMINAL, formatQuota } from "/js/download_queue.js?v=1";
-import { createAiAssistant } from "/js/ai_assistant.js?v=1";
+import { lsGet, lsSet, fmtBytes, safeHttpUrl, toast, nextSeriesNumber } from "/js/utils.js";
+import { appendInlineMd, renderMarkdownDOM } from "/js/markdown.js";
+import { initNotebook } from "/js/notebook.js";
+import { createClientTransport } from "/js/client_transport.js";
+import { createDownloadQueue, QUEUE_TERMINAL, formatQuota } from "/js/download_queue.js";
+import { createAiAssistant } from "/js/ai_assistant.js";
 import {
   STORE_EXTS,
   STORE_MAX_EMPTY_SKIPS,
   STORE_SOURCES,
   rowSource,
   createBookStore,
-} from "/js/book_store.js?v=1";
+} from "/js/book_store.js";
 
 const $ = (s) => document.querySelector(s);
 
