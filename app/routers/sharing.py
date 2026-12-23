@@ -2,19 +2,16 @@
 import hashlib
 import hmac
 import html
-import re
-import secrets
 import time
-from datetime import datetime, timedelta, timezone
 from urllib.parse import quote
 
 from fastapi import APIRouter, Form, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
 from pydantic import BaseModel, Field
 
-from .. import auth, db, oidc, services
+from .. import auth, db, errors, library, oidc, sharing
 from ..auth import UserDep
-from ..storage import book_path, cover_path
+from ..storage import cover_path
 
 router = APIRouter()
 
@@ -30,36 +27,6 @@ def _fmt_bytes(n: int | None) -> str:
             return f"{int(size)} {unit}" if unit == "B" else f"{size:.1f} {unit}"
         size /= 1024
     return f"{int(n or 0)} B"
-
-
-def _parse_utc_ts(raw: str | None) -> datetime | None:
-    if not raw:
-        return None
-    s = str(raw).strip()
-    if not s:
-        return None
-    if s.endswith("Z"):
-        s = s[:-1] + "+00:00"
-    try:
-        dt = datetime.fromisoformat(s)
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        return dt.astimezone(timezone.utc)
-    except ValueError:
-        pass
-    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"):
-        try:
-            return datetime.strptime(s[:19], fmt).replace(tzinfo=timezone.utc)
-        except ValueError:
-            continue
-    return None
-
-
-def _safe_dl_filename(title: str | None, ext: str | None) -> str:
-    raw = re.sub(r"[^A-Za-z0-9 _-]+", "_", (title or "book")).strip(" _")
-    stem = (raw or "book")[:120]
-    clean_ext = re.sub(r"[^A-Za-z0-9]+", "", (ext or "bin").lower()) or "bin"
-    return f"{stem}.{clean_ext}"
 
 
 def _share_headers() -> dict[str, str]:
@@ -92,90 +59,14 @@ def _valid_unlock_cookie(request: Request, link: dict) -> bool:
     return hmac.compare_digest(f"{exp_ts}.{sig}", expected)
 
 
-def _resolve_public_link(con, token: str) -> dict:
-    tok = (token or "").strip()
-    if not tok:
-        raise HTTPException(404, "not found")
-    h = hashlib.sha256(tok.encode("utf-8")).hexdigest()
-    row = con.execute("SELECT * FROM public_links WHERE token_hash=?", (h,)).fetchone()
-    if not row or row["revoked_at"] is not None:
-        raise HTTPException(404, "not found")
-    link = dict(row)
-    exp_dt = _parse_utc_ts(link.get("expires_at"))
-    if exp_dt is not None and exp_dt <= datetime.now(timezone.utc):
-        raise HTTPException(410, "share link expired")
-    if link["target_type"] == "book":
-        if not con.execute(
-            "SELECT 1 FROM user_books WHERE user_id=? AND book_id=? AND deleted_at IS NULL",
-            (link["user_id"], link["target_id"]),
-        ).fetchone():
-            raise HTTPException(404, "not found")
-        if not con.execute("SELECT 1 FROM books WHERE id=?", (link["target_id"],)).fetchone():
-            raise HTTPException(404, "not found")
-    elif link["target_type"] == "collection":
-        col = con.execute(
-            "SELECT 1 FROM collections WHERE id=? AND user_id=?",
-            (link["target_id"], link["user_id"]),
-        ).fetchone()
-        if not col:
-            raise HTTPException(404, "not found")
-    else:
-        raise HTTPException(404, "not found")
-    return link
-
-
 def _resolve_public_link_checked(con, token: str, request: Request) -> dict:
     ip = auth.client_ip(request)
     auth.check_rate_limit("public_share", ip, 30, 300)
     try:
-        return _resolve_public_link(con, token)
-    except HTTPException as exc:
-        if exc.status_code == 404:
-            auth.record_attempt("public_share", ip, 300)
+        return sharing.resolve_public_link(con, token)
+    except errors.NotFoundError:
+        auth.record_attempt("public_share", ip, 300)
         raise
-
-
-def _target_books_for_link(con, link: dict) -> tuple[str, list[dict]]:
-    if link["target_type"] == "book":
-        b = con.execute("SELECT * FROM books WHERE id=?", (link["target_id"],)).fetchone()
-        if not b:
-            raise HTTPException(404, "not found")
-        return b["title"] or "Shared Book", [dict(b)]
-    col = con.execute(
-        "SELECT id, name FROM collections WHERE id=? AND user_id=?",
-        (link["target_id"], link["user_id"]),
-    ).fetchone()
-    if not col:
-        raise HTTPException(404, "not found")
-    rows = con.execute(
-        f"""SELECT b.* FROM books b
-            JOIN collection_books cb ON cb.book_id=b.id
-            WHERE cb.collection_id=?
-              AND b.id IN ({services.visible_book_ids_sql("?")})
-            ORDER BY cb.added_at DESC, b.id DESC""",
-        (link["target_id"], link["user_id"], link["user_id"], link["user_id"]),
-    ).fetchall()
-    return col["name"], [dict(r) for r in rows]
-
-
-def _resolve_book_in_link(con, link: dict, book_id: int) -> dict:
-    if link["target_type"] == "book":
-        if book_id != link["target_id"]:
-            raise HTTPException(404, "not found")
-        b = con.execute("SELECT * FROM books WHERE id=?", (book_id,)).fetchone()
-        if not b:
-            raise HTTPException(404, "not found")
-        return dict(b)
-    b = con.execute(
-        f"""SELECT b.* FROM books b
-            JOIN collection_books cb ON cb.book_id=b.id
-            WHERE cb.collection_id=? AND b.id=?
-              AND b.id IN ({services.visible_book_ids_sql("?")})""",
-        (link["target_id"], book_id, link["user_id"], link["user_id"], link["user_id"]),
-    ).fetchone()
-    if not b:
-        raise HTTPException(404, "not found")
-    return dict(b)
 
 
 _PAGE_CSS = """
@@ -331,128 +222,25 @@ def list_public_links(
     target_id: int | None = None,
     user=UserDep,
 ):
-    if target_type is not None and target_type not in ("book", "collection"):
-        raise HTTPException(400, "target_type must be 'book' or 'collection'")
-    sql = """SELECT pl.*,
-                    CASE
-                      WHEN pl.target_type='book' THEN COALESCE((SELECT b.title FROM books b WHERE b.id=pl.target_id), '(deleted book)')
-                      WHEN pl.target_type='collection' THEN COALESCE((SELECT c.name FROM collections c WHERE c.id=pl.target_id), '(deleted collection)')
-                      ELSE ''
-                    END AS target_title
-             FROM public_links pl
-             WHERE pl.user_id=?"""
-    params: list = [user["id"]]
-    if target_type is not None:
-        sql += " AND pl.target_type=?"
-        params.append(target_type)
-    if target_id is not None:
-        sql += " AND pl.target_id=?"
-        params.append(target_id)
-    sql += " ORDER BY pl.created_at DESC, pl.id DESC"
-    with db.conn() as con:
-        rows = con.execute(sql, params).fetchall()
-    return [
-        {
-            "id": r["id"],
-            "token_prefix": r["token_prefix"],
-            "url_path": None,
-            "target_type": r["target_type"],
-            "target_id": r["target_id"],
-            "target_title": r["target_title"],
-            "label": r["label"],
-            "has_password": bool(r["password_hash"]),
-            "max_downloads": r["max_downloads"],
-            "download_count": r["download_count"],
-            "expires_at": r["expires_at"],
-            "revoked_at": r["revoked_at"],
-            "created_at": r["created_at"],
-        }
-        for r in rows
-    ]
+    return sharing.list_public_links(user["id"], target_type=target_type, target_id=target_id)
 
 
 @router.post("/api/public-links", status_code=201)
 def create_public_link(req: PublicLinkReq, user=UserDep):
-    if req.max_downloads is not None and req.max_downloads < 1:
-        raise HTTPException(400, "max_downloads must be >= 1")
-    if req.expires_hours is not None and not (1 <= req.expires_hours <= 8760):
-        raise HTTPException(400, "expires_hours must be between 1 and 8760")
-
-    label = req.label.strip()[:120]
-    pw_hash = auth.hash_password(req.password) if req.password else ""
-    expires_at = (
-        (datetime.now(timezone.utc) + timedelta(hours=req.expires_hours)).strftime("%Y-%m-%d %H:%M:%S")
-        if req.expires_hours is not None
-        else None
+    return sharing.create_public_link(
+        user["id"],
+        target_type=req.target_type,
+        target_id=req.target_id,
+        label=req.label,
+        password=req.password,
+        max_downloads=req.max_downloads,
+        expires_hours=req.expires_hours,
     )
-
-    with db.conn() as con:
-        if req.target_type == "book":
-            if not con.execute(
-                "SELECT 1 FROM user_books WHERE user_id=? AND book_id=? AND deleted_at IS NULL",
-                (user["id"], req.target_id),
-            ).fetchone():
-                raise HTTPException(404, "not found")
-        else:
-            col = con.execute(
-                "SELECT 1 FROM collections WHERE id=? AND user_id=?",
-                (req.target_id, user["id"]),
-            ).fetchone()
-            if not col:
-                raise HTTPException(404, "not found")
-
-        token = "sh_" + secrets.token_urlsafe(24)
-        token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
-        token_prefix = token[:10]
-        cur = con.execute(
-            """INSERT INTO public_links(
-                 token_hash, token_prefix, user_id, target_type, target_id,
-                 label, password_hash, max_downloads, expires_at
-               ) VALUES(?,?,?,?,?,?,?,?,?)""",
-            (
-                token_hash,
-                token_prefix,
-                user["id"],
-                req.target_type,
-                req.target_id,
-                label,
-                pw_hash,
-                req.max_downloads,
-                expires_at,
-            ),
-        )
-        link_id = cur.lastrowid
-
-    return {
-        "id": link_id,
-        "token": token,
-        "url": f"/s/{token}",
-        "token_prefix": token_prefix,
-        "target_type": req.target_type,
-        "target_id": req.target_id,
-        "label": label,
-        "has_password": bool(pw_hash),
-        "max_downloads": req.max_downloads,
-        "download_count": 0,
-        "expires_at": expires_at,
-    }
 
 
 @router.delete("/api/public-links/{link_id}")
 def revoke_public_link(link_id: int, user=UserDep):
-    with db.conn() as con:
-        row = con.execute(
-            "SELECT id, revoked_at FROM public_links WHERE id=? AND user_id=?",
-            (link_id, user["id"]),
-        ).fetchone()
-        if not row:
-            raise HTTPException(404, "not found")
-        if row["revoked_at"] is None:
-            con.execute(
-                "UPDATE public_links SET revoked_at=datetime('now') WHERE id=? AND user_id=?",
-                (link_id, user["id"]),
-            )
-    return {"ok": True}
+    return sharing.revoke_public_link(user["id"], link_id)
 
 
 # ---------- Authenticated Collection Shares API ----------
@@ -464,100 +252,17 @@ class CollectionShareReq(BaseModel):
 
 @router.get("/api/collections/{collection_id}/shares")
 def list_collection_shares(collection_id: int, user=UserDep):
-    with db.conn() as con:
-        col = con.execute(
-            "SELECT 1 FROM collections WHERE id=? AND user_id=?",
-            (collection_id, user["id"]),
-        ).fetchone()
-        if not col:
-            raise HTTPException(404, "not found")
-        rows = con.execute(
-            """SELECT cs.to_user AS user_id, u.username, cs.can_edit, cs.created_at
-               FROM collection_shares cs
-               JOIN users u ON u.id=cs.to_user
-               WHERE cs.collection_id=?
-               ORDER BY cs.created_at DESC, u.username""",
-            (collection_id,),
-        ).fetchall()
-    return [
-        {
-            "user_id": r["user_id"],
-            "username": r["username"],
-            "can_edit": bool(r["can_edit"]),
-            "created_at": r["created_at"],
-        }
-        for r in rows
-    ]
+    return sharing.list_collection_shares(user["id"], collection_id)
 
 
 @router.post("/api/collections/{collection_id}/shares")
 def share_collection(collection_id: int, req: CollectionShareReq, user=UserDep):
-    uname = req.username.strip().lower()
-    with db.conn() as con:
-        col = con.execute(
-            "SELECT 1 FROM collections WHERE id=? AND user_id=?",
-            (collection_id, user["id"]),
-        ).fetchone()
-        if not col:
-            raise HTTPException(404, "not found")
-        target = con.execute(
-            "SELECT id, username, status FROM users WHERE username=?",
-            (uname,),
-        ).fetchone()
-        if not target or target["status"] != "active":
-            raise HTTPException(404, f"no user {req.username}")
-        if target["id"] == user["id"]:
-            raise HTTPException(400, "cannot share collection with yourself")
-        con.execute(
-            """INSERT INTO collection_shares(collection_id, to_user, can_edit)
-               VALUES(?,?,?)
-               ON CONFLICT(collection_id, to_user) DO UPDATE SET can_edit=excluded.can_edit""",
-            (collection_id, target["id"], 1 if req.can_edit else 0),
-        )
-        row = con.execute(
-            """SELECT cs.to_user AS user_id, u.username, cs.can_edit, cs.created_at
-               FROM collection_shares cs
-               JOIN users u ON u.id=cs.to_user
-               WHERE cs.collection_id=? AND cs.to_user=?""",
-            (collection_id, target["id"]),
-        ).fetchone()
-    return {
-        "user_id": row["user_id"],
-        "username": row["username"],
-        "can_edit": bool(row["can_edit"]),
-        "created_at": row["created_at"],
-    }
+    return sharing.share_collection(user["id"], collection_id, req.username, can_edit=req.can_edit)
 
 
 @router.delete("/api/collections/{collection_id}/shares/{target_user_id}")
 def revoke_collection_share(collection_id: int, target_user_id: int, user=UserDep):
-    unlink_targets = []
-    with db.conn() as con:
-        col = con.execute(
-            "SELECT 1 FROM collections WHERE id=? AND user_id=?",
-            (collection_id, user["id"]),
-        ).fetchone()
-        if not col:
-            raise HTTPException(404, "not found")
-        cand_ids = [
-            r["book_id"]
-            for r in con.execute(
-                "SELECT book_id FROM collection_books WHERE collection_id=?",
-                (collection_id,),
-            ).fetchall()
-        ]
-        cur = con.execute(
-            "DELETE FROM collection_shares WHERE collection_id=? AND to_user=?",
-            (collection_id, target_user_id),
-        )
-        if cur.rowcount == 0:
-            raise HTTPException(404, "not found")
-        for bid in cand_ids:
-            services.prune_orphan_collection_memberships(con, bid)
-        unlink_targets = services.cleanup_unreferenced_books(con, cand_ids)
-    for p in unlink_targets:
-        p.unlink(missing_ok=True)
-    return {"ok": True}
+    return sharing.revoke_collection_share(user["id"], collection_id, target_user_id)
 
 
 # ---------- Public Guest Share Routes (/s/{token}...) ----------
@@ -601,7 +306,7 @@ def public_link_view(token: str, request: Request):
                 _render_password_page(token, link["label"]),
                 headers=_share_headers(),
             )
-        target_title, books = _target_books_for_link(con, link)
+        target_title, books = sharing.target_books_for_link(con, link)
     return HTMLResponse(
         _render_share_page(token, link, target_title, books),
         headers=_share_headers(),
@@ -614,7 +319,7 @@ def public_link_cover(token: str, book_id: int, request: Request):
         link = _resolve_public_link_checked(con, token, request)
         if link["password_hash"] and not _valid_unlock_cookie(request, link):
             raise HTTPException(403, "password required")
-        b = _resolve_book_in_link(con, link, book_id)
+        b = sharing.resolve_book_in_link(con, link, book_id)
     if not b.get("cover_ext") or b["cover_ext"].lower() not in _ALLOWED_COVER_EXTS:
         raise HTTPException(404, "no cover")
     path = cover_path(b["sha256"], b["cover_ext"], mkdir=False)
@@ -636,19 +341,10 @@ def public_link_download(token: str, book_id: int, request: Request):
         link = _resolve_public_link_checked(con, token, request)
         if link["password_hash"] and not _valid_unlock_cookie(request, link):
             raise HTTPException(403, "password required")
-        b = _resolve_book_in_link(con, link, book_id)
-        path = book_path(b["sha256"], b["ext"], mkdir=False)
-        if not path.exists():
-            raise HTTPException(404, "not found")
-        cur = con.execute(
-            "UPDATE public_links SET download_count = download_count + 1 "
-            "WHERE id=? AND revoked_at IS NULL "
-            "AND (max_downloads IS NULL OR download_count < max_downloads)",
-            (link["id"],),
-        )
-        if cur.rowcount != 1:
-            raise HTTPException(410, "Download limit reached")
-    dl_name = _safe_dl_filename(b.get("title"), b.get("ext"))
+        b, path = sharing.consume_public_link_download(con, link, book_id)
+    dl_name = library.sanitize_download_filename(
+        b.get("title"), b.get("ext"), default_ext="bin", strict_ext=True
+    )
     return FileResponse(
         path,
         filename=dl_name,

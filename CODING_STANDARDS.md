@@ -4,7 +4,7 @@ Review-time judgement calls for this repository. Mechanical checks (lint, JS syn
 
 ## Domain Error Boundaries
 
-Translate driver and transport exceptions (`sqlite3.IntegrityError`, `httpx.HTTPError`, subprocess errors) into domain exceptions (`ValueError`, `SourceUnavailable`, `SourceConfigError`, `AIUnavailable`) inside the owning domain module (`app/sources/*`, `app/ai.py`, etc.). Route handlers in `app/main.py` and `app/routers/*` map domain exceptions to HTTP status codes rather than catching raw database or HTTP client exceptions.
+Translate driver and transport exceptions (`sqlite3.IntegrityError`, `httpx.HTTPError`, subprocess errors) into domain exceptions (`app.errors.*`: `NotFoundError`, `ForbiddenError`, `ValidationError`, `ConflictError`, `GoneError`, `UnavailableError`; or source/AI exceptions such as `SourceUnavailable`, `SourceConfigError`, `AIUnavailable`) inside the owning domain module. Let the single global `@app.exception_handler(errors.DomainError)` in `app/main.py` translate `DomainError` subclasses to HTTP status codes; reserve explicit route-level translation for transport-specific exceptions outside `DomainError` (such as `KindleError -> 502`).
 
 ## Async Lock & State Consistency
 
@@ -13,6 +13,10 @@ Serialize destructive mutations (`patch`, `delete`) on pooled or cached state wi
 ## Transport-Edge Side Effects
 
 Keep domain modules free of `fastapi.BackgroundTasks` and HTTP clients; return structured side-effect payloads (such as `ScrobblePayload`) and schedule them after transaction commit at the HTTP edge. Centralize repeated post-commit dispatch in one shared router helper (e.g. `journal_router.schedule_scrobble`) rather than duplicating `background_tasks.add_task(...)` blocks across handlers.
+
+## Validation Parity Across Transport Adapters
+
+When removing HTTP Pydantic request models so MCP or other callers invoke domain functions directly, enforce every input bound (`max_length`, numeric range, finiteness, format) inside the domain module before expensive work (hashing, I/O, DB writes) rather than relying on FastAPI request validation.
 
 ## Seam-Level Testing
 

@@ -11,8 +11,8 @@ import jwt
 from fastapi import Depends, HTTPException, Request
 
 from .db import DATA_DIR, conn
+from .services import _ITERATIONS, hash_password, verify_password  # noqa: F401 (re-exported)
 
-_ITERATIONS = 200_000
 NO_PASSWORD_HASH = "!oidc"
 _MAX_RATE_KEYS = 10_000
 _RATE_BUCKETS: dict[tuple[str, str], list[float]] = {}
@@ -41,21 +41,6 @@ def _secret() -> str:
     except FileExistsError:  # racing first boot — use the winner's secret
         return _SECRET_FILE.read_text().strip()
     return s
-
-
-def hash_password(pw: str) -> str:
-    salt = secrets.token_bytes(16)
-    dk = hashlib.pbkdf2_hmac("sha256", pw.encode(), salt, _ITERATIONS)
-    return f"{salt.hex()}:{dk.hex()}"
-
-
-def verify_password(pw: str, stored: str) -> bool:
-    try:
-        salt_hex, dk_hex = stored.split(":")
-    except ValueError:
-        return False
-    dk = hashlib.pbkdf2_hmac("sha256", pw.encode(), bytes.fromhex(salt_hex), _ITERATIONS)
-    return secrets.compare_digest(dk.hex(), dk_hex)
 
 
 def _row_token_version(row) -> int:
@@ -159,6 +144,34 @@ def make_api_token() -> tuple[str, str]:
     return raw, hashlib.sha256(raw.encode()).hexdigest()
 
 
+def resolve_api_token(
+    raw_token: str,
+    *,
+    active_only: bool = True,
+    user_id: int | None = None,
+    con=None,
+):
+    """Resolve a raw `bp_` API token to its owning user row (or None)."""
+    if not raw_token or not raw_token.startswith("bp_"):
+        return None
+    h = hashlib.sha256(raw_token.encode()).hexdigest()
+    sql = "SELECT u.* FROM api_tokens t JOIN users u ON u.id=t.user_id WHERE t.token_hash=?"
+    params: list = [h]
+    if user_id is not None:
+        sql += " AND t.user_id=?"
+        params.append(user_id)
+    if con is None:
+        with conn() as c:
+            row = c.execute(sql, params).fetchone()
+    else:
+        row = con.execute(sql, params).fetchone()
+    if not row:
+        return None
+    if active_only and row["status"] != "active":
+        return None
+    return row
+
+
 def _reject_inactive(row) -> None:
     """Pending/disabled accounts are locked out everywhere (JWT, cookie, OPDS Basic)."""
     if row["status"] == "pending":
@@ -196,11 +209,7 @@ def _user_from_basic(request: Request):
             _reject_inactive(row)
             return row
         if not has_password(row) and pw.startswith("bp_"):
-            h = hashlib.sha256(pw.encode()).hexdigest()
-            if con.execute(
-                "SELECT 1 FROM api_tokens WHERE user_id=? AND token_hash=?",
-                (row["id"], h),
-            ).fetchone():
+            if resolve_api_token(pw, active_only=False, user_id=row["id"], con=con):
                 clear_attempts("basic_fail", ip)
                 _reject_inactive(row)
                 return row
@@ -215,11 +224,7 @@ def current_user(request: Request):
     if header.startswith("Bearer "):
         token_str = header[7:]
         if token_str.startswith("bp_"):  # API token (external tools / MCP clients)
-            h = hashlib.sha256(token_str.encode()).hexdigest()
-            with conn() as con:
-                row = con.execute(
-                    "SELECT u.* FROM api_tokens t JOIN users u ON u.id=t.user_id "
-                    "WHERE t.token_hash=?", (h,)).fetchone()
+            row = resolve_api_token(token_str, active_only=False)
             if not row:
                 raise HTTPException(401, "invalid token")
             _reject_inactive(row)

@@ -10,20 +10,17 @@ import shutil
 import sqlite3
 import tempfile
 import time
-import zipfile
-import zlib as _zlib
 from contextlib import asynccontextmanager, suppress
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Annotated
 from urllib.parse import quote, urlencode, urlparse
-from xml.etree import ElementTree as ET
 
 from fastapi import BackgroundTasks, Body, FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 
-from . import ai, broadcast, db, epub_tools, ingest_watch, metadata, oidc, opds, reading_activity, services, settings
+from . import ai, broadcast, collections, db, download_queue, epub_tools, errors, ingest_watch, kindle, library, metadata, oidc, opds, reading_activity, services, settings, sharing
 from .assets import AssetDelivery
 from .sources import SourceConfigError, SourceError, SourceQuotaExhausted, SourceUnavailable, libgen_source, parse_size, registry, zlib_source
 from .sources.libgen import DEFAULT_MIRRORS as LIBGEN_DEFAULT_MIRRORS, validate_mirror_urls
@@ -42,7 +39,7 @@ from .auth import (
     session_user,
     verify_password,
 )
-from .kindle import EMAIL_RE, KindleError, normalize_email, smtp_ready, send as kindle_send
+from .kindle import KindleError, normalize_email, smtp_ready, send as kindle_send
 from .storage import book_path, cover_path, ensure_linearized, file_hashes, linearized_path, sha256_file, store_file, write_bytes_atomic
 from .routers import broadcast as broadcast_router
 from .routers import goals as goals_router
@@ -101,6 +98,27 @@ async def lifespan(_app: FastAPI):
 
 
 app = FastAPI(title="Ebook Manager", lifespan=lifespan)
+
+_DOMAIN_ERROR_STATUS = (
+    (errors.NotFoundError, 404),
+    (errors.ForbiddenError, 403),
+    (errors.ValidationError, 400),
+    (errors.ConflictError, 409),
+    (errors.GoneError, 410),
+    (errors.UnavailableError, 503),
+)
+
+
+@app.exception_handler(errors.DomainError)
+async def _handle_domain_error(_request: Request, exc: errors.DomainError) -> JSONResponse:
+    status = 400
+    for exc_cls, code in _DOMAIN_ERROR_STATUS:
+        if isinstance(exc, exc_cls):
+            status = code
+            break
+    return JSONResponse({"detail": exc.detail}, status_code=status)
+
+
 db.init()
 TMP_DIR.mkdir(exist_ok=True)
 # MCP server for external agents (token-authed) - mounted after db.init so the
@@ -440,7 +458,7 @@ async def oidc_callback(
 
 @app.get("/api/me")
 def me(user=UserDep):
-    devices = _devices(user["id"])
+    devices = kindle.list_devices(user["id"])
     with db.conn() as con:
         oidc_linked = bool(
             con.execute("SELECT 1 FROM oidc_identities WHERE user_id=? LIMIT 1", (user["id"],)).fetchone()
@@ -482,13 +500,6 @@ def update_my_email(req: EmailReq, user=UserDep):
 # ---------- kindle devices (per-user) ----------
 
 
-def _devices(user_id: int) -> list[dict]:
-    with db.conn() as con:
-        rows = con.execute("SELECT id, label, email FROM kindle_devices "
-                           "WHERE user_id=? ORDER BY id", (user_id,)).fetchall()
-    return [dict(r) for r in rows]
-
-
 class DeviceReq(BaseModel):
     label: str = ""
     email: str
@@ -496,57 +507,20 @@ class DeviceReq(BaseModel):
 
 @app.get("/api/kindle/devices")
 def kindle_devices(user=UserDep):
-    return _devices(user["id"])
+    return kindle.list_devices(user["id"])
 
 
 @app.post("/api/kindle/devices")
 def kindle_device_add(req: DeviceReq, user=UserDep):
-    email = req.email.strip()
-    if not EMAIL_RE.match(email) or not email.lower().endswith("@kindle.com"):
-        raise HTTPException(400, "enter your Kindle address (ends in @kindle.com)")
-    label = req.label.strip() or email
-    with db.conn() as con:
-        try:
-            con.execute("INSERT INTO kindle_devices(user_id, label, email) VALUES(?,?,?)",
-                        (user["id"], label, email))
-        except sqlite3.IntegrityError:
-            raise HTTPException(409, f"{email} is already in your device list")
-    return _devices(user["id"])
+    return kindle.add_device(user["id"], req.email, label=req.label)
 
 
 @app.delete("/api/kindle/devices/{device_id}")
 def kindle_device_delete(device_id: int, user=UserDep):
-    with db.conn() as con:
-        cur = con.execute("DELETE FROM kindle_devices WHERE id=? AND user_id=?",
-                          (device_id, user["id"]))
-    if not cur.rowcount:
-        raise HTTPException(404, "no such device")
-    return {"ok": True}
+    return kindle.delete_device(user["id"], device_id)
 
 
 # ---------- books ----------
-
-def _fts_term(t: str) -> str:
-    """Quote an FTS5 prefix term, escaping embedded double quotes."""
-    return services.fts_term(t)
-
-
-def _fts_query(q: str) -> str:
-    """Build an FTS5 query preserving "quoted phrases" while escaping raw terms."""
-    return services.fts_query(q)
-
-
-def _norm_title(s: str) -> str:
-    """Fold titles for logical-dup detection: strip parentheticals, punctuation, case."""
-    return _norm(re.sub(r"\([^)]*\)", "", s))
-
-
-def _norm(s: str) -> str:
-    return re.sub(r"[^a-z0-9]+", " ", s.lower()).strip()
-
-
-def _book_visible(con, user_id: int, book_id: int):
-    return services.book_visible(con, user_id, book_id)
 
 
 @app.get("/api/books")
@@ -558,109 +532,21 @@ def list_books(
     response: Response = None,
     user=UserDep,
 ):
-    base_sql = f"""FROM books b LEFT JOIN reading_progress rp
-                      ON rp.book_id=b.id AND rp.user_id=:uid
-                  LEFT JOIN user_book_meta m
-                      ON m.book_id=b.id AND m.user_id=:uid
-                  WHERE b.id IN ({services.visible_book_ids_sql(':uid')})"""
-    params: dict = {"uid": user["id"]}
-    if q.strip():
-        terms = _fts_query(q)
-        if terms:
-            base_sql += " AND b.id IN (SELECT rowid FROM books_fts WHERE books_fts MATCH :q)"
-            params["q"] = terms
-    select_cols = f"""SELECT b.*, EXISTS(SELECT 1 FROM user_books ub
-                         WHERE ub.user_id=:uid AND ub.book_id=b.id AND ub.deleted_at IS NULL) AS own,
-                     {services.shared_by_sql(':uid')} AS shared_by,
-                     rp.pct AS progress_pct, rp.updated_at AS progress_at,
-                     m.status AS status, m.rating AS rating,
-                     COALESCE(m.tags, '') AS tags, m.started_at AS started_at,
-                     m.finished_at AS finished_at, COALESCE(m.reread_count, 0) AS reread_count """
-    sql = select_cols + base_sql + " ORDER BY b.created_at DESC, b.id DESC"
-    with db.conn() as con:
-        if group_editions:
-            all_rows = [dict(r) for r in con.execute(sql, params)]
-            siblings_by_group: dict[str, list[dict]] | None = None
-            gids = {
-                (r.get("work_group_id") or "").strip()
-                for r in all_rows
-                if (r.get("work_group_id") or "").strip()
-            }
-            if gids and q.strip():
-                ph = ",".join("?" for _ in gids)
-                sib_rows = con.execute(
-                    f"""SELECT b.id, b.ext, b.size, b.work_group_id
-                        FROM books b
-                        WHERE b.work_group_id IN ({ph})
-                          AND b.id IN ({services.visible_book_ids_sql('?')})""",
-                    (*sorted(gids), user["id"], user["id"], user["id"]),
-                ).fetchall()
-                siblings_by_group = {}
-                for sr in sib_rows:
-                    siblings_by_group.setdefault(sr["work_group_id"], []).append(dict(sr))
-            rows = services.collapse_work_groups(all_rows, siblings_by_group)
-            if limit > 0:
-                total = len(rows)
-                if response is not None:
-                    response.headers["X-Total-Count"] = str(total)
-                off = max(0, offset)
-                lim = min(limit, 500)
-                rows = rows[off : off + lim]
-        else:
-            if limit > 0:
-                total = con.execute("SELECT COUNT(*) c " + base_sql, params).fetchone()["c"]
-                if response is not None:
-                    response.headers["X-Total-Count"] = str(total)
-                sql += " LIMIT :lim OFFSET :off"
-                params["lim"] = min(limit, 500)
-                params["off"] = max(0, offset)
-            rows = [dict(r) for r in con.execute(sql, params)]
-    for r in rows:
-        r["rating"] = services.normalize_rating(r.get("rating"))
-    return _with_cover_v(rows)
-
-
-def _with_cover_v(rows: list[dict]) -> list[dict]:
-    return services.with_cover_v(rows)
+    rows, total = library.list_books(
+        user["id"],
+        q=q,
+        limit=limit,
+        offset=offset,
+        group_editions=bool(group_editions),
+    )
+    if total is not None and response is not None:
+        response.headers["X-Total-Count"] = str(total)
+    return rows
 
 
 @app.get("/api/books/{book_id}")
 def get_book(book_id: int, user=UserDep):
-    with db.conn() as con:
-        if not _book_visible(con, user["id"], book_id):
-            raise HTTPException(404, "not found")
-        row = con.execute(
-            """SELECT b.*, EXISTS(SELECT 1 FROM user_books ub
-                          WHERE ub.user_id=? AND ub.book_id=b.id AND ub.deleted_at IS NULL) AS own,
-                      rp.cfi AS progress_cfi, rp.pct AS progress_pct,
-                      rp.updated_at AS progress_at, m.status AS status, m.rating AS rating,
-                      m.started_at AS started_at, m.finished_at AS finished_at,
-                      COALESCE(m.review, '') AS review, COALESCE(m.tags, '') AS tags,
-                      COALESCE(m.reread_count, 0) AS reread_count
-               FROM books b LEFT JOIN reading_progress rp
-                   ON rp.book_id=b.id AND rp.user_id=?
-               LEFT JOIN user_book_meta m
-                   ON m.book_id=b.id AND m.user_id=?
-               WHERE b.id=?""", (user["id"], user["id"], user["id"], book_id)).fetchone()
-        if not row:
-            _raise404()
-        out = _with_cover_v([dict(row)])[0]
-        out["rating"] = services.normalize_rating(out.get("rating"))
-        gid = (out.get("work_group_id") or "").strip()
-        if gid:
-            sibs = con.execute(
-                f"""SELECT b.id, b.ext, b.size
-                   FROM books b
-                   WHERE b.work_group_id=? AND b.id!=?
-                     AND b.id IN ({services.visible_book_ids_sql('?')})
-                   ORDER BY b.id ASC""",
-                (gid, book_id, user["id"], user["id"], user["id"]),
-            ).fetchall()
-            out["alt_formats"] = [dict(s) for s in sibs]
-        else:
-            out["alt_formats"] = []
-        out["ai_enabled"] = ai.ai_enabled()
-        return out
+    return library.get_book(user["id"], book_id)
 
 
 class ProgressReq(BaseModel):
@@ -721,7 +607,7 @@ class AnnotationPatch(BaseModel):
 @app.get("/api/books/{book_id}/annotations")
 def list_annotations(book_id: int, user=UserDep, include_shared: int = 0):
     with db.conn() as con:
-        if not _book_visible(con, user["id"], book_id):
+        if not services.book_visible(con, user["id"], book_id):
             raise HTTPException(404, "not found")
         if include_shared:
             rows = con.execute(
@@ -749,7 +635,7 @@ def list_annotations(book_id: int, user=UserDep, include_shared: int = 0):
 def create_annotation(book_id: int, req: AnnotationReq, user=UserDep):
     tags = services.normalize_tags(req.tags)
     with db.conn() as con:
-        if not _book_visible(con, user["id"], book_id):
+        if not services.book_visible(con, user["id"], book_id):
             raise HTTPException(404, "not found")
         next_rev = "datetime('now', '+1 day')" if req.kind in ("highlight", "underline") else "NULL"
         cur = con.execute(
@@ -909,7 +795,7 @@ def _format_obsidian_export(con, user_id: int, book_id: int | None) -> str:
 def export_annotations(book_id: int | None = None, format: str = "markdown", user=UserDep):
     """Notes as a Markdown download — one book or the whole shelf."""
     with db.conn() as con:
-        if book_id is not None and not _book_visible(con, user["id"], book_id):
+        if book_id is not None and not services.book_visible(con, user["id"], book_id):
             raise HTTPException(404, "not found")
         if format == "obsidian":
             body = _format_obsidian_export(con, user["id"], book_id)
@@ -1068,7 +954,7 @@ async def _ingest(tmp: Path, orig_name: str, source: str, user_id: int,
                        categories, description, year, series, series_index, zlib_id, cover_ext,
                        cover_color, cover_mtime, source, added_by)
                        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                    (sha, md5_hex, ext_low, size, meta["title"], _norm_title(meta["title"]),
+                    (sha, md5_hex, ext_low, size, meta["title"], services.norm_title(meta["title"]),
                      meta["authors"], meta["isbn"], meta["language"], meta["categories"],
                      meta["description"], meta["year"], meta.get("series") or None,
                      meta.get("series_index"), store_id, meta["cover_ext"], ccolor,
@@ -1132,7 +1018,7 @@ async def upload(file: UploadFile = File(...), user=UserDep):
                     f"""SELECT id, title, ext FROM books
                        WHERE id != ? AND norm_title=? AND norm_title != ''
                          AND id IN ({services.visible_book_ids_sql('?')})""",
-                    (book["id"], _norm_title(book["title"]), user["id"], user["id"], user["id"]))]
+                    (book["id"], services.norm_title(book["title"]), user["id"], user["id"], user["id"]))]
         return {"book": book, "duplicate": dup, "similar": similar}
     finally:
         tmp.unlink(missing_ok=True)
@@ -1181,40 +1067,34 @@ async def replace_book(book_id: int, file: UploadFile = File(...), user=UserDep)
         for p in unlink_targets:
             p.unlink(missing_ok=True)
         replaced_id = book_id
-    book_out = _with_cover_v([book])[0]
+    book_out = services.with_cover_v([book])[0]
     book_out["own"] = 1
     return {"book": book_out, "duplicate": dup, "replaced_book_id": replaced_id}
 
 
 @app.get("/api/books/{book_id}/file")
 async def book_file(book_id: int, dl: int = 0, reader: int = 0, embed_meta: int = 0, user=UserDep):
-    with db.conn() as con:
-        if not _book_visible(con, user["id"], book_id):
-            _raise404()
-        b = con.execute("SELECT * FROM books WHERE id=?", (book_id,)).fetchone()
-    path = book_path(b["sha256"], b["ext"], mkdir=False)
-    if not path.exists():
-        _raise404()
+    prepared = await asyncio.to_thread(
+        library.prepare_book_download,
+        user["id"],
+        book_id,
+        embed_meta=bool(embed_meta),
+        use_title_filename=bool(dl),
+    )
     dispo = "attachment" if dl else "inline"
-    dl_name = path.name
-    if dl:
-        raw_title = re.sub(r'[^A-Za-z0-9 _-]+', "_", (b["title"] or "book")).strip(" _")
-        dl_name = f"{(raw_title or 'book')[:120]}.{b['ext']}"
-    if embed_meta and b["ext"] == "epub":
-        cover_file = cover_path(b["sha256"], b["cover_ext"], mkdir=False) if b["cover_ext"] else None
-        try:
-            data = await asyncio.to_thread(epub_tools.embed_metadata_in_epub, path, dict(b), cover_file)
-            return Response(
-                data,
-                media_type="application/epub+zip",
-                headers={
-                    "Content-Disposition": f'{dispo}; filename="{dl_name}"',
-                    "X-Content-Type-Options": "nosniff",
-                    "Content-Security-Policy": "sandbox; default-src 'none'",
-                },
-            )
-        except (zipfile.BadZipFile, ET.ParseError, _zlib.error, EOFError, ValueError, KeyError):
-            pass  # corrupt/unwritable EPUB — fall back to streaming original file
+    dl_name = prepared.filename
+    path = prepared.path
+    b = prepared.book
+    if prepared.embedded_bytes is not None:
+        return Response(
+            prepared.embedded_bytes,
+            media_type="application/epub+zip",
+            headers={
+                "Content-Disposition": f'{dispo}; filename="{dl_name}"',
+                "X-Content-Type-Options": "nosniff",
+                "Content-Security-Policy": "sandbox; default-src 'none'",
+            },
+        )
     # reader=1: prefer a linearized PDF derivative (regenerable cache keyed by
     # the original sha — identity/dedupe/OPDS always see the original bytes).
     # Build on miss off the event loop; corrupt/encrypted PDFs fall back.
@@ -1254,7 +1134,7 @@ async def book_file(book_id: int, dl: int = 0, reader: int = 0, embed_meta: int 
 @app.get("/api/books/{book_id}/cover")
 def book_cover(book_id: int, user=UserDep):
     with db.conn() as con:
-        if not _book_visible(con, user["id"], book_id):
+        if not services.book_visible(con, user["id"], book_id):
             _raise404()
         b = con.execute("SELECT sha256, cover_ext FROM books WHERE id=?", (book_id,)).fetchone()
     if not b["cover_ext"] or b["cover_ext"].lower() not in _ALLOWED_COVER_EXTS:
@@ -1274,11 +1154,7 @@ def book_cover(book_id: int, user=UserDep):
 
 @app.delete("/api/books/{book_id}")
 def remove_book(book_id: int, user=UserDep, trash: int = 0):
-    with db.conn() as con:
-        unlink_targets = services.soft_or_hard_remove_book(con, book_id, user["id"], trash=bool(trash))
-    for p in unlink_targets:
-        p.unlink(missing_ok=True)
-    return {"ok": True}
+    return library.remove_book(user["id"], book_id, trash=bool(trash))
 
 
 # ---------- API tokens (external tools / MCP clients; per-user bearer) ----------
@@ -1324,73 +1200,17 @@ class ShareReq(BaseModel):
 
 @app.post("/api/books/{book_id}/share")
 def share_book(book_id: int, req: ShareReq, user=UserDep):
-    with db.conn() as con:
-        if not con.execute("SELECT 1 FROM user_books WHERE user_id=? AND book_id=? AND deleted_at IS NULL",
-                           (user["id"], book_id)).fetchone():
-            _raise404()
-        to = con.execute("SELECT id FROM users WHERE username=?",
-                         (req.username.strip().lower(),)).fetchone()
-        if not to:
-            raise HTTPException(404, f"no user {req.username}")
-        con.execute("INSERT OR IGNORE INTO shares(book_id, from_user, to_user) VALUES(?,?,?)",
-                    (book_id, user["id"], to["id"]))
-    return {"ok": True}
+    return sharing.share_book(user["id"], book_id, req.username)
 
 
 @app.get("/api/books/{book_id}/shares")
 def list_book_shares(book_id: int, user=UserDep):
-    with db.conn() as con:
-        b = con.execute("SELECT * FROM books WHERE id=?", (book_id,)).fetchone()
-        if not b:
-            _raise404()
-        is_admin = user["role"] == "admin"
-        if not is_admin:
-            if not _book_visible(con, user["id"], book_id):
-                _raise404()
-            is_owner = con.execute("SELECT 1 FROM user_books WHERE user_id=? AND book_id=? AND deleted_at IS NULL",
-                                   (user["id"], book_id)).fetchone()
-            if not is_owner:
-                raise HTTPException(403, "only an owner or admin can view shares")
-            rows = con.execute(
-                """SELECT s.to_user AS user_id, u.username, s.created_at
-                   FROM shares s JOIN users u ON u.id=s.to_user
-                   WHERE s.book_id=? AND s.from_user=? ORDER BY s.created_at DESC""",
-                (book_id, user["id"])).fetchall()
-        else:
-            rows = con.execute(
-                """SELECT s.to_user AS user_id, u.username, s.created_at
-                   FROM shares s JOIN users u ON u.id=s.to_user
-                   WHERE s.book_id=? ORDER BY s.created_at DESC""",
-                (book_id,)).fetchall()
-    return [dict(r) for r in rows]
+    return sharing.list_book_shares(user, book_id)
 
 
 @app.delete("/api/books/{book_id}/shares/{target_user_id}")
 def revoke_book_share(book_id: int, target_user_id: int, user=UserDep):
-    unlink_targets: list[Path] = []
-    with db.conn() as con:
-        b = con.execute("SELECT * FROM books WHERE id=?", (book_id,)).fetchone()
-        if not b:
-            _raise404()
-        is_admin = user["role"] == "admin"
-        if not is_admin:
-            if not _book_visible(con, user["id"], book_id):
-                _raise404()
-            is_owner = con.execute("SELECT 1 FROM user_books WHERE user_id=? AND book_id=? AND deleted_at IS NULL",
-                                   (user["id"], book_id)).fetchone()
-            if not is_owner:
-                raise HTTPException(403, "only an owner or admin can revoke shares")
-            cur = con.execute("DELETE FROM shares WHERE book_id=? AND to_user=? AND from_user=?",
-                              (book_id, target_user_id, user["id"]))
-        else:
-            cur = con.execute("DELETE FROM shares WHERE book_id=? AND to_user=?", (book_id, target_user_id))
-        if not cur.rowcount:
-            _raise404()
-        services.prune_book_collection_memberships(con, book_id, target_user_id)
-        unlink_targets = services.cleanup_unreferenced_books(con, [book_id])
-    for p in unlink_targets:
-        p.unlink(missing_ok=True)
-    return {"ok": True}
+    return sharing.revoke_book_share(user, book_id, target_user_id)
 
 
 class BulkBooksReq(BaseModel):
@@ -1415,7 +1235,7 @@ def bulk_books(
         if req.action == "collection_add":
             if req.collection_id is None:
                 raise HTTPException(400, "collection_id is required")
-            col = _editable_collection(con, req.collection_id, user["id"])
+            col = collections.editable_collection(con, req.collection_id, user["id"])
         for bid in ids:
             if req.action == "status":
                 try:
@@ -1430,9 +1250,9 @@ def bulk_books(
                 if res.scrobble is not None:
                     scrobbles.append(res.scrobble)
             elif req.action == "collection_add":
-                if not _book_visible(con, user["id"], bid):
+                if not services.book_visible(con, user["id"], bid):
                     continue
-                if col["user_id"] != user["id"] and not _book_visible(con, col["user_id"], bid):
+                if col["user_id"] != user["id"] and not services.book_visible(con, col["user_id"], bid):
                     raise HTTPException(403, "only books accessible to the collection owner can be added")
                 con.execute("INSERT OR IGNORE INTO collection_books(collection_id, book_id) VALUES(?,?)",
                             (req.collection_id, bid))
@@ -1442,10 +1262,8 @@ def bulk_books(
                     unlink_targets.extend(
                         services.soft_or_hard_remove_book(con, bid, user["id"], trash=False)
                     )
-                except HTTPException as exc:
-                    if exc.status_code == 404:
-                        continue
-                    raise
+                except errors.NotFoundError:
+                    continue
                 affected += 1
     for p in unlink_targets:
         p.unlink(missing_ok=True)
@@ -1485,33 +1303,7 @@ class CoverReq(BaseModel):
 @app.get("/api/series")
 def list_series(user=UserDep):
     """Visible books grouped by series, ordered by series name then index."""
-    with db.conn() as con:
-        rows = [dict(r) for r in con.execute(
-            f"""SELECT b.*, EXISTS(SELECT 1 FROM user_books ub
-                   WHERE ub.user_id=:uid AND ub.book_id=b.id AND ub.deleted_at IS NULL) AS own,
-               {services.shared_by_sql(':uid')} AS shared_by,
-               rp.pct AS progress_pct, m.status AS status, m.rating AS rating
-               FROM books b LEFT JOIN reading_progress rp
-                   ON rp.book_id=b.id AND rp.user_id=:uid
-               LEFT JOIN user_book_meta m
-                   ON m.book_id=b.id AND m.user_id=:uid
-               WHERE b.series IS NOT NULL AND b.series != '' AND b.id IN ({services.visible_book_ids_sql(':uid')})
-               ORDER BY b.series COLLATE NOCASE, b.series_index IS NULL, b.series_index, b.title""",
-            {"uid": user["id"]})]
-    rows = _with_cover_v(rows)
-    groups: dict[str, tuple[str, list]] = {}
-    for r in rows:
-        key = r["series"].casefold()
-        if key not in groups:
-            groups[key] = (r["series"], [])
-        groups[key][1].append(r)
-    return [{"series": name, "count": len(bs), "books": bs} for name, bs in groups.values()]
-
-
-def _editable_book(con, book_id: int, user):
-    """Visible book the requester may modify: uploader or admin (content-addressed
-    books are shared by reference — one edit applies to every viewer)."""
-    return services.editable_book(con, book_id, user)
+    return library.list_series(user["id"])
 
 
 @app.patch("/api/books/{book_id}")
@@ -1523,11 +1315,11 @@ def update_book(book_id: int, req: BookPatch, user=UserDep):
     if not fields:
         raise HTTPException(400, "nothing to update")
     with db.conn() as con:
-        _editable_book(con, book_id, user)
+        services.editable_book(con, book_id, user)
         sets = ", ".join(f"{k}=?" for k in fields)
         con.execute(f"UPDATE books SET {sets} WHERE id=?", (*fields.values(), book_id))
         row = con.execute("SELECT * FROM books WHERE id=?", (book_id,)).fetchone()
-        return _with_cover_v([dict(row)])[0]
+        return services.with_cover_v([dict(row)])[0]
 
 
 async def _rerun_chain(b: dict, query: str) -> dict:
@@ -1546,14 +1338,10 @@ async def _rerun_chain(b: dict, query: str) -> dict:
     return await asyncio.to_thread(_run)
 
 
-def _write_cover(sha: str, meta: dict, old_ext: str | None, old_mtime: int | None = None) -> str | None:
-    return services.write_cover(sha, meta, old_ext, old_mtime)
-
-
 @app.post("/api/books/{book_id}/remetadata")
 async def remetadata_book(book_id: int, req: RemetaReq, user=UserDep):
     with db.conn() as con:
-        b = dict(_editable_book(con, book_id, user))
+        b = dict(services.editable_book(con, book_id, user))
         before = {k: b[k] for k in META_FIELDS}
     locked = set(parse_locked_fields(b.get("locked_fields")))
     meta = await _rerun_chain(b, req.query)  # no conn held across the slow chain
@@ -1566,10 +1354,10 @@ async def remetadata_book(book_id: int, req: RemetaReq, user=UserDep):
             continue
         sets[k] = fresh
     if "title" in sets:
-        sets["norm_title"] = _norm_title(sets["title"])
+        sets["norm_title"] = services.norm_title(sets["title"])
     ext = None
     if req.force or "cover" not in locked:
-        ext = await asyncio.to_thread(_write_cover, b["sha256"], meta, b["cover_ext"], b.get("cover_mtime"))  # enrichment cover, if found
+        ext = await asyncio.to_thread(services.write_cover, b["sha256"], meta, b["cover_ext"], b.get("cover_mtime"))  # enrichment cover, if found
     with db.conn() as con:
         if sets:
             assignments = ", ".join(f"{k}=?" for k in sets)
@@ -1592,12 +1380,12 @@ async def refetch_cover(
 ):
     eff_force = bool(force or (req.force if req is not None else False))
     with db.conn() as con:
-        b = dict(_editable_book(con, book_id, user))
+        b = dict(services.editable_book(con, book_id, user))
     locked = set(parse_locked_fields(b.get("locked_fields")))
     if "cover" in locked and not eff_force:
         return {"updated": False, "locked": True}
     meta = await _rerun_chain(b, "")
-    ext = await asyncio.to_thread(_write_cover, b["sha256"], meta, b["cover_ext"], b.get("cover_mtime"))
+    ext = await asyncio.to_thread(services.write_cover, b["sha256"], meta, b["cover_ext"], b.get("cover_mtime"))
     if not ext:
         cur = cover_path(b["sha256"], b["cover_ext"], mkdir=False) if b["cover_ext"] else None
         if cur and cur.exists():
@@ -1605,7 +1393,7 @@ async def refetch_cover(
         # app guarantee: every book looks like a book — deterministic placeholder
         meta["cover"] = metadata.generated_cover(b["title"], b["authors"], b["sha256"])
         meta["cover_ext"] = "svg"
-        ext = await asyncio.to_thread(_write_cover, b["sha256"], meta, b["cover_ext"], b.get("cover_mtime"))
+        ext = await asyncio.to_thread(services.write_cover, b["sha256"], meta, b["cover_ext"], b.get("cover_mtime"))
     if ext:
         with db.conn() as con:
             con.execute("UPDATE books SET cover_ext=?, cover_color=?, cover_mtime=? WHERE id=?",
@@ -1618,7 +1406,7 @@ async def refetch_cover(
 async def upload_book_cover(book_id: int, file: UploadFile = File(...), user=UserDep):
     """Upload a custom raster cover image (PNG/JPEG/WebP/GIF, <= 5 MB)."""
     with db.conn() as con:
-        b = dict(_editable_book(con, book_id, user))
+        b = dict(services.editable_book(con, book_id, user))
     buf = bytearray()
     while chunk := await file.read(1 << 16):
         buf += chunk
@@ -1629,7 +1417,7 @@ async def upload_book_cover(book_id: int, file: UploadFile = File(...), user=Use
     if not ext:
         raise HTTPException(400, "unsupported image format (use JPEG, PNG, WebP, or GIF)")
     meta = {"cover": raw, "cover_ext": ext}
-    written = await asyncio.to_thread(_write_cover, b["sha256"], meta, b["cover_ext"], b.get("cover_mtime"))
+    written = await asyncio.to_thread(services.write_cover, b["sha256"], meta, b["cover_ext"], b.get("cover_mtime"))
     if not written:
         raise HTTPException(500, "failed to store cover")
     with db.conn() as con:
@@ -1652,162 +1440,41 @@ class BookIdReq(BaseModel):
 def list_collections(user=UserDep, book_id: int | None = None, editable_only: int = 0):
     """book_id optional: adds a `member` flag so the UI can render
     add-to-collection checkboxes without per-collection probes."""
-    edit_filter = " AND (c.user_id=:uid OR cs.can_edit=1)" if editable_only else ""
-    with db.conn() as con:
-        rows = con.execute(
-            f"""SELECT c.id, c.name, COUNT(cb2.book_id) AS book_count,
-                      EXISTS(SELECT 1 FROM collection_books cb
-                             WHERE cb.collection_id=c.id AND cb.book_id=:bid) AS member,
-                      CASE WHEN c.user_id=:uid THEN 1 ELSE 0 END AS own,
-                      CASE WHEN c.user_id=:uid THEN NULL ELSE u.username END AS shared_by,
-                      CASE WHEN c.user_id=:uid THEN 1 ELSE COALESCE(cs.can_edit, 0) END AS can_edit
-               FROM collections c
-               JOIN users u ON u.id=c.user_id
-               LEFT JOIN collection_shares cs ON cs.collection_id=c.id AND cs.to_user=:uid
-               LEFT JOIN collection_books cb2 ON cb2.collection_id=c.id
-                    AND cb2.book_id IN ({services.visible_book_ids_sql(':uid')})
-               WHERE (c.user_id=:uid OR cs.to_user IS NOT NULL){edit_filter}
-               GROUP BY c.id ORDER BY c.name COLLATE NOCASE""",
-            {"uid": user["id"], "bid": book_id if book_id is not None else -1}).fetchall()
-    return [dict(r) for r in rows]
+    return collections.list_collections(
+        user["id"],
+        book_id=book_id,
+        editable_only=bool(editable_only),
+    )
 
 
 @app.post("/api/collections")
 def create_collection(req: CollectionReq, user=UserDep):
-    name = req.name.strip()
-    if not name:
-        raise HTTPException(400, "name required")
-    with db.conn() as con:
-        try:
-            cur = con.execute("INSERT INTO collections(user_id, name) VALUES(?,?)",
-                              (user["id"], name))
-        except sqlite3.IntegrityError:
-            raise HTTPException(409, f"collection '{name}' already exists")
-    return {"id": cur.lastrowid, "name": name, "book_count": 0, "own": 1, "shared_by": None, "can_edit": 1}
-
-
-def _own_collection(con, collection_id: int, user_id: int):
-    if not con.execute("SELECT 1 FROM collections WHERE id=? AND user_id=?",
-                       (collection_id, user_id)).fetchone():
-        _raise404()
-
-
-def _editable_collection(con, collection_id: int, user_id: int):
-    row = con.execute(
-        """SELECT c.id, c.user_id, cs.to_user, cs.can_edit
-           FROM collections c
-           LEFT JOIN collection_shares cs ON cs.collection_id=c.id AND cs.to_user=?
-           WHERE c.id=? AND (c.user_id=? OR cs.to_user IS NOT NULL)""",
-        (user_id, collection_id, user_id),
-    ).fetchone()
-    if not row:
-        _raise404()
-    if row["user_id"] != user_id and not row["can_edit"]:
-        raise HTTPException(403, "collection is read-only")
-    return row
+    return collections.create_collection(user["id"], req.name)
 
 
 @app.patch("/api/collections/{collection_id}")
 def rename_collection(collection_id: int, req: CollectionReq, user=UserDep):
-    name = req.name.strip()
-    if not name:
-        raise HTTPException(400, "name required")
-    with db.conn() as con:
-        _own_collection(con, collection_id, user["id"])
-        try:
-            con.execute("UPDATE collections SET name=? WHERE id=?", (name, collection_id))
-        except sqlite3.IntegrityError:
-            raise HTTPException(409, f"collection '{name}' already exists")
-    return {"ok": True}
+    return collections.rename_collection(user["id"], collection_id, req.name)
 
 
 @app.delete("/api/collections/{collection_id}")
 def delete_collection(collection_id: int, user=UserDep):
-    unlink_targets: list[Path] = []
-    with db.conn() as con:
-        cand_ids = [
-            r["book_id"]
-            for r in con.execute(
-                "SELECT book_id FROM collection_books WHERE collection_id=?",
-                (collection_id,),
-            ).fetchall()
-        ]
-        cur = con.execute("DELETE FROM collections WHERE id=? AND user_id=?",
-                          (collection_id, user["id"]))
-        if not cur.rowcount:
-            _raise404()
-        for bid in cand_ids:
-            services.prune_orphan_collection_memberships(con, bid)
-        unlink_targets = services.cleanup_unreferenced_books(con, cand_ids)
-    for p in unlink_targets:
-        p.unlink(missing_ok=True)
-    return {"ok": True}
+    return collections.delete_collection(user["id"], collection_id)
 
 
 @app.get("/api/collections/{collection_id}")
 def get_collection(collection_id: int, user=UserDep):
-    with db.conn() as con:
-        c = con.execute(
-            """SELECT c.id, c.name,
-                      CASE WHEN c.user_id=:uid THEN 1 ELSE 0 END AS own,
-                      CASE WHEN c.user_id=:uid THEN NULL ELSE u.username END AS shared_by,
-                      CASE WHEN c.user_id=:uid THEN 1 ELSE COALESCE(cs.can_edit, 0) END AS can_edit
-               FROM collections c
-               JOIN users u ON u.id=c.user_id
-               LEFT JOIN collection_shares cs ON cs.collection_id=c.id AND cs.to_user=:uid
-               WHERE c.id=:cid AND (c.user_id=:uid OR cs.to_user IS NOT NULL)""",
-            {"cid": collection_id, "uid": user["id"]}).fetchone()
-        if not c:
-            _raise404()
-        rows = [dict(r) for r in con.execute(
-            f"""SELECT b.*, EXISTS(SELECT 1 FROM user_books ub
-                    WHERE ub.user_id=:uid AND ub.book_id=b.id AND ub.deleted_at IS NULL) AS own,
-                {services.shared_by_sql(':uid')} AS shared_by,
-                rp.pct AS progress_pct, m.status AS status, m.rating AS rating
-                FROM books b JOIN collection_books cb ON cb.book_id=b.id
-                LEFT JOIN reading_progress rp ON rp.book_id=b.id AND rp.user_id=:uid
-                LEFT JOIN user_book_meta m ON m.book_id=b.id AND m.user_id=:uid
-                WHERE cb.collection_id=:cid AND b.id IN ({services.visible_book_ids_sql(':uid')})
-                ORDER BY cb.added_at DESC, b.id DESC""",
-            {"uid": user["id"], "cid": collection_id})]
-    return {
-        "id": c["id"],
-        "name": c["name"],
-        "own": c["own"],
-        "shared_by": c["shared_by"],
-        "can_edit": c["can_edit"],
-        "books": _with_cover_v(rows),
-    }
+    return collections.get_collection(user["id"], collection_id)
 
 
 @app.post("/api/collections/{collection_id}/books")
 def collection_add_book(collection_id: int, req: BookIdReq, user=UserDep):
-    with db.conn() as con:
-        col = _editable_collection(con, collection_id, user["id"])
-        if not _book_visible(con, user["id"], req.book_id):
-            _raise404()
-        if col["user_id"] != user["id"] and not _book_visible(con, col["user_id"], req.book_id):
-            raise HTTPException(403, "only books accessible to the collection owner can be added")
-        con.execute("INSERT OR IGNORE INTO collection_books(collection_id, book_id) VALUES(?,?)",
-                    (collection_id, req.book_id))
-    return {"ok": True}
+    return collections.add_book_to_collection(user["id"], collection_id, req.book_id)
 
 
 @app.delete("/api/collections/{collection_id}/books/{book_id}")
 def collection_remove_book(collection_id: int, book_id: int, user=UserDep):
-    unlink_targets: list[Path] = []
-    with db.conn() as con:
-        _editable_collection(con, collection_id, user["id"])
-        cur = con.execute(
-            "DELETE FROM collection_books WHERE collection_id=? AND book_id=?",
-            (collection_id, book_id))
-        if not cur.rowcount:
-            _raise404()
-        services.prune_orphan_collection_memberships(con, book_id)
-        unlink_targets = services.cleanup_unreferenced_books(con, [book_id])
-    for p in unlink_targets:
-        p.unlink(missing_ok=True)
-    return {"ok": True}
+    return collections.remove_book_from_collection(user["id"], collection_id, book_id)
 
 
 class KindleSendReq(BaseModel):
@@ -1816,23 +1483,10 @@ class KindleSendReq(BaseModel):
 
 @app.post("/api/books/{book_id}/send-to-kindle")
 def send_to_kindle(book_id: int, req: KindleSendReq, user=UserDep):
-    with db.conn() as con:
-        if not _book_visible(con, user["id"], book_id):
-            _raise404()
-        b = con.execute("SELECT * FROM books WHERE id=?", (book_id,)).fetchone()
-        d = con.execute("SELECT email FROM kindle_devices WHERE id=? AND user_id=?",
-                        (req.device_id, user["id"])).fetchone()
-    if not b or not d:
-        _raise404()
-    path = book_path(b["sha256"], b["ext"])
-    if not path.exists():
-        _raise404()
-    cover_file = cover_path(b["sha256"], b["cover_ext"], mkdir=False) if b["cover_ext"] else None
     try:
-        kindle_send(path, b["title"], b["authors"], d["email"], book=dict(b), cover_file=cover_file)
+        return kindle.send_book_to_device(user["id"], book_id, req.device_id, sender=kindle_send)
     except KindleError as e:
         raise HTTPException(502, str(e))
-    return {"ok": True}
 
 
 # ---------- book store sources (Z-Library, LibGen, pluggable registry) ----------
@@ -1891,7 +1545,7 @@ def list_sources(user=UserDep):
 
 @app.get("/api/sources/search")
 async def sources_search_all(q: str, page: int = 1, ext: str = "", lang: str = "", user=UserDep):
-    eff_ext = _check_queue_ext(ext)
+    eff_ext = download_queue.check_queue_ext(ext)
     try:
         j = await registry.search_all(q, count=25, page=page, ext=eff_ext, lang=lang.strip())
     except SourceConfigError as e:
@@ -1904,17 +1558,17 @@ async def sources_search_all(q: str, page: int = 1, ext: str = "", lang: str = "
 
 @app.get("/api/sources/queue")
 def sources_queue_list(user=UserDep):
-    return zlib_queue(user=user)
+    return {"jobs": download_queue.list_queue(user["id"])}
 
 
 @app.delete("/api/sources/queue/{job_id}")
 def sources_queue_remove(job_id: int, user=UserDep):
-    return zlib_queue_remove(job_id, user=user)
+    return download_queue.remove_queue_job(user["id"], job_id)
 
 
 @app.post("/api/sources/queue/{job_id}/retry")
 def sources_queue_retry(job_id: int, user=UserDep):
-    return zlib_queue_retry(job_id, user=user)
+    return download_queue.retry_queue_job(user["id"], job_id)
 
 
 @app.get("/api/sources/libgen/cover")
@@ -1943,7 +1597,7 @@ async def source_search(source_id: str, q: str, page: int = 1, ext: str = "", la
     adapter = registry.get(source_id)
     if adapter is None:
         raise HTTPException(404, f"unknown source '{source_id}'")
-    eff_ext = _check_queue_ext(ext)
+    eff_ext = download_queue.check_queue_ext(ext)
     count = 50 if adapter.id == "libgen" else 20
     try:
         j = await adapter.search_page(q, count=count, page=page, ext=eff_ext, lang=lang.strip())
@@ -1959,7 +1613,7 @@ async def source_search(source_id: str, q: str, page: int = 1, ext: str = "", la
 async def zlib_search(q: str, page: int = 1, ext: str = "", lang: str = "", user=UserDep):
     try:
         j = await zlib_source.search_page(
-            q, count=20, page=page, ext=_check_queue_ext(ext), lang=lang.strip()
+            q, count=20, page=page, ext=download_queue.check_queue_ext(ext), lang=lang.strip()
         )
     except SourceConfigError as e:
         raise HTTPException(400, str(e))
@@ -1993,127 +1647,57 @@ class ZlibQueueReq(BaseModel):
 QueueReq = ZlibQueueReq
 
 
-def _check_queue_ext(ext: str) -> str:
-    """Queue only formats the reader can open. An empty extension is allowed —
-    the real format is only known once the file lands (validated in _run_job)."""
-    ext = (ext or "").lower().strip()
-    if ext and ext not in metadata.EXTS:
-        raise HTTPException(400, f"unsupported format '{ext}', allowed: "
-                                 f"{', '.join(sorted(metadata.EXTS))}")
-    return ext
-
-
-def _pack_job_meta(req: ZlibQueueReq) -> str:
-    extra = {}
-    for k in ("isbn", "year", "language", "publisher", "description"):
-        val = (getattr(req, k, "") or "").strip()
-        if val:
-            extra[k] = val[:1000 if k == "description" else 200]
-    return json.dumps(extra) if extra else ""
-
-
-def _enqueue_for_source(source_id: str, req: ZlibQueueReq, user) -> dict:
-    adapter = registry.get(source_id)
-    if adapter is None:
-        raise HTTPException(404, f"unknown source '{source_id}'")
-    try:
-        bid = adapter.validate_id(req.id)
-    except ValueError as e:
-        raise HTTPException(400, str(e))
-    ext = _check_queue_ext(req.extension)
-    meta_json = _pack_job_meta(req)
-    with db.conn() as con:
-        con.execute(
-            """INSERT OR IGNORE INTO download_jobs
-               (user_id, zlib_id, title, authors, cover_url, ext, size_text, source, meta_json)
-               VALUES(?,?,?,?,?,?,?,?,?)""",
-            (user["id"], bid, req.name, req.authors, req.cover,
-             ext, req.size, adapter.id, meta_json))
-        row = con.execute("SELECT * FROM download_jobs WHERE user_id=? AND zlib_id=?",
-                          (user["id"], bid)).fetchone()
-        if (
-            row
-            and row["status"] not in ("downloading", "processing")
-            and (row["source"] != adapter.id or registry.get(row["source"]) is None)
-        ):
-            con.execute(
-                """UPDATE download_jobs
-                   SET source=?, title=?, authors=?, cover_url=?, ext=?, size_text=?, meta_json=?,
-                       status='queued', error='', attempts=0, bytes_done=NULL, bytes_total=NULL,
-                       next_attempt_at=NULL, updated_at=?
-                   WHERE id=?""",
-                (adapter.id, req.name, req.authors, req.cover, ext, req.size, meta_json,
-                 _now_str(), row["id"]),
-            )
-            row = con.execute("SELECT * FROM download_jobs WHERE id=?", (row["id"],)).fetchone()
-    return dict(row)
-
-
 @app.post("/api/sources/{source_id}/queue")
 def source_enqueue(source_id: str, req: ZlibQueueReq, user=UserDep):
-    return _enqueue_for_source(source_id, req, user)
+    return download_queue.enqueue_for_source(
+        user["id"],
+        source_id,
+        book_id=req.id,
+        name=req.name,
+        authors=req.authors,
+        cover=req.cover,
+        extension=req.extension,
+        size=req.size,
+        isbn=req.isbn,
+        year=req.year,
+        language=req.language,
+        publisher=req.publisher,
+        description=req.description,
+    )
 
 
 @app.post("/api/zlib/queue")
 def zlib_enqueue(req: ZlibQueueReq, user=UserDep):
-    return _enqueue_for_source("zlibrary", req, user)
+    return download_queue.enqueue_for_source(
+        user["id"],
+        "zlibrary",
+        book_id=req.id,
+        name=req.name,
+        authors=req.authors,
+        cover=req.cover,
+        extension=req.extension,
+        size=req.size,
+        isbn=req.isbn,
+        year=req.year,
+        language=req.language,
+        publisher=req.publisher,
+        description=req.description,
+    )
 
 
 @app.get("/api/zlib/queue")
 def zlib_queue(user=UserDep):
-    # limits are NOT included: the frontend fetches /api/zlib/limits once per
-    # dialog open — calling the zlib CLI on every 3s poll would spawn a process
-    # per poll.
-    # in_library/book_id: did this store item already land on the user's shelf?
-    # Cross-check both books.zlib_id and books.md5.
-    with db.conn() as con:
-        jobs = [dict(r) for r in con.execute(
-            """SELECT j.*,
-                      (SELECT b.id FROM books b
-                       WHERE (
-                           b.zlib_id = j.zlib_id
-                           OR (b.md5 IS NOT NULL AND b.md5 != '' AND b.md5 = LOWER(j.zlib_id))
-                       )
-                       AND EXISTS (SELECT 1 FROM user_books ub
-                                   WHERE ub.user_id = j.user_id AND ub.book_id = b.id AND ub.deleted_at IS NULL)
-                       LIMIT 1) AS book_id
-               FROM download_jobs j
-               WHERE j.user_id=? ORDER BY j.id DESC LIMIT 200""",
-            (user["id"],))]
-    for j in jobs:
-        j["in_library"] = 1 if j.get("book_id") is not None else 0
-    return {"jobs": jobs}
+    return {"jobs": download_queue.list_queue(user["id"])}
 
 
 @app.delete("/api/zlib/queue/{job_id}")
 def zlib_queue_remove(job_id: int, user=UserDep):
-    with db.conn() as con:
-        # atomic: a job claimed by the worker between check and delete must not
-        # be removed mid-download (else quota is spent for a book nobody sees)
-        cur = con.execute("DELETE FROM download_jobs WHERE id=? AND user_id=? "
-                          "AND status NOT IN ('downloading','processing')", (job_id, user["id"]))
-        if cur.rowcount == 0:
-            row = con.execute("SELECT 1 FROM download_jobs WHERE id=? AND user_id=?",
-                              (job_id, user["id"])).fetchone()
-            if not row:
-                _raise404()
-            raise HTTPException(409, "download in progress")
-    return {"ok": True}
+    return download_queue.remove_queue_job(user["id"], job_id)
 
 
 @app.post("/api/zlib/queue/{job_id}/retry")
 def zlib_queue_retry(job_id: int, user=UserDep):
-    with db.conn() as con:
-        row = con.execute("SELECT status FROM download_jobs WHERE id=? AND user_id=?",
-                          (job_id, user["id"])).fetchone()
-        if not row:
-            _raise404()
-        if row["status"] != "failed":
-            raise HTTPException(400, "only failed jobs can be retried")
-        con.execute("UPDATE download_jobs SET status='queued', error='', attempts=0, "
-                    "bytes_done=NULL, bytes_total=NULL, next_attempt_at=NULL, updated_at=? "
-                    "WHERE id=?", (_now_str(), job_id))
-    return {"ok": True}
+    return download_queue.retry_queue_job(user["id"], job_id)
 
 
 # ---------- AI assistant chat ----------
@@ -2693,17 +2277,11 @@ MAX_ATTEMPTS = 3
 BACKOFF_MIN = (5, 30)   # retry delay after attempt 1, 2
 
 
-def _now_str(offset_min: int = 0) -> str:
-    """UTC timestamp matching sqlite datetime('now') format, for string compares."""
-    dt = datetime.now(timezone.utc) + timedelta(minutes=offset_min)
-    return dt.strftime("%Y-%m-%d %H:%M:%S")
-
-
 def _job_update(job_id: int, **fields) -> None:
     cols = ", ".join(f"{k}=?" for k in fields)
     with db.conn() as con:
         con.execute(f"UPDATE download_jobs SET {cols}, updated_at=? WHERE id=?",
-                    (*fields.values(), _now_str(), job_id))
+                    (*fields.values(), download_queue.now_str(), job_id))
 
 
 def _claim_next_job() -> dict | None:
@@ -2717,11 +2295,11 @@ def _claim_next_job() -> dict | None:
                WHERE (status IN ('queued','waiting_quota')
                       AND (next_attempt_at IS NULL OR next_attempt_at <= ?))
                   OR (status IN ('downloading','processing') AND updated_at < ?)
-               ORDER BY id LIMIT 1""", (_now_str(), _now_str(-15))).fetchone()
+               ORDER BY id LIMIT 1""", (download_queue.now_str(), download_queue.now_str(-15))).fetchone()
         if not row:
             return None
         con.execute("UPDATE download_jobs SET status='downloading', updated_at=? WHERE id=?",
-                    (_now_str(), row["id"]))
+                    (download_queue.now_str(), row["id"]))
         return dict(row)
 
 
@@ -2734,7 +2312,7 @@ def _job_backoff(jid: int, job: dict, e: Exception) -> None:
     else:
         _job_update(jid, status="queued", error=str(e)[:300], attempts=attempts,
                     bytes_done=None, bytes_total=None,
-                    next_attempt_at=_now_str(BACKOFF_MIN[attempts - 1]))
+                    next_attempt_at=download_queue.now_str(BACKOFF_MIN[attempts - 1]))
 
 
 def _make_progress_cb(jid: int):
@@ -2772,7 +2350,11 @@ async def _run_job(job: dict) -> None:
         _job_update(jid, status="failed", error=str(e)[:300], next_attempt_at=None)
         return
     except SourceQuotaExhausted as e:
-        next_at = max(_now_str(), e.reset_at) if e.reset_at else _now_str(QUOTA_RECHECK_MIN)
+        next_at = (
+            max(download_queue.now_str(), e.reset_at)
+            if e.reset_at
+            else download_queue.now_str(QUOTA_RECHECK_MIN)
+        )
         _job_update(jid, status="waiting_quota", next_attempt_at=next_at,
                     error=str(e)[:300], bytes_done=None, bytes_total=None)
         return
@@ -2843,7 +2425,7 @@ async def download_worker():
             print(f"download_worker: {e!r}", flush=True)
             if job:  # claim happened before the failure — put it back for a later pass
                 try:
-                    _job_update(job["id"], status="queued", next_attempt_at=_now_str(1))
+                    _job_update(job["id"], status="queued", next_attempt_at=download_queue.now_str(1))
                 except Exception:
                     pass
             await asyncio.sleep(1)

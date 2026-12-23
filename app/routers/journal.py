@@ -7,8 +7,6 @@ import os
 import re
 import sqlite3
 import tempfile
-import uuid
-from collections import Counter
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -18,7 +16,7 @@ import httpx
 from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 from pydantic import BaseModel, Field, field_validator
 
-from .. import db, reading_activity, services
+from .. import db, library, reading_activity, services
 from ..auth import UserDep
 
 router = APIRouter(prefix="/api")
@@ -92,28 +90,7 @@ def delete_read_log(book_id: int, log_id: int, user=UserDep):
 
 @router.get("/tags")
 def list_tags(user=UserDep):
-    with db.conn() as con:
-        rows = con.execute(
-            f"""SELECT m.tags
-               FROM user_book_meta m
-               WHERE m.user_id=? AND m.tags != ''
-                 AND m.book_id IN ({services.visible_book_ids_sql('?')})""",
-            (user["id"], user["id"], user["id"], user["id"]),
-        ).fetchall()
-    counts: Counter[str] = Counter()
-    labels: dict[str, str] = {}
-    for r in rows:
-        normed = services.normalize_tags(r["tags"])
-        if not normed:
-            continue
-        for tag in normed.split(", "):
-            key = tag.lower()
-            labels.setdefault(key, tag)
-            counts[key] += 1
-    return [
-        {"tag": labels[k], "count": c}
-        for k, c in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
-    ]
+    return library.list_tags(user["id"])
 
 
 # ---------- Multi-format grouping ----------
@@ -124,53 +101,12 @@ class GroupBooksReq(BaseModel):
 
 @router.post("/books/{book_id}/group")
 def group_books(book_id: int, req: GroupBooksReq, user=UserDep):
-    if book_id == req.other_book_id:
-        raise HTTPException(400, "cannot group a book with itself")
-    with db.conn() as con:
-        b1 = services.editable_book(con, book_id, user)
-        b2 = services.editable_book(con, req.other_book_id, user)
-        g1 = (b1["work_group_id"] or "").strip()
-        g2 = (b2["work_group_id"] or "").strip()
-        if g1 and g2:
-            gid = g1
-            if g1 != g2:
-                is_admin = 1 if user["role"] == "admin" else 0
-                con.execute(
-                    "UPDATE books SET work_group_id=? WHERE work_group_id=? AND (added_by=? OR ?=1)",
-                    (gid, g2, user["id"], is_admin),
-                )
-        elif g1:
-            gid = g1
-            con.execute("UPDATE books SET work_group_id=? WHERE id=?", (gid, req.other_book_id))
-        elif g2:
-            gid = g2
-            con.execute("UPDATE books SET work_group_id=? WHERE id=?", (gid, book_id))
-        else:
-            gid = uuid.uuid4().hex[:16]
-            con.execute("UPDATE books SET work_group_id=? WHERE id IN (?,?)", (gid, book_id, req.other_book_id))
-
-        fmts = con.execute(
-            f"""SELECT b.id, b.title, b.ext, b.size
-               FROM books b
-               WHERE b.work_group_id=?
-                 AND b.id IN ({services.visible_book_ids_sql('?')})
-               ORDER BY b.id ASC""",
-            (gid, user["id"], user["id"], user["id"]),
-        ).fetchall()
-    return {"work_group_id": gid, "formats": [dict(r) for r in fmts]}
+    return library.group_books(user, book_id, req.other_book_id)
 
 
 @router.delete("/books/{book_id}/group")
 def ungroup_book(book_id: int, user=UserDep):
-    with db.conn() as con:
-        b = services.editable_book(con, book_id, user)
-        gid = (b["work_group_id"] or "").strip()
-        con.execute("UPDATE books SET work_group_id=NULL WHERE id=?", (book_id,))
-        if gid:
-            rem = con.execute("SELECT id, added_by FROM books WHERE work_group_id=?", (gid,)).fetchall()
-            if len(rem) == 1 and (rem[0]["added_by"] == user["id"] or user["role"] == "admin"):
-                con.execute("UPDATE books SET work_group_id=NULL WHERE id=?", (rem[0]["id"],))
-    return {"ok": True}
+    return library.ungroup_book(user, book_id)
 
 
 # ---------- Wishlist ----------
@@ -206,43 +142,26 @@ class WishlistReq(BaseModel):
 
 @router.get("/wishlist")
 def list_wishlist(user=UserDep):
-    with db.conn() as con:
-        rows = con.execute(
-            "SELECT * FROM wishlist WHERE user_id=? ORDER BY id DESC",
-            (user["id"],),
-        ).fetchall()
-    return [dict(r) for r in rows]
+    return library.list_wishlist(user["id"])
 
 
 @router.post("/wishlist", status_code=201)
 def create_wishlist_item(req: WishlistReq, user=UserDep):
-    with db.conn() as con:
-        cur = con.execute(
-            """INSERT INTO wishlist(user_id, title, authors, isbn, series, series_index, cover_url, notes, source)
-               VALUES(?,?,?,?,?,?,?,?,?)""",
-            (
-                user["id"],
-                req.title,
-                req.authors.strip(),
-                req.isbn.strip(),
-                req.series.strip(),
-                req.series_index,
-                req.cover_url,
-                req.notes.strip(),
-                "manual",
-            ),
-        )
-        row = con.execute("SELECT * FROM wishlist WHERE id=?", (cur.lastrowid,)).fetchone()
-    return dict(row)
+    return library.create_wishlist_item(
+        user["id"],
+        title=req.title,
+        authors=req.authors,
+        isbn=req.isbn,
+        series=req.series,
+        series_index=req.series_index,
+        cover_url=req.cover_url,
+        notes=req.notes,
+    )
 
 
 @router.delete("/wishlist/{item_id}")
 def delete_wishlist_item(item_id: int, user=UserDep):
-    with db.conn() as con:
-        cur = con.execute("DELETE FROM wishlist WHERE id=? AND user_id=?", (item_id, user["id"]))
-        if cur.rowcount == 0:
-            raise HTTPException(404, "not found")
-    return {"ok": True}
+    return library.delete_wishlist_item(user["id"], item_id)
 
 
 # ---------- Importers (Goodreads / StoryGraph / Calibre) ----------

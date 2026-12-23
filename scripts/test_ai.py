@@ -402,31 +402,28 @@ class MetadataEndpointTests(unittest.TestCase):
         self.assertEqual(cm.exception.status_code, 400)
 
     def test_shared_nonowner_gets_403(self):
-        from fastapi import HTTPException
+        from app.errors import ForbiddenError
         own_book(self.mate, self.bid)
         with db.conn() as con:
             con.execute("INSERT OR IGNORE INTO shares(book_id, from_user, to_user) VALUES(?,?,?)",
                         (self.bid, self.uid, self.mate))
-        with self.assertRaises(HTTPException) as cm:
+        with self.assertRaises(ForbiddenError):
             self._patch({"title": "X"}, user=self.mate)
-        self.assertEqual(cm.exception.status_code, 403)
-        with self.assertRaises(HTTPException) as cm:
+        with self.assertRaises(ForbiddenError):
             asyncio.run(main.remetadata_book(
                 self.bid, main.RemetaReq(query="Q"), user={"id": self.mate, "role": "user"}))
-        self.assertEqual(cm.exception.status_code, 403)
 
     def test_invisible_book_404(self):
-        from fastapi import HTTPException
-        with self.assertRaises(HTTPException) as cm:
+        from app.errors import NotFoundError
+        with self.assertRaises(NotFoundError):
             self._patch({"title": "X"}, user=self.mate)  # dave can't see it at all
-        self.assertEqual(cm.exception.status_code, 404)
 
     def test_remetadata_enriches_and_keeps_blanks(self):
         import unittest.mock as mock
         async def fake_google(title, author):
             return {"title": "Real Book Title", "year": 1999}  # authors stays blank
         with mock.patch.object(main.metadata, "_google", fake_google), \
-             mock.patch.object(main, "_write_cover", return_value=None) as wc:
+             mock.patch.object(main.services, "write_cover", return_value=None) as wc:
             out = asyncio.run(main.remetadata_book(
                 self.bid, main.RemetaReq(query="Kleppmann - Real Book"), user={"id": self.uid, "role": "user"}))
         wc.assert_called_once()  # cover from the chain is persisted too
@@ -443,7 +440,7 @@ class MetadataEndpointTests(unittest.TestCase):
             con.execute("UPDATE books SET cover_ext='svg' WHERE id=?", (self.bid,))
         old = storage.cover_path(sha, "svg")
         old.write_bytes(b"old-svg")
-        ext = main._write_cover(sha, {"cover": b"png-bytes", "cover_ext": "png"}, "svg")
+        ext = main.services.write_cover(sha, {"cover": b"png-bytes", "cover_ext": "png"}, "svg")
         self.assertEqual(ext, "png")
         self.assertEqual(storage.cover_path(sha, "png").read_bytes(), b"png-bytes")
         self.assertFalse(old.exists())  # old extension unlinked
@@ -545,15 +542,14 @@ class OwnershipBoundaryTests(unittest.TestCase):
         return {"id": uid, "role": role}
 
     def test_patch_boundary(self):
-        from fastapi import HTTPException
-        for user, code in ((self.mate, 403), (self.outsider, 404), (self.owner, 200)):
-            if code == 200:
+        from app.errors import ForbiddenError, NotFoundError
+        for user, exc in ((self.mate, ForbiddenError), (self.outsider, NotFoundError), (self.owner, None)):
+            if exc is None:
                 out = main.update_book(self.bid, main.BookPatch(year=2020), user=self._u(user))
                 self.assertEqual(out["year"], 2020)
             else:
-                with self.assertRaises(HTTPException) as cm:
+                with self.assertRaises(exc):
                     main.update_book(self.bid, main.BookPatch(year=2020), user=self._u(user))
-                self.assertEqual(cm.exception.status_code, code)
 
     def test_admin_bypasses_on_all_three(self):
         import unittest.mock as mock
@@ -573,12 +569,12 @@ class OwnershipBoundaryTests(unittest.TestCase):
 
     def test_remetadata_and_cover_boundary(self):
         import unittest.mock as mock
-        from fastapi import HTTPException
+        from app.errors import ForbiddenError, NotFoundError
         with mock.patch.object(main.metadata, "build_metadata",
                                mock.AsyncMock(return_value={})):
-            for user, code in ((self.mate, 403), (self.outsider, 404), (self.owner, 200)):
+            for user, exc in ((self.mate, ForbiddenError), (self.outsider, NotFoundError), (self.owner, None)):
                 u = self._u(user)
-                if code == 200:
+                if exc is None:
                     out = asyncio.run(main.remetadata_book(
                         self.bid, main.RemetaReq(), user=u))
                     self.assertIn("after", out)
@@ -590,9 +586,8 @@ class OwnershipBoundaryTests(unittest.TestCase):
                                   self.bid, main.RemetaReq(), user=u)),
                              ("cover",
                               lambda: main.refetch_cover(self.bid, user=u))):
-                    with self.assertRaises(HTTPException) as cm:
+                    with self.assertRaises(exc, msg=f"{call[0]} {exc.__name__}"):
                         asyncio.run(call[1]())
-                    self.assertEqual(cm.exception.status_code, code, f"{call[0]} {code}")
 
 
 

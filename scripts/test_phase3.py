@@ -20,7 +20,7 @@ db.DB_PATH = _TMP / "ebook.db"
 os.environ["BOOKPLATE_ADMIN_USER"] = "rootadmin"
 os.environ["BOOKPLATE_ADMIN_PASS"] = "bootpass1"
 
-from app import ai, main, settings, storage  # noqa: E402
+from app import ai, errors, main, settings, storage  # noqa: E402
 from app.auth import hash_password, make_token, session_user, verify_password  # noqa: E402
 from app.routers import journal as journal_router  # noqa: E402
 from fastapi import BackgroundTasks, HTTPException, Response, UploadFile  # noqa: E402
@@ -98,16 +98,15 @@ class Phase3Tests(unittest.TestCase):
             con.execute("INSERT INTO user_books(user_id, book_id) VALUES(?,?)", (self.u1["id"], bid))
 
         # Non-owner rejected (404 because not visible yet)
+        from app.errors import ForbiddenError, NotFoundError
         uf_svg = UploadFile(filename="x.svg", file=io.BytesIO(b"<svg/>"))
-        with self.assertRaises(HTTPException) as cm:
+        with self.assertRaises(NotFoundError):
             asyncio.run(main.upload_book_cover(bid, uf_svg, user=self.u2))
-        self.assertEqual(cm.exception.status_code, 404)
 
         # Share with u2, u2 still cannot upload cover (403)
         main.share_book(bid, main.ShareReq(username="p3_other"), user=self.u1)
-        with self.assertRaises(HTTPException) as cm:
+        with self.assertRaises(ForbiddenError):
             asyncio.run(main.upload_book_cover(bid, UploadFile(filename="x.png", file=io.BytesIO(_PNG_1X1)), user=self.u2))
-        self.assertEqual(cm.exception.status_code, 403)
 
         # Owner uploading non-raster (SVG) -> 400
         with self.assertRaises(HTTPException) as cm:
@@ -321,9 +320,8 @@ class Phase3Tests(unittest.TestCase):
 
         # Co-owner cannot see or revoke u1's shares
         self.assertEqual(main.list_book_shares(bid, user=co), [])
-        with self.assertRaises(HTTPException) as cm:
+        with self.assertRaises(errors.NotFoundError):
             main.revoke_book_share(bid, rec["id"], user=co)
-        self.assertEqual(cm.exception.status_code, 404)
 
         # Admin can see all shares even when not owning the book
         self.assertEqual([s["username"] for s in main.list_book_shares(bid, user=adm)], ["p3_recipient"])

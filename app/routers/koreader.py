@@ -1,5 +1,4 @@
 """KOReader sync API compatible endpoints (/api/koreader/...)."""
-import hashlib
 import time
 from datetime import datetime, timezone
 
@@ -22,13 +21,8 @@ def _koreader_user(request: Request):
     raw_user = (request.headers.get("x-auth-user") or "").strip().lower()
     raw_key = (request.headers.get("x-auth-key") or "").strip()
     if raw_key.startswith("bp_"):
-        h = hashlib.sha256(raw_key.encode()).hexdigest()
-        with db.conn() as con:
-            row = con.execute(
-                "SELECT u.* FROM api_tokens t JOIN users u ON u.id=t.user_id WHERE t.token_hash=?",
-                (h,),
-            ).fetchone()
-        if row and row["status"] == "active" and (not raw_user or row["username"].lower() == raw_user):
+        row = auth.resolve_api_token(raw_key, active_only=True)
+        if row and (not raw_user or row["username"].lower() == raw_user):
             auth.clear_attempts("koreader_auth", ip)
             return dict(row)
     auth.record_attempt("koreader_auth", ip, 300)

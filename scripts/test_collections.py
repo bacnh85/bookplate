@@ -24,10 +24,9 @@ import os  # noqa: E402
 os.environ["BOOKPLATE_ADMIN_USER"] = "rootadmin"
 os.environ["BOOKPLATE_ADMIN_PASS"] = "bootpass1"
 
-from fastapi import HTTPException  # noqa: E402
-
 from app import main, settings  # noqa: E402  (runs db.init on the temp dir)
 from app.auth import hash_password  # noqa: E402
+from app.errors import ConflictError, DomainError, NotFoundError, ValidationError  # noqa: E402
 
 
 def mk_user(username, role="user"):
@@ -71,14 +70,13 @@ class CollectionTests(unittest.TestCase):
         self.assertEqual(c["book_count"], 0)
         rows = main.list_collections(u)
         self.assertEqual([r["name"] for r in rows], ["Sci-fi"])
-        with self.assertRaises(HTTPException) as ctx:
+        with self.assertRaises(ConflictError):
             main.create_collection(main.CollectionReq(name=" sci-fi "), u)  # unique per user
-        self.assertEqual(ctx.exception.status_code, 409)
         main.rename_collection(c["id"], main.CollectionReq(name="Space"), u)
         self.assertEqual(main.list_collections(u)[0]["name"], "Space")
         main.delete_collection(c["id"], u)
         self.assertEqual(main.list_collections(u), [])
-        with self.assertRaises(HTTPException):
+        with self.assertRaises(NotFoundError):
             main.delete_collection(c["id"], u)
 
     def test_names_are_per_user(self):
@@ -89,9 +87,8 @@ class CollectionTests(unittest.TestCase):
         self.assertEqual(len(main.list_collections(b)), 1)
 
     def test_empty_name_rejected(self):
-        with self.assertRaises(HTTPException) as ctx:
+        with self.assertRaises(ValidationError):
             main.create_collection(main.CollectionReq(name="   "), {"id": self.u1})
-        self.assertEqual(ctx.exception.status_code, 400)
 
     def test_membership_and_visibility(self):
         u = {"id": self.u1}
@@ -100,22 +97,22 @@ class CollectionTests(unittest.TestCase):
         foreign = mk_book("Foreign book", self.u2, "b" * 64)  # not visible to u1
         c = main.create_collection(main.CollectionReq(name="Reading"), u)
         main.collection_add_book(c["id"], main.BookIdReq(book_id=own), u)
-        with self.assertRaises(HTTPException):  # invisible book can't be added
+        with self.assertRaises(NotFoundError):  # invisible book can't be added
             main.collection_add_book(c["id"], main.BookIdReq(book_id=foreign), u)
         got = main.get_collection(c["id"], u)
         self.assertEqual([b["id"] for b in got["books"]], [own])
         self.assertEqual(got["books"][0]["own"], 1)
         self.assertEqual(main.list_collections(u)[0]["book_count"], 1)
         # another user can't see or mutate the collection
-        with self.assertRaises(HTTPException):
+        with self.assertRaises(DomainError):
             main.get_collection(c["id"], other)
-        with self.assertRaises(HTTPException):
+        with self.assertRaises(DomainError):
             main.collection_add_book(c["id"], main.BookIdReq(book_id=foreign), other)
-        with self.assertRaises(HTTPException):
+        with self.assertRaises(DomainError):
             main.delete_collection(c["id"], other)
         # remove membership
         main.collection_remove_book(c["id"], own, u)
-        with self.assertRaises(HTTPException):
+        with self.assertRaises(NotFoundError):
             main.collection_remove_book(c["id"], own, u)  # already gone
         self.assertEqual(main.get_collection(c["id"], u)["books"], [])
 

@@ -1,11 +1,13 @@
 """Shared domain services used by main.py, routers/, and mcp_server.py."""
+import hashlib
 import json
+import math
 import re
+import secrets
 from pathlib import Path
 
-from fastapi import HTTPException
-
 from . import db, metadata
+from .errors import ForbiddenError, NotFoundError, ValidationError
 from .reading_activity import (
     book_visible as book_visible,
     normalize_rating as normalize_rating,
@@ -14,6 +16,23 @@ from .reading_activity import (
     validate_iso_date as validate_iso_date,
 )
 from .storage import book_path, cover_path, linearized_path, write_bytes_atomic
+
+_ITERATIONS = 200_000
+
+
+def hash_password(pw: str) -> str:
+    salt = secrets.token_bytes(16)
+    dk = hashlib.pbkdf2_hmac("sha256", pw.encode(), salt, _ITERATIONS)
+    return f"{salt.hex()}:{dk.hex()}"
+
+
+def verify_password(pw: str, stored: str) -> bool:
+    try:
+        salt_hex, dk_hex = stored.split(":")
+    except ValueError:
+        return False
+    dk = hashlib.pbkdf2_hmac("sha256", pw.encode(), bytes.fromhex(salt_hex), _ITERATIONS)
+    return secrets.compare_digest(dk.hex(), dk_hex)
 
 META_FIELDS = (
     "title",
@@ -246,10 +265,23 @@ def editable_book(con, book_id: int, user):
     """Visible book the requester may modify: uploader or admin."""
     b = con.execute("SELECT * FROM books WHERE id=?", (book_id,)).fetchone()
     if not b or not book_visible(con, user["id"], book_id):
-        raise HTTPException(404, "not found")
+        raise NotFoundError("not found")
     if b["added_by"] != user["id"] and user["role"] != "admin":
-        raise HTTPException(403, "only the uploader (or an admin) can modify this book")
+        raise ForbiddenError("only the uploader (or an admin) can modify this book")
     return b
+
+
+def validate_series_index(val) -> float:
+    """Parse and validate a finite non-boolean series_index value."""
+    if isinstance(val, bool):
+        raise ValidationError("invalid series_index")
+    try:
+        idx = float(val)
+    except (TypeError, ValueError) as exc:
+        raise ValidationError("invalid series_index") from exc
+    if not math.isfinite(idx):
+        raise ValidationError("invalid series_index")
+    return idx
 
 
 def normalize_book_fields(raw_fields: dict) -> dict:
@@ -257,30 +289,22 @@ def normalize_book_fields(raw_fields: dict) -> dict:
     fields: dict = {}
     for k, v in raw_fields.items():
         if k not in _META_SET:
-            raise HTTPException(400, f"unknown metadata field: {k}")
+            raise ValidationError(f"unknown metadata field: {k}")
         if k == "year":
             if v is None or v == "":
                 fields[k] = None
             else:
                 if isinstance(v, bool):
-                    raise HTTPException(400, "year out of range")
+                    raise ValidationError("year out of range")
                 try:
                     yv = int(v)
                 except (TypeError, ValueError) as exc:
-                    raise HTTPException(400, "year out of range") from exc
+                    raise ValidationError("year out of range") from exc
                 if not 0 < yv < 3000:
-                    raise HTTPException(400, "year out of range")
+                    raise ValidationError("year out of range")
                 fields[k] = yv
         elif k == "series_index":
-            if v is None or v == "":
-                fields[k] = None
-            else:
-                if isinstance(v, bool):
-                    raise HTTPException(400, "invalid series_index")
-                try:
-                    fields[k] = float(v)
-                except (TypeError, ValueError) as exc:
-                    raise HTTPException(400, "invalid series_index") from exc
+            fields[k] = None if v is None or v == "" else validate_series_index(v)
         elif k == "series":
             s = (v or "").strip() if isinstance(v, str) else ("" if v is None else str(v).strip())
             fields[k] = s or None
@@ -344,7 +368,7 @@ def soft_or_hard_remove_book(con, book_id: int, user_id: int, *, trash: bool = F
     that should be unlinked AFTER the transaction commits."""
     b = con.execute("SELECT * FROM books WHERE id=?", (book_id,)).fetchone()
     if not b or not book_visible(con, user_id, book_id):
-        raise HTTPException(404, "not found")
+        raise NotFoundError("not found")
     if trash:
         own = con.execute(
             "SELECT 1 FROM user_books WHERE user_id=? AND book_id=? AND deleted_at IS NULL",

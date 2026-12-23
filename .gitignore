@@ -1,6 +1,6 @@
 .env.local
 
-.venv/
+.venv
 data/
 data.wiped-*/
 __pycache__/

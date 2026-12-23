@@ -8,6 +8,7 @@ destination addresses are per-user kindle_devices rows or user profile emails.
 from contextlib import contextmanager
 import re
 import smtplib
+import sqlite3
 import ssl
 import unicodedata
 from datetime import datetime, timezone
@@ -16,7 +17,8 @@ from email.utils import format_datetime
 from pathlib import Path
 import zipfile
 
-from . import epub_tools, settings
+from . import db, epub_tools, errors, services, settings
+from .storage import book_path, cover_path
 
 MAX_SIZE = 50 * 1024 * 1024  # Amazon's send-to-kindle attachment cap
 SENDEXTS = {"epub", "pdf"}
@@ -202,3 +204,64 @@ def send(
             s.send_message(msg)
         except (smtplib.SMTPException, OSError) as e:
             raise KindleError(f"SMTP: {e}")
+
+
+def list_devices(user_id: int) -> list[dict]:
+    with db.conn() as con:
+        rows = con.execute(
+            "SELECT id, label, email FROM kindle_devices WHERE user_id=? ORDER BY id",
+            (user_id,),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def add_device(user_id: int, email: str, label: str = "") -> list[dict]:
+    clean_email = (email or "").strip()
+    if not EMAIL_RE.match(clean_email) or not clean_email.lower().endswith("@kindle.com"):
+        raise errors.ValidationError("enter your Kindle address (ends in @kindle.com)")
+    clean_label = (label or "").strip() or clean_email
+    with db.conn() as con:
+        try:
+            con.execute(
+                "INSERT INTO kindle_devices(user_id, label, email) VALUES(?,?,?)",
+                (user_id, clean_label, clean_email),
+            )
+        except sqlite3.IntegrityError:
+            raise errors.ConflictError(f"{clean_email} is already in your device list")
+    return list_devices(user_id)
+
+
+def delete_device(user_id: int, device_id: int) -> dict:
+    with db.conn() as con:
+        cur = con.execute(
+            "DELETE FROM kindle_devices WHERE id=? AND user_id=?",
+            (device_id, user_id),
+        )
+    if not cur.rowcount:
+        raise errors.NotFoundError("no such device")
+    return {"ok": True}
+
+
+def send_book_to_device(
+    user_id: int,
+    book_id: int,
+    device_id: int,
+    *,
+    sender=None,
+) -> dict:
+    with db.conn() as con:
+        if not services.book_visible(con, user_id, book_id):
+            raise errors.NotFoundError("not found")
+        b = con.execute("SELECT * FROM books WHERE id=?", (book_id,)).fetchone()
+        d = con.execute(
+            "SELECT email FROM kindle_devices WHERE id=? AND user_id=?",
+            (device_id, user_id),
+        ).fetchone()
+    if not b or not d:
+        raise errors.NotFoundError("not found")
+    path = book_path(b["sha256"], b["ext"])
+    if not path.exists():
+        raise errors.NotFoundError("not found")
+    cover_file = cover_path(b["sha256"], b["cover_ext"], mkdir=False) if b["cover_ext"] else None
+    (sender or send)(path, b["title"], b["authors"], d["email"], book=dict(b), cover_file=cover_file)
+    return {"ok": True}

@@ -14,7 +14,7 @@ Single-context layout (`GLOSSARY.md` and `docs/adr/` at the repo root). See `doc
 
 ### Architecture
 
-Non-obvious cross-cutting couplings (MCP direct handler calls, FastAPI import boundaries): see `docs/agents/architecture.md`.
+Non-obvious cross-cutting couplings (MCP direct handler calls, domain import boundaries, direct-call offline tests, sandboxed git in worktrees): see `docs/agents/architecture.md`.
 
 ## Layout
 

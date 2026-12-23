@@ -8,7 +8,7 @@ from fastapi import APIRouter, HTTPException
 from fastapi.responses import FileResponse, JSONResponse
 from starlette.background import BackgroundTask
 
-from .. import db, services, storage
+from .. import db, library, services, storage
 from ..auth import AdminDep, UserDep
 
 router = APIRouter(prefix="/api")
@@ -109,66 +109,19 @@ def garbage_collect_files(dry_run: bool = False, admin=AdminDep):
 
 @router.get("/trash")
 def list_trash(user=UserDep):
-    with db.conn() as con:
-        rows = [dict(r) for r in con.execute(
-            """SELECT b.*, ub.deleted_at, 1 AS own
-               FROM user_books ub JOIN books b ON b.id=ub.book_id
-               WHERE ub.user_id=? AND ub.deleted_at IS NOT NULL
-               ORDER BY ub.deleted_at DESC, b.id DESC""",
-            (user["id"],),
-        )]
-    return services.with_cover_v(rows)
+    return library.list_trash(user["id"])
 
 
 @router.post("/trash/{book_id}/restore")
 def restore_from_trash(book_id: int, user=UserDep):
-    with db.conn() as con:
-        cur = con.execute(
-            "UPDATE user_books SET deleted_at=NULL WHERE user_id=? AND book_id=? AND deleted_at IS NOT NULL",
-            (user["id"], book_id),
-        )
-    if not cur.rowcount:
-        raise HTTPException(404, "not found in trash")
-    return {"ok": True}
+    return library.restore_from_trash(user["id"], book_id)
 
 
 @router.delete("/trash/{book_id}")
 def purge_from_trash(book_id: int, user=UserDep):
-    unlink_targets: list[Path] = []
-    with db.conn() as con:
-        row = con.execute(
-            """SELECT b.* FROM user_books ub JOIN books b ON b.id=ub.book_id
-               WHERE ub.user_id=? AND ub.book_id=? AND ub.deleted_at IS NOT NULL""",
-            (user["id"], book_id),
-        ).fetchone()
-        if not row:
-            raise HTTPException(404, "not found in trash")
-        con.execute("DELETE FROM user_books WHERE user_id=? AND book_id=?", (user["id"], book_id))
-        services.prune_book_collection_memberships(con, book_id, user["id"])
-        unlink_targets = services.cleanup_unreferenced_books(con, [book_id])
-    for p in unlink_targets:
-        p.unlink(missing_ok=True)
-    return {"ok": True}
+    return library.purge_from_trash(user["id"], book_id)
 
 
 @router.post("/trash/empty")
 def empty_trash(user=UserDep):
-    unlink_targets: list[Path] = []
-    purged = 0
-    with db.conn() as con:
-        trashed = con.execute(
-            """SELECT b.* FROM user_books ub JOIN books b ON b.id=ub.book_id
-               WHERE ub.user_id=? AND ub.deleted_at IS NOT NULL""",
-            (user["id"],),
-        ).fetchall()
-        trashed_ids: list[int] = []
-        for row in trashed:
-            bid = row["id"]
-            trashed_ids.append(bid)
-            con.execute("DELETE FROM user_books WHERE user_id=? AND book_id=?", (user["id"], bid))
-            services.prune_book_collection_memberships(con, bid, user["id"])
-            purged += 1
-        unlink_targets = services.cleanup_unreferenced_books(con, trashed_ids)
-    for p in unlink_targets:
-        p.unlink(missing_ok=True)
-    return {"ok": True, "purged": purged}
+    return library.empty_trash(user["id"])

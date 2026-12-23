@@ -18,7 +18,7 @@ done
 VENV_DIR="$ROOT/.venv"
 if [[ ! -d "$VENV_DIR" ]]; then
   # Resolve shared .venv for linked git worktrees (supports sandboxed runs without git config access).
-  GIT_COMMON_DIR="$(git -C "$ROOT" rev-parse --git-common-dir 2>/dev/null || true)"
+  GIT_COMMON_DIR="$(GIT_CONFIG_GLOBAL=/dev/null git -C "$ROOT" rev-parse --git-common-dir 2>/dev/null || true)"
   if [[ -z "$GIT_COMMON_DIR" && -f "$ROOT/.git" ]]; then
     GITDIR_LINE="$(head -n1 "$ROOT/.git")"
     GITDIR_PATH="${GITDIR_LINE#gitdir: }"

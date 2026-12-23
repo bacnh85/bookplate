@@ -587,10 +587,9 @@ class MainWiringTests(unittest.TestCase):
         self.assertEqual(cm.exception.status_code, 404)
 
     def test_enqueue_persists_meta_json_and_validates_md5(self):
-        from fastapi import HTTPException
-        with self.assertRaises(HTTPException) as cm:
+        from app.errors import ValidationError
+        with self.assertRaises(ValidationError):
             self.main.source_enqueue("libgen", self.main.ZlibQueueReq(id="not-md5"), user=self.user)
-        self.assertEqual(cm.exception.status_code, 400)
 
         md5 = "ab" * 16
         row = self.main.source_enqueue(
@@ -837,12 +836,12 @@ class MainWiringTests(unittest.TestCase):
         mock_clear.assert_called_once()
 
         # 11. /api/sources/{source_id}/search rejects unknown source & bad ext
+        from app.errors import ValidationError
         with self.assertRaises(HTTPException) as cm_404:
             run(self.main.source_search("nope", q="dune", user=self.user))
         self.assertEqual(cm_404.exception.status_code, 404)
-        with self.assertRaises(HTTPException) as cm_400:
+        with self.assertRaises(ValidationError):
             run(self.main.source_search("libgen", q="dune", ext="djvu", user=self.user))
-        self.assertEqual(cm_400.exception.status_code, 400)
 
 
 if __name__ == "__main__":

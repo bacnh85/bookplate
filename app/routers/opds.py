@@ -7,7 +7,7 @@ from fastapi.responses import JSONResponse, Response
 
 from .. import db, opds, services
 from ..auth import UserDep
-from .smart_shelves import evaluate_smart_shelf
+from ..collections import evaluate_smart_shelf
 
 router = APIRouter()
 ATOM_CT = "application/atom+xml;profile=opds-catalog"

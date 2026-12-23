@@ -18,9 +18,9 @@ from pydantic import BaseModel
 
 from .. import auth, db, epub_tools, oidc, reading_activity, services, settings
 from ..auth import UserDep
+from ..collections import evaluate_smart_shelf
 from ..storage import book_path, cover_path
 from . import journal as journal_router
-from .smart_shelves import evaluate_smart_shelf
 
 router = APIRouter()
 
