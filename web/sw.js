@@ -4,11 +4,12 @@
    Book files: cached whole on first full-body fetch; Range requests are
    answered by slicing the cached body (206 + Content-Range synthesized).
    Never cached: anything but GET, auth/admin/store endpoints, /api/me. */
-const VERSION = "bookplate-v21";
+const VERSION = "bookplate-v22";
 const SHELL = [
   "/", "/index.html", "/reader.html", "/app.css", "/app.js", "/reader.js",
-  "/js/utils.js", "/js/markdown.js", "/js/notebook.js", "/js/store_feed.js",
-  "/js/client_transport.js", "/js/download_queue.js", "/js/ai_assistant.js",
+  "/js/utils.js", "/js/markdown.js", "/js/notebook.js",
+  "/js/client_transport.js", "/js/download_queue.js", "/js/book_store.js",
+  "/js/ai_assistant.js",
   "/manifest.webmanifest", "/fonts/Literata-VF.woff2",
   "/fonts/Literata-Italic-VF.woff2", "/icons/icon-192.png", "/icons/icon-512.png",
 ];
