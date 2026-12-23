@@ -7,13 +7,10 @@ import { createDownloadQueue, QUEUE_TERMINAL, formatQuota } from "/js/download_q
 import {
   STORE_EXTS,
   STORE_MAX_EMPTY_SKIPS,
-  validateStoreExt,
+  STORE_SOURCES,
   rowSource,
-  filterNewStoreRows,
-  normalizeTotalPages,
-  formatStoreStatus,
-  formatPartialErrors,
-} from "/js/store_feed.js?v=2";
+  createBookStore,
+} from "/js/book_store.js?v=1";
 
 const $ = (s) => document.querySelector(s);
 
@@ -26,20 +23,29 @@ const downloadQueue = createDownloadQueue({
   canFetchQuota: () => Boolean(me_sources.zlib),
 });
 
+const bookStore = createBookStore({
+  transport,
+  downloadQueue,
+  storage: {
+    get: lsGet,
+    set: lsSet,
+    remove: (k) => { try { localStorage.removeItem(k); } catch {} },
+  },
+  isActive: () => currentView === "store",
+});
+
 function api(path, opts = {}) {
   return transport.request(path, opts);
 }
 
 async function logout() {
   downloadQueue.resetSession();
+  bookStore.resetSession();
   try { await fetch("/api/auth/logout", { method: "POST", credentials: "same-origin", headers: { "X-Requested-With": "fetch" } }); } catch { /* best-effort */ }
   try {
     localStorage.removeItem("token");
     localStorage.removeItem("logged_in");
     localStorage.removeItem("ai-history");
-    localStorage.removeItem("findSource");
-    localStorage.removeItem("storeExt");
-    localStorage.removeItem("storeLang");
     for (const k of Object.keys(localStorage)) {
       if (k.startsWith("progress-")) localStorage.removeItem(k);
     }
@@ -642,7 +648,7 @@ async function loadSeriesGroups() {
           const q = `${g.series} ${nextNum}`.trim();
           show("store");
           $("#zlib-search").value = q;
-          zlibSearch(q, 1);
+          bookStore.search(q, 1);
         } else {
           const firstAuthor = g.books.find((b) => b.authors)?.authors || "";
           $("#wl-title").value = `${g.series} #${nextNum}`;
@@ -1478,7 +1484,7 @@ $("#author-store-btn").onclick = () => {
   const q = currentAuthorName || $("#library-title").textContent || "";
   $("#zlib-search").value = q;
   show("store");
-  if (q.trim() && (me_sources.zlib || me_sources.libgen)) zlibSearch(q.trim(), 1);
+  if (q.trim() && (me_sources.zlib || me_sources.libgen)) bookStore.search(q.trim(), 1);
 };
 
 /* ---------- mobile drawer ---------- */
@@ -2859,12 +2865,7 @@ $("#sd-share-add").onclick = () => { if (sdBook) shareBook(sdBook); };
 
 /* rows carry `source` from the pluggable registry ("zlibrary" | "libgen").
    Quota lines are z-lib only — LibGen has no account or daily quota. */
-const SOURCES = {
-  all: { search: "/api/sources/search", label: "All sources" },
-  zlib: { search: "/api/sources/zlibrary/search", queue: "/api/sources/zlibrary/queue", label: "Z-Library", badge: "z-lib" },
-  libgen: { search: "/api/sources/libgen/search", queue: "/api/sources/libgen/queue", label: "LibGen", badge: "LibGen" },
-};
-let findSource = "all";
+const SOURCES = STORE_SOURCES;
 function applySourceUI(s) {
   $("#src-all").classList.toggle("active", s === "all");
   $("#src-zlib").classList.toggle("active", s === "zlib");
@@ -2873,23 +2874,19 @@ function applySourceUI(s) {
     : s === "zlib" ? "Search Z-Library…" : "Search all book sources…";
 }
 function setSource(s, { search = true, persist = true } = {}) {
-  if (findSource === s) return;
-  findSource = s;
-  if (persist) lsSet("findSource", s);  // survive reloads: the toggle used to reset
-  applySourceUI(s);
+  const changed = bookStore.setSource(s, { search: false, persist });
+  if (!changed) return;
   $("#zlib-error").textContent = "";
   $("#zlib-error").classList.remove("store-warn");
-  resetStoreFeed({ clearQuery: false });
   if (search) {
     if (s === "zlib" || s === "all") showQuota();
-    if ($("#zlib-search").value.trim()) zlibSearch($("#zlib-search").value);
+    if ($("#zlib-search").value.trim()) bookStore.search($("#zlib-search").value, 1);
   }
 }
 $("#src-all").onclick = () => setSource("all");
 $("#src-zlib").onclick = () => setSource("zlib");
 $("#src-libgen").onclick = () => setSource("libgen");
-const _savedSrc = lsGet("findSource");
-applySourceUI(findSource = (_savedSrc === "zlib" || _savedSrc === "libgen" || _savedSrc === "all") ? _savedSrc : "all");
+applySourceUI(bookStore.getSnapshot().source);
 
 /* ---------- book store ---------- */
 function syncStoreHeaderHeight() {
@@ -2923,7 +2920,7 @@ window.addEventListener("resize", () => {
 }, { passive: true });
 
 function showStore() {
-  if (!storeQuery.trim()) {
+  if (!bookStore.getSnapshot().query.trim()) {
     $("#zlib-error").textContent = "";
     $("#zlib-error").classList.remove("store-warn");
   }
@@ -2977,13 +2974,14 @@ function renderSourceCards() {
   const stickyBar = $("#store-sticky-bar");
   if (stickyBar) stickyBar.hidden = !s.zlib && !s.libgen;
   if (!s.zlib && !s.libgen) {
-    resetStoreFeed({ clearQuery: true });
+    bookStore.reset({ clearQuery: true });
     return;
   }
   const hasSearch = !!$("#zlib-search").value.trim();
-  if (findSource === "all" && !bothEnabled) {
+  const currentSource = bookStore.getSnapshot().source;
+  if (currentSource === "all" && !bothEnabled) {
     setSource(s.zlib ? "zlib" : "libgen", { search: hasSearch, persist: false });
-  } else if (findSource !== "all" && !s[findSource]) {
+  } else if (currentSource !== "all" && !s[currentSource]) {
     setSource(bothEnabled ? "all" : (s.zlib ? "zlib" : "libgen"), { search: hasSearch, persist: false });
   }
 }
@@ -2992,22 +2990,6 @@ async function showQuota() {
   return downloadQueue.refreshQuota();
 }
 
-let zlibTimer;
-let zlibSearchSeq = 0;  // incremented only on new search / reset; never by loadRelated
-let relatedSearchSeq = 0;
-let storeQuery = "";
-let storePage = 0;
-let storeTotalPages = null;
-let storeHasMore = false;
-let storeLoading = false;
-let storeLoadingPage = 0;
-let storeSeenKeys = new Set();
-let storeResultCount = 0;
-let storeEmptyStreak = 0;
-let storePausedEmpty = false;
-let storePartialEnd = false;
-let storePageError = null;
-let storeRestoreFocus = null;  // "row" | "footer" | null
 const QUEUE_CHIP = {
   queued: "Queued", waiting_quota: "Waiting for quota", downloading: "Downloading…",
   processing: "Processing…",
@@ -3017,21 +2999,26 @@ function storeStatus(job) {  // chip label for a queue/shelf state, null = none
   if (job.in_library) return "On shelf ✓";
   return QUEUE_CHIP[job.status] || null;
 }
-let storeExt = validateStoreExt(lsGet("storeExt") || "");
-let storeLang = lsGet("storeLang") || "";
+
+let renderedFeedVersion = -1;
+let renderedRowCount = 0;
+let renderedRelatedKey = "";
+
 const storeLangSel = $("#store-lang");
 if (storeLangSel) {
-  storeLangSel.value = storeLang;
-  storeLang = storeLangSel.value;
+  const initialLang = bookStore.getSnapshot().lang;
+  storeLangSel.value = initialLang;
+  if (storeLangSel.value !== initialLang) {
+    bookStore.setLang(storeLangSel.value, { search: false, persist: false });
+  }
   storeLangSel.onchange = () => {
-    storeLang = storeLangSel.value;
-    lsSet("storeLang", storeLang);
-    if ($("#zlib-search").value.trim()) zlibSearch($("#zlib-search").value);
+    bookStore.setLang(storeLangSel.value, { search: true, query: $("#zlib-search").value });
   };
 }
 function renderStoreChips() {
   const wrap = $("#store-chips");
   if (!wrap) return;
+  const activeExt = bookStore.getSnapshot().ext;
   const existing = wrap.querySelectorAll(".chip");
   if (!existing.length) {
     for (const [key, label] of [["", "All formats"],
@@ -3041,32 +3028,23 @@ function renderStoreChips() {
       chip.className = "chip";
       chip.dataset.ext = key;
       chip.textContent = label;
-      chip.onclick = () => setStoreExt(key);
+      chip.onclick = () => bookStore.setExt(key, { search: true, query: $("#zlib-search").value });
       wrap.append(chip);
     }
   }
   let activeChip = null;
   wrap.querySelectorAll(".chip").forEach((chip) => {
-    const active = chip.dataset.ext === storeExt;
+    const active = chip.dataset.ext === activeExt;
     chip.classList.toggle("active", active);
     chip.setAttribute("aria-pressed", String(active));
     if (active) activeChip = chip;
   });
-  if (!existing.length && activeChip && storeExt) {
+  if (!existing.length && activeChip && activeExt) {
     requestAnimationFrame(() => activeChip.scrollIntoView?.({ inline: "nearest", block: "nearest" }));
   }
 }
-function setStoreExt(ext) {
-  const next = validateStoreExt(ext);
-  if (storeExt === next) return;
-  storeExt = next;
-  lsSet("storeExt", storeExt);
-  renderStoreChips();
-  if ($("#zlib-search").value.trim()) zlibSearch($("#zlib-search").value);  // page 1
-}
 $("#zlib-search").oninput = (e) => {
-  clearTimeout(zlibTimer);
-  zlibTimer = setTimeout(() => zlibSearch(e.target.value), 400);
+  bookStore.searchDebounced(e.target.value);
 };
 
 function makeStoreSkeletons(count = 3) {
@@ -3112,110 +3090,59 @@ function scrollStoreToResultsTop() {
   }
 }
 
-function resetStoreFeed({ clearQuery = false } = {}) {
-  clearTimeout(zlibTimer);
-  zlibTimer = null;
-  ++zlibSearchSeq;
-  storePage = 0;
-  storeTotalPages = null;
-  storeHasMore = false;
-  storeLoading = false;
-  storeLoadingPage = 0;
-  storeSeenKeys.clear();
-  storeResultCount = 0;
-  storeEmptyStreak = 0;
-  storePausedEmpty = false;
-  storePartialEnd = false;
-  storePageError = null;
-  storeRestoreFocus = null;
-  if (clearQuery) storeQuery = "";
-  const errEl = $("#zlib-error");
-  if (errEl) {
-    errEl.textContent = "";
-    errEl.classList.remove("store-warn");
-  }
-  const box = $("#zlib-results");
-  if (box) box.innerHTML = "";
-  renderStoreStatus();
-  renderStoreFooter();
-  updateStoreScrollChrome();
-}
-
-function renderStoreStatus() {
-  const el = $("#store-status");
-  if (!el) return;
-  el.textContent = formatStoreStatus({
-    query: storeQuery,
-    loading: storeLoading,
-    loadingPage: storeLoadingPage,
-    page: storePage,
-    totalPages: storeTotalPages,
-    resultCount: storeResultCount,
-    hasMore: storeHasMore,
-  });
-}
-
-function renderStoreFooter() {
+function renderStoreFooter(snap) {
   const footer = $("#store-feed-footer");
   if (!footer) return;
   footer.innerHTML = "";
   const boxHasSkeleton = !!$("#zlib-results .result-row-skeleton");
-  if (storeLoading && storePage > 0 && !boxHasSkeleton) {
+  if (snap.loading && snap.page > 0 && !boxHasSkeleton) {
     footer.hidden = false;
     footer.append(makeStoreSkeletons(3));
     return;
   }
-  if (storePageError) {
+  if (snap.error) {
     footer.hidden = false;
     const notice = document.createElement("div");
     notice.className = "store-feed-notice is-error";
     notice.setAttribute("role", "alert");
     const msg = document.createElement("span");
-    msg.textContent = storePage === 0 && storeResultCount === 0
-      ? `Search failed: ${storePageError}`
-      : `Could not load more results: ${storePageError}`;
+    msg.textContent = snap.page === 0 && snap.resultCount === 0
+      ? `Search failed: ${snap.error}`
+      : `Could not load more results: ${snap.error}`;
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = "btn-ghost";
     btn.textContent = "Retry";
-    btn.onclick = () => {
-      storePageError = null;
-      storeRestoreFocus = "row";
-      zlibSearch(storeQuery, storePage === 0 ? 1 : storePage + 1);
-    };
+    btn.onclick = () => bookStore.retryError();
     notice.append(msg, btn);
     footer.append(notice);
-    if (storeRestoreFocus === "footer") {
+    if (snap.restoreFocus === "footer") {
       btn.focus({ preventScroll: true });
-      storeRestoreFocus = null;
+      bookStore.clearRestoreFocus();
     }
     return;
   }
-  if (storePartialEnd) {
+  if (snap.partialEnd) {
     footer.hidden = false;
     const notice = document.createElement("div");
     notice.className = "store-feed-notice";
     notice.setAttribute("role", "status");
     const msg = document.createElement("span");
-    msg.textContent = `Some sources failed on page ${storePage}; more results may be available.`;
+    msg.textContent = `Some sources failed on page ${snap.page}; more results may be available.`;
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = "btn-ghost";
     btn.textContent = "Retry page";
-    btn.onclick = () => {
-      storePartialEnd = false;
-      storeRestoreFocus = "row";
-      zlibSearch(storeQuery, storePage, { retrySamePage: true });
-    };
+    btn.onclick = () => bookStore.retryPage();
     notice.append(msg, btn);
     footer.append(notice);
-    if (storeRestoreFocus === "footer") {
+    if (snap.restoreFocus === "footer") {
       btn.focus({ preventScroll: true });
-      storeRestoreFocus = null;
+      bookStore.clearRestoreFocus();
     }
     return;
   }
-  if (storePausedEmpty && storeHasMore) {
+  if (snap.pausedEmpty && snap.hasMore) {
     footer.hidden = false;
     const notice = document.createElement("div");
     notice.className = "store-feed-notice";
@@ -3226,156 +3153,140 @@ function renderStoreFooter() {
     btn.type = "button";
     btn.className = "btn-ghost";
     btn.textContent = "Keep searching next page";
-    btn.onclick = () => {
-      storeEmptyStreak = 0;
-      storePausedEmpty = false;
-      storeRestoreFocus = "row";
-      zlibSearch(storeQuery, storePage + 1);
-    };
+    btn.onclick = () => bookStore.continueAfterEmptyPause();
     notice.append(msg, btn);
     footer.append(notice);
-    if (storeRestoreFocus === "footer") {
+    if (snap.restoreFocus === "footer") {
       btn.focus({ preventScroll: true });
-      storeRestoreFocus = null;
+      bookStore.clearRestoreFocus();
     }
     return;
   }
-  if (!storeHasMore && storeResultCount > 0) {
+  if (!snap.hasMore && snap.resultCount > 0) {
     footer.hidden = false;
     const end = document.createElement("div");
     end.className = "store-feed-end";
     end.setAttribute("role", "status");
-    end.textContent = `End of results · ${storeResultCount} book${storeResultCount === 1 ? "" : "s"}`;
+    end.textContent = `End of results · ${snap.resultCount} book${snap.resultCount === 1 ? "" : "s"}`;
     footer.append(end);
     return;
   }
   footer.hidden = true;
 }
 
-async function zlibSearch(q, page = 1, { retrySamePage = false } = {}) {
-  const errEl = $("#zlib-error");
-  const box = $("#zlib-results");
-  let seq;
-  if (page === 1 && !retrySamePage) {
-    clearTimeout(zlibTimer);
-    zlibTimer = null;
-    if (!q.trim()) { resetStoreFeed({ clearQuery: true }); return; }
-    const savedFocus = storeRestoreFocus;
-    resetStoreFeed();
-    storeRestoreFocus = savedFocus;
-    storeQuery = q;
-    seq = zlibSearchSeq;
-    storeLoading = true;
-    storeLoadingPage = 1;
-    box.innerHTML = "";
-    box.append(makeStoreSkeletons(4));
-    scrollStoreToResultsTop();
-    renderStoreStatus();
-    renderStoreFooter();
-  } else {
-    if (storeLoading || !storeQuery.trim() || (!storeHasMore && !retrySamePage)) return;
-    seq = zlibSearchSeq;
-    storeLoading = true;
-    storeLoadingPage = page;
-    storePageError = null;
-    storePausedEmpty = false;
-    storePartialEnd = false;
-    renderStoreStatus();
-    renderStoreFooter();
+function renderRelated(rel) {
+  const key = `${rel.bookId}|${rel.author}|${rel.loading}|${rel.hidden}|${rel.items.map((x) => x.id).join(",")}`;
+  if (key === renderedRelatedKey) return;
+  renderedRelatedKey = key;
+  const section = $("#detail-related");
+  if (!section) return;
+  if (rel.hidden) {
+    section.hidden = true;
+    return;
   }
-  try {
-    const url = `${SOURCES[findSource].search}?q=${encodeURIComponent(storeQuery)}&page=${page}`
-      + (storeExt ? `&ext=${encodeURIComponent(storeExt)}` : "")
-      + (storeLang ? `&lang=${encodeURIComponent(storeLang)}` : "");
-    const { results, total_pages, has_more, errors } = await api(url);
-    if (seq !== zlibSearchSeq) return;  // a newer search superseded this one
-    storePage = page;
-    storeTotalPages = normalizeTotalPages(total_pages);
-    storeHasMore = !!has_more;
-    storeLoading = false;
-    storeLoadingPage = 0;
-    const warnText = formatPartialErrors(errors, page, SOURCES);
-    if (warnText) {
-      errEl.textContent = warnText;
+  if (detailBook && rel.bookId !== null && String(detailBook.id) !== String(rel.bookId)) return;
+  $("#related-title").textContent = `More by ${rel.author}`;
+  const strip = $("#related-strip");
+  if (rel.loading) {
+    strip.innerHTML = `<div class="skeleton" style="height:96px"></div>`;
+    section.hidden = false;
+    return;
+  }
+  strip.innerHTML = "";
+  for (const b of rel.items) {
+    const item = document.createElement("button");
+    item.type = "button";
+    item.className = "related-item";
+    item.title = b.name;
+    const coverSrc = storeCoverSrc(b.cover, rowSource(b));
+    item.innerHTML = `
+      ${coverSrc ? `<img loading="lazy" referrerpolicy="no-referrer" src="${esc(coverSrc)}" alt="">` : ""}
+      <span class="related-name">${esc(b.name)}</span>`;
+    item.querySelector("img")?.addEventListener("error", (e) => e.currentTarget.remove());
+    item.onclick = () => openDetail(b);
+    strip.append(item);
+  }
+  section.hidden = false;
+}
+
+function renderStoreSnapshot(snap) {
+  applySourceUI(snap.source);
+  renderStoreChips();
+  if (storeLangSel && storeLangSel.value !== snap.lang) {
+    storeLangSel.value = snap.lang;
+  }
+  const errEl = $("#zlib-error");
+  if (errEl) {
+    if (snap.partialWarning) {
+      errEl.textContent = snap.partialWarning;
       errEl.classList.add("store-warn");
-    } else if (errEl.classList.contains("store-warn")) {
+    } else if (snap.error && snap.page === 0 && snap.resultCount === 0) {
+      errEl.classList.remove("store-warn");
+      errEl.textContent = snap.error;
+    } else if (!snap.error) {
       errEl.textContent = "";
       errEl.classList.remove("store-warn");
     }
-    storePartialEnd = Boolean(warnText && !storeHasMore);
-    const fresh = filterNewStoreRows(results, storeSeenKeys);
-    if (fresh.length > 0) {
-      box.querySelectorAll(".result-row-skeleton").forEach((el) => el.remove());
-      storeEmptyStreak = 0;
-      const frag = document.createDocumentFragment();
-      let firstRow = null;
-      fresh.forEach((r, i) => {
-        const row = resultRow(r, storeResultCount + 1);
-        storeResultCount += 1;
-        row.classList.add("result-row-enter");
-        row.style.setProperty("--enter-delay", `${Math.min(i, 6) * 20}ms`);
-        if (!firstRow) firstRow = row;
-        frag.append(row);
-      });
-      box.append(frag);
-      if (storeRestoreFocus === "row" && firstRow) {
-        firstRow.focus({ preventScroll: true });
-        storeRestoreFocus = null;
+  }
+  const box = $("#zlib-results");
+  if (snap.feedVersion !== renderedFeedVersion) {
+    renderedFeedVersion = snap.feedVersion;
+    renderedRowCount = 0;
+    if (box) {
+      box.innerHTML = "";
+      if (snap.loading && snap.page === 0) {
+        box.append(makeStoreSkeletons(4));
+        scrollStoreToResultsTop();
       }
-    } else {
-      storeEmptyStreak += 1;
     }
-    if (fresh.length === 0 && storeHasMore) {
-      if (currentView !== "store") {
-        renderStoreStatus();
-        renderStoreFooter();
-        return;
-      }
-      if (storeEmptyStreak < STORE_MAX_EMPTY_SKIPS) {
-        renderStoreStatus();
-        renderStoreFooter();
-        zlibSearch(storeQuery, page + 1);
-        return;
-      }
-      storePausedEmpty = true;
-      if (storeRestoreFocus === "row") storeRestoreFocus = "footer";
-    }
-    if (storeResultCount === 0) {
-      box.querySelectorAll(".result-row-skeleton").forEach((el) => el.remove());
-      if (!storeHasMore && !storePartialEnd) box.innerHTML = `<div class="empty">No results.</div>`;
-    }
-    if (storePartialEnd && storeRestoreFocus === "row") storeRestoreFocus = "footer";
-    renderStoreStatus();
-    renderStoreFooter();
-    updateStoreScrollChrome();
-    if (storeHasMore && !storePausedEmpty && !storePageError && !storePartialEnd) {
-      requestAnimationFrame(maybeLoadNextStorePage);
-    }
-  } catch (err) {
-    if (seq !== zlibSearchSeq) return;
-    storeLoading = false;
-    storeLoadingPage = 0;
+  }
+  if (box && snap.rows.length > renderedRowCount) {
     box.querySelectorAll(".result-row-skeleton").forEach((el) => el.remove());
-    if (page === 1 && storeResultCount === 0) {
-      storeHasMore = false;
-      errEl.classList.remove("store-warn");
-      errEl.textContent = err.message;
-      storePageError = err.message || "Search failed";
-    } else {
-      storePageError = err.message || "Failed to load more results";
+    const fresh = snap.rows.slice(renderedRowCount);
+    const frag = document.createDocumentFragment();
+    let firstRow = null;
+    fresh.forEach((r, i) => {
+      const row = resultRow(r, renderedRowCount + i + 1);
+      row.classList.add("result-row-enter");
+      row.style.setProperty("--enter-delay", `${Math.min(i, 6) * 20}ms`);
+      if (!firstRow) firstRow = row;
+      frag.append(row);
+    });
+    renderedRowCount = snap.rows.length;
+    box.append(frag);
+    if (snap.restoreFocus === "row" && firstRow) {
+      firstRow.focus({ preventScroll: true });
+      bookStore.clearRestoreFocus();
     }
-    if (storeRestoreFocus === "row") storeRestoreFocus = "footer";
-    renderStoreStatus();
-    renderStoreFooter();
+  }
+  if (box && !snap.loading) {
+    if (snap.error || snap.resultCount === 0) {
+      box.querySelectorAll(".result-row-skeleton").forEach((el) => el.remove());
+    }
+    if (snap.resultCount === 0 && snap.page > 0 && !snap.hasMore && !snap.partialEnd && !snap.error) {
+      box.innerHTML = `<div class="empty">No results.</div>`;
+    }
+  }
+  const statusEl = $("#store-status");
+  if (statusEl) statusEl.textContent = snap.statusText;
+  renderStoreFooter(snap);
+  renderRelated(snap.related);
+  updateStoreScrollChrome();
+  if (!snap.loading && snap.hasMore && !snap.pausedEmpty && !snap.error && !snap.partialEnd) {
+    requestAnimationFrame(maybeLoadNextStorePage);
   }
 }
 
+bookStore.subscribe(renderStoreSnapshot);
+
 function maybeLoadNextStorePage() {
-  if (currentView !== "store" || !storeHasMore || storeLoading || storePausedEmpty || storePageError || storePartialEnd || !storeQuery.trim()) return;
+  if (currentView !== "store") return;
+  const snap = bookStore.getSnapshot();
+  if (!snap.hasMore || snap.loading || snap.pausedEmpty || snap.error || snap.partialEnd || !snap.query.trim()) return;
   const sentinel = $("#store-sentinel");
   if (!sentinel) return;
   if (sentinel.getBoundingClientRect().top <= window.innerHeight + 400) {
-    zlibSearch(storeQuery, storePage + 1);
+    bookStore.loadNextPage();
   }
 }
 
@@ -3465,7 +3376,7 @@ function resultRow(r, rank) {
   later.onclick = async (e) => {
     e.stopPropagation();
     try {
-      const j = await downloadQueue.enqueue(r);
+      const j = await bookStore.enqueueBook(r);
       if (j?.status === "failed") {
         later.textContent = "Failed — retry";
         later.disabled = false;
@@ -3562,7 +3473,7 @@ function openDetail(r) {
   $("#detail-desc").hidden = !r.description;
   if (!dlg.open) dlg.showModal();
   dlg.scrollTop = 0;
-  loadRelated(r);
+  bookStore.loadRelated(r);
   refreshQueue();  // mirror any existing queue state for this book onto the button
   if (rowSource(r) === "zlib") {
     refreshQuota();
@@ -3577,7 +3488,7 @@ $("#detail-download").onclick = async () => {
   btn.disabled = true;
   $("#detail-error").textContent = "";
   try {
-    const j = await downloadQueue.enqueue(detailBook);
+    const j = await bookStore.enqueueBook(detailBook);
     if (j?.status === "failed") {
       $("#detail-error").textContent = j.error || "The queue rejected this item";
       btn.disabled = false;
@@ -3591,37 +3502,6 @@ $("#detail-close").onclick = () => $("#detail-dialog").close();
 $("#detail-dialog").addEventListener("click", (e) => {
   if (e.target === e.currentTarget) e.currentTarget.close();  // backdrop click
 });
-
-async function loadRelated(r) {
-  const section = $("#detail-related");
-  const author = (r.authors || "").split(",")[0].trim();
-  if (!author) { section.hidden = true; return; }
-  const seq = ++relatedSearchSeq;  // decoupled from zlibSearchSeq so opening details never cancels infinite scroll
-  $("#related-title").textContent = `More by ${author}`;
-  $("#related-strip").innerHTML = `<div class="skeleton" style="height:96px"></div>`;
-  section.hidden = false;
-  try {
-    const { results } = await api(`${SOURCES[rowSource(r)].search}?q=${encodeURIComponent(author)}`);
-    if (seq !== relatedSearchSeq || detailBook?.id !== r.id) return;
-    const rel = results.filter((b) => b.id !== r.id).slice(0, 6);
-    if (!rel.length) { section.hidden = true; return; }
-    const strip = $("#related-strip");
-    strip.innerHTML = "";
-    for (const b of rel) {
-      const item = document.createElement("button");
-      item.type = "button";
-      item.className = "related-item";
-      item.title = b.name;
-      const coverSrc = storeCoverSrc(b.cover, rowSource(b));
-      item.innerHTML = `
-        ${coverSrc ? `<img loading="lazy" referrerpolicy="no-referrer" src="${esc(coverSrc)}" alt="">` : ""}
-        <span class="related-name">${esc(b.name)}</span>`;
-      item.querySelector("img")?.addEventListener("error", (e) => e.currentTarget.remove());
-      item.onclick = () => openDetail(b);
-      strip.append(item);
-    }
-  } catch { section.hidden = true; }
-}
 
 /* ---------- download queue (thin DOM bindings over downloadQueue) ---------- */
 function refreshQueue() {
@@ -4301,7 +4181,7 @@ async function loadWishlist() {
       const q = `${it.title || ""} ${it.authors || ""}`.trim();
       $("#zlib-search").value = q;
       show("store");
-      if (q && (me_sources.zlib || me_sources.libgen)) zlibSearch(q, 1);
+      if (q && (me_sources.zlib || me_sources.libgen)) bookStore.search(q, 1);
     };
     const rmBtn = document.createElement("button");
     rmBtn.type = "button";
