@@ -1,7 +1,7 @@
 /* Shelf frontend — vanilla JS, no build step. */
 import { lsGet, lsSet, fmtBytes, safeHttpUrl, toast, nextSeriesNumber } from "/js/utils.js?v=2";
 import { appendInlineMd, renderMarkdownDOM } from "/js/markdown.js?v=1";
-import { initNotebook } from "/js/notebook.js?v=2";
+import { initNotebook } from "/js/notebook.js?v=3";
 import { createClientTransport } from "/js/client_transport.js?v=1";
 import {
   STORE_EXTS,
@@ -1320,6 +1320,7 @@ const notebook = initNotebook({
     notebookTab = tab;
     syncHash("notebook");
   },
+  confirmDialog,
 });
 
 function syncHash(view) {

@@ -12,9 +12,14 @@ const readerHtml = read("web/reader.html");
 const appCss = read("web/app.css");
 const swJs = read("web/sw.js");
 
-// 1. Zero browser alert(), prompt(), confirm() in web JS
-assert.ok(!/\b(alert|prompt|confirm)\s*\(/.test(appJs), "app.js must not call native alert/prompt/confirm");
-assert.ok(!/\b(alert|prompt|confirm)\s*\(/.test(readerJs), "reader.js must not call native alert/prompt/confirm");
+// 1. Zero browser alert(), prompt(), confirm() in web JS (including all web/js/*.js modules)
+const webJsFiles = fs.readdirSync(path.join(ROOT, "web/js"))
+  .filter((f) => f.endsWith(".js"))
+  .sort()
+  .map((f) => `web/js/${f}`);
+for (const rel of ["web/app.js", "web/reader.js", ...webJsFiles]) {
+  assert.ok(!/\b(alert|prompt|confirm)\s*\(/.test(read(rel)), `${rel} must not call native alert/prompt/confirm`);
+}
 
 // 2. App shell Phase 3 UI: toast, detail/editor modal, account tab, hash routing, bulk, sort, AI streaming + safe MD
 const utilsJs = read("web/js/utils.js");
