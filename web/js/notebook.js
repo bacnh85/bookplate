@@ -1,6 +1,6 @@
 /* Bookplate Unified Notebook, Vocabulary & Hybrid Daily Review Hub. */
 
-export function initNotebook({ api, esc, toast, openReader, showView }) {
+export function initNotebook({ api, esc, toast, openReader, showView, confirmDialog }) {
   const $ = (s) => document.querySelector(s);
 
   let activeTab = "highlights";
@@ -349,7 +349,7 @@ export function initNotebook({ api, esc, toast, openReader, showView }) {
       delBtn.className = "btn-ghost nb-del-btn";
       delBtn.textContent = "Delete";
       delBtn.onclick = async () => {
-        if (!confirm("Delete this highlight?")) return;
+        if (!(await confirmDialog("Delete this highlight?", "", "Delete"))) return;
         try {
           await api(`/api/annotations/${it.id}`, { method: "DELETE" });
           toast("Highlight deleted", "ok");
@@ -566,7 +566,7 @@ export function initNotebook({ api, esc, toast, openReader, showView }) {
     const del = document.createElement("button");
     del.type = "button"; del.className = "btn-ghost nb-del-btn"; del.textContent = "Delete";
     del.onclick = async () => {
-      if (!confirm(`Delete "${v.word}"?`)) return;
+      if (!(await confirmDialog(`Delete "${v.word}"?`, "", "Delete"))) return;
       try {
         await api(`/api/vocab/${v.id}`, { method: "DELETE" });
         toast("Word deleted", "ok");
