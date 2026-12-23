@@ -6,7 +6,7 @@ import {
   pdfHighlightClass,
   buildPdfSearchRegex,
   wrapPdfTextSpan,
-} from "../web/js/utils.js";
+} from "../web/js/reader_format.js";
 
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
 const read = (rel) => fs.readFileSync(path.join(ROOT, rel), "utf8");
@@ -109,14 +109,15 @@ for (const needle of [
   assert.ok(fxlJs.includes(needle), `web/foliate-js/fixed-layout.js missing ${needle}`);
 }
 for (const needle of [
-  "parsePdfCfi",
-  "getPdfTextOffset",
-  "renderPdfHighlights",
-  "getPageText",
-  "ANNO_HIDDEN = () => view?.isFixedLayout && !IS_PDF()",
-  '!ANNO_HIDDEN()',
+  'from "/js/reader_format.js"',
+  "createReaderFormat(",
+  "readerFormat.supportsAnnotations",
+  "readerFormat.supportsSearch",
+  "readerFormat.onSectionLoad",
+  "readerFormat.captureSelection",
+  "readerFormat.search(",
 ]) {
-  assert.ok(readerJs.includes(needle), `web/reader.js missing PDF support: ${needle}`);
+  assert.ok(readerJs.includes(needle), `web/reader.js missing reader_format wiring: ${needle}`);
 }
 
 // Unit-test pure PDF CFI, class-whitelist, and search regex helpers

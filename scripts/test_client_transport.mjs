@@ -340,4 +340,62 @@ function makeSseResponse(chunks, { status = 200, statusText = "OK", contentType 
   );
 }
 
+// 9. fetchRaw returns raw Response with CSRF header, same-origin credentials, merged headers, and 401 handling
+{
+  const calls = [];
+  const rawBytes = new Uint8Array([1, 2, 3, 4]);
+  const transport = createClientTransport({
+    fetchImpl: async (url, init) => {
+      calls.push({ url, init });
+      return new Response(rawBytes, {
+        status: 206,
+        statusText: "Partial Content",
+        headers: { "Content-Range": "bytes 0-3/100", "Content-Type": "application/pdf" },
+      });
+    },
+  });
+
+  const opts = { headers: { Range: "bytes=0-3" }, method: "GET" };
+  const res = await transport.fetchRaw("/api/books/1/file?reader=1", opts);
+  assert.equal(res.status, 206);
+  assert.equal(res.headers.get("content-range"), "bytes 0-3/100");
+  assert.deepEqual(new Uint8Array(await res.arrayBuffer()), rawBytes);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, "/api/books/1/file?reader=1");
+  assert.equal(calls[0].init.credentials, "same-origin");
+  assert.equal(calls[0].init.headers["X-Requested-With"], "fetch");
+  assert.equal(calls[0].init.headers.Range, "bytes=0-3");
+  assert.equal("Range" in opts.headers, true);
+  assert.equal("X-Requested-With" in opts.headers, false, "caller opts must not be mutated");
+
+  // Non-401 error response is returned raw (caller decides how to inspect status/body)
+  const errTransport = createClientTransport({
+    fetchImpl: async () => makeJsonResponse({ detail: "TTS busy" }, { status: 503, statusText: "Service Unavailable" }),
+  });
+  const errRes = await errTransport.fetchRaw("/api/tts", { method: "POST", json: { text: "hi" } });
+  assert.equal(errRes.ok, false);
+  assert.equal(errRes.status, 503);
+  assert.deepEqual(await errRes.json(), { detail: "TTS busy" });
+
+  // 401 triggers onUnauthorized unless exempt via /api/auth or noLogout
+  let unauthCount = 0;
+  const unauthTransport = createClientTransport({
+    onUnauthorized: () => { unauthCount += 1; },
+    fetchImpl: async () => new Response(null, { status: 401, statusText: "Unauthorized" }),
+  });
+  await assert.rejects(
+    () => unauthTransport.fetchRaw("/api/tts", { method: "POST", json: { text: "hi" } }),
+    (err) => err.status === 401 && err.message === "signed out",
+  );
+  assert.equal(unauthCount, 1);
+
+  const authExemptRes = await unauthTransport.fetchRaw("/api/auth/check");
+  assert.equal(authExemptRes.status, 401);
+  assert.equal(unauthCount, 1, "/api/auth must be exempt from onUnauthorized");
+
+  const noLogoutRes = await unauthTransport.fetchRaw("/api/books/1/file", { noLogout: true });
+  assert.equal(noLogoutRes.status, 401);
+  assert.equal(unauthCount, 1, "noLogout must be exempt from onUnauthorized");
+}
+
 console.log("test_client_transport OK");

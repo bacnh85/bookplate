@@ -56,7 +56,7 @@ for (const ep of [
   assert.ok(nbJs.includes(ep), `notebook.js missing endpoint ${ep}`);
 }
 
-import { parsePdfCfi } from "../web/js/utils.js";
+import { parsePdfCfi } from "../web/js/reader_format.js";
 
 // 6. Code-review regression guards (race guards, stale file reset, double-submit, error toasts, deep-link progress safety)
 assert.ok(nbJs.includes("it.tags_list = it.tags"), "openInlineEdit must recompute it.tags_list");
@@ -66,14 +66,10 @@ assert.ok(nbJs.includes("submittingReview"), "submitReview must guard double-sub
 assert.ok(!nbJs.includes('toast(err.message, "err")'), "notebook.js must use toast(..., 'error'), not 'err'");
 assert.ok(nbJs.includes("state=${st}"), "vocab export must pass state filter");
 assert.ok(nbJs.includes('if (box && activeTab === "club") box.hidden = true;'), "Book Club tab must hide personal tag chips");
-assert.ok(nbJs.includes("wrapCanvasText"), "quote card must use wrapCanvasText with CJK fallback");
+assert.ok(nbJs.includes('import { renderQuoteCard } from "/js/quote_card.js";'), "notebook.js must import renderQuoteCard from shared quote_card module");
 assert.ok(nbJs.includes('(v.repetitions || 0) > 0 ? "review" : "new"'), "unsuspending never-reviewed vocab must restore to 'new'");
-assert.ok(readerJs.includes("suppressProgressSave"), "reader.js must not clobber progress on ?cfi= deep link");
-assert.ok(!readerJs.includes("if (!deepLinkInFlight) suppressProgressSave = false"), "relocate must not clear suppressProgressSave early");
-assert.ok(readerJs.includes("pdfParsed.index >= 0 && pdfParsed.index < totalPages"), "PDF deep-link must check pdfParsed.index");
-assert.ok(!readerJs.includes("pdfParsed.page"), "reader.js must not read nonexistent pdfParsed.page");
-assert.ok(readerJs.includes("Promise.resolve(view.resolveNavigation(targetCfi))"), "EPUB deep-link must handle synchronous resolveNavigation");
-assert.ok(!readerJs.includes("resolveNavigation?.(targetCfi)?.catch"), "must not optional-chain .catch on sync resolveNavigation");
+assert.ok(readerJs.includes('from "/js/reader_progress.js"') && readerJs.includes("progress.beginDeepLink()") && readerJs.includes("progress.endDeepLink({ jumped })"), "reader.js must suppress progress saves on ?cfi= deep link via reader_progress.js");
+assert.ok(readerJs.includes("readerFormat.openAtDeepLink(targetCfi, cfi)"), "reader.js must delegate deep-link open to readerFormat");
 assert.ok(readerJs.includes("defineGen"), "reader.js #sel-define must guard async races");
 assert.ok(appJs.includes('if (currentView !== "home" && currentView !== "notebook") notebook.refreshDueBadge();'), "app.js must deduplicate initial review fetch");
 

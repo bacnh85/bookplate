@@ -131,7 +131,7 @@ class TestReaderSettings(unittest.TestCase):
         # reader-font holds the numeric size; the family must never touch it
         src = READER.read_text()
         self.assertNotIn('put("font",', src)
-        self.assertIn('parseFloat(localStorage.getItem("reader-font")) || 18', src)
+        self.assertIn('parseFloat(lsGet("reader-font")) || 18', src)
 
 
 class TestReaderExperience(unittest.TestCase):
@@ -166,9 +166,9 @@ class TestReaderExperience(unittest.TestCase):
 
     def test_reader_pdf_fetches_use_reader_flag(self):
         src = READER.read_text()
-        # flag built at the single fileUrl site: PDFs get ?reader=1 (server
-        # linearized derivative), other formats don't
-        self.assertIn('isPdf ? "?reader=1" : ""', src)
+        cache_src = (WEB / "js" / "offline_book_cache.js").read_text()
+        self.assertIn("offlineFileUrl(", src)
+        self.assertIn('?reader=1', cache_src)
 
     def test_reader_streams_every_format(self):
         """The non-PDF path must stream via the Range pseudo-File like PDFs do.

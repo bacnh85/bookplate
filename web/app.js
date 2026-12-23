@@ -3,6 +3,7 @@ import { lsGet, lsSet, fmtBytes, safeHttpUrl, toast, nextSeriesNumber } from "/j
 import { appendInlineMd, renderMarkdownDOM } from "/js/markdown.js";
 import { initNotebook } from "/js/notebook.js";
 import { createClientTransport } from "/js/client_transport.js";
+import { createOfflineBookCache, clearOfflineApiCache } from "/js/offline_book_cache.js";
 import { createDownloadQueue, QUEUE_TERMINAL, formatQuota } from "/js/download_queue.js";
 import { createAiAssistant } from "/js/ai_assistant.js";
 import {
@@ -18,6 +19,8 @@ const $ = (s) => document.querySelector(s);
 const transport = createClientTransport({
   onUnauthorized: () => logout(),
 });
+
+const offlineCache = createOfflineBookCache();
 
 const downloadQueue = createDownloadQueue({
   transport,
@@ -61,8 +64,7 @@ async function logout() {
       if (k.startsWith("progress-")) localStorage.removeItem(k);
     }
   } catch {}
-  try { await caches?.delete?.("bookplate-api-v1"); } catch {}
-  try { navigator.serviceWorker?.controller?.postMessage({ type: "CLEAR_API_CACHE" }); } catch {}
+  await clearOfflineApiCache();
   location.reload();
 }
 
@@ -747,57 +749,28 @@ ctxMenu.addEventListener("keydown", (e) => {
 });
 
 const offlineIds = new Set();
-const offlineFileUrl = (b) => b.ext === "pdf" ? `/api/books/${b.id}/file?reader=1` : `/api/books/${b.id}/file`;
 
 async function refreshOfflineIds() {
-  if (!("caches" in window)) return;
-  try {
-    const cache = await caches.open("bookplate-api-v1");
-    const keys = await cache.keys();
-    offlineIds.clear();
-    for (const req of keys) {
-      const m = /\/api\/books\/(\d+)\/file/.exec(new URL(req.url).pathname);
-      if (m) offlineIds.add(+m[1]);
-    }
-  } catch {}
+  if (!offlineCache.isSupported()) return;
+  const ids = await offlineCache.listBookIds();
+  offlineIds.clear();
+  for (const id of ids) offlineIds.add(id);
 }
 
 async function clearOfflineBook(bookId) {
-  if (!("caches" in window)) return;
-  try {
-    const cache = await caches.open("bookplate-api-v1");
-    await cache.delete(`/api/books/${bookId}/file`);
-    await cache.delete(`/api/books/${bookId}/file?reader=1`);
-    await cache.delete(`/api/books/${bookId}`);
-    await cache.delete(`/api/books/${bookId}/annotations`);
-  } catch {}
+  await offlineCache.clearBook(bookId);
   offlineIds.delete(bookId);
 }
 
 async function toggleOfflineBook(b) {
-  if (!("caches" in window)) { toast("Offline caching is unavailable in this browser context.", "error"); return; }
+  if (!offlineCache.isSupported()) { toast("Offline caching is unavailable in this browser context.", "error"); return; }
   if (offlineIds.has(b.id)) {
     await clearOfflineBook(b.id);
     toast("Removed offline copy");
     return;
   }
   try {
-    const cache = await caches.open("bookplate-api-v1");
-    const fileUrl = offlineFileUrl(b);
-    const [fileRes, metaRes] = await Promise.all([
-      fetch(fileUrl, { credentials: "same-origin" }),
-      fetch(`/api/books/${b.id}`, { credentials: "same-origin" }),
-    ]);
-    if (!fileRes.ok || fileRes.status !== 200) throw new Error(`HTTP ${fileRes.status}`);
-    if (!metaRes.ok || metaRes.status !== 200) throw new Error(`HTTP ${metaRes.status}`);
-    await cache.put(fileUrl, fileRes);
-    await cache.put(`/api/books/${b.id}`, metaRes);
-    if (b.ext !== "pdf") {
-      try {
-        const annoRes = await fetch(`/api/books/${b.id}/annotations`, { credentials: "same-origin" });
-        if (annoRes.ok && annoRes.status === 200) await cache.put(`/api/books/${b.id}/annotations`, annoRes);
-      } catch {}
-    }
+    await offlineCache.saveBook(b);
     offlineIds.add(b.id);
     toast(`Saved "${b.title}" for offline reading`, "ok");
   } catch (err) {
@@ -3919,8 +3892,7 @@ async function boot() {
     if (e.status === 401 || !wasLoggedIn) {
       try { localStorage.removeItem("logged_in"); } catch {}
       if (e.status === 401) {
-        try { await caches?.delete?.("bookplate-api-v1"); } catch {}
-        try { navigator.serviceWorker?.controller?.postMessage({ type: "CLEAR_API_CACHE" }); } catch {}
+        await clearOfflineApiCache();
       }
       $("#auth-view").hidden = false;
       $("#app-view").hidden = true;

@@ -1,4 +1,5 @@
 /* Bookplate Unified Notebook, Vocabulary & Hybrid Daily Review Hub. */
+import { renderQuoteCard } from "/js/quote_card.js";
 
 export function initNotebook({ api, esc, toast, openReader, showView, confirmDialog }) {
   const $ = (s) => document.querySelector(s);
@@ -399,78 +400,8 @@ export function initNotebook({ api, esc, toast, openReader, showView, confirmDia
     ta.focus();
   }
 
-  function wrapCanvasText(ctx, text, maxW) {
-    const lines = [];
-    for (const para of String(text || "").split(/\r?\n+/)) {
-      if (!para.trim()) continue;
-      let line = "";
-      for (const word of para.split(/\s+/)) {
-        const test = line ? `${line} ${word}` : word;
-        if (ctx.measureText(test).width <= maxW) {
-          line = test;
-          continue;
-        }
-        if (line) { lines.push(line); line = ""; }
-        if (ctx.measureText(word).width <= maxW) {
-          line = word;
-        } else {
-          // Character-level fallback for CJK/Thai/long unbroken tokens
-          let chunk = "";
-          for (const ch of [...word]) {
-            if (ctx.measureText(chunk + ch).width > maxW && chunk) {
-              lines.push(chunk);
-              chunk = ch;
-            } else {
-              chunk += ch;
-            }
-          }
-          line = chunk;
-        }
-      }
-      if (line) lines.push(line);
-    }
-    return lines;
-  }
-
   function downloadQuoteCard(text, title, author) {
-    const W = 1080, H = 1080;
-    const maxW = W - 192;
-    const canvas = document.createElement("canvas");
-    canvas.width = W; canvas.height = H;
-    const ctx = canvas.getContext("2d");
-    ctx.fillStyle = "#F6F3EC";
-    ctx.fillRect(0, 0, W, H);
-    ctx.strokeStyle = "#E3DDD0";
-    ctx.lineWidth = 4;
-    ctx.strokeRect(56, 56, W - 112, H - 112);
-    ctx.fillStyle = "#7C2D2D";
-    ctx.fillRect(96, 96, 56, 6);
-    ctx.fillStyle = "#26221C";
-    let fontSize = 44;
-    let lines = [];
-    let lineH = 60;
-    const maxBodyH = H - 360;
-    while (fontSize >= 26) {
-      ctx.font = `${fontSize}px Georgia, serif`;
-      lineH = Math.round(fontSize * 1.38);
-      lines = wrapCanvasText(ctx, text, maxW);
-      if (lines.length * lineH <= maxBodyH) break;
-      fontSize -= 4;
-    }
-    const maxLines = Math.max(1, Math.floor(maxBodyH / lineH));
-    const shown = lines.slice(0, maxLines);
-    if (lines.length > maxLines) {
-      const chars = [...shown[maxLines - 1]];
-      while (chars.length && ctx.measureText(chars.join("") + "…").width > maxW) chars.pop();
-      shown[maxLines - 1] = (chars.length > 1 ? chars.slice(0, -1).join("") : chars.join("")) + "…";
-    }
-    let y = Math.max(196, (H - 120 - shown.length * lineH) / 2);
-    for (const ln of shown) { ctx.fillText(ln, 96, y, maxW); y += lineH; }
-    ctx.fillStyle = "#5C5648";
-    ctx.font = "italic 30px Georgia, serif";
-    if (title) ctx.fillText(String(title).slice(0, 80), 96, H - 148, maxW);
-    ctx.font = "24px system-ui, sans-serif";
-    if (author) ctx.fillText(String(author).slice(0, 90), 96, H - 108, maxW);
+    const canvas = renderQuoteCard(text, title, author);
     canvas.toBlob((blob) => {
       if (!blob) return;
       const a = document.createElement("a");

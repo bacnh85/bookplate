@@ -3,13 +3,12 @@
    ?reader=1 prefers the server's linearized PDF derivative when present. */
 if ("serviceWorker" in navigator) addEventListener("load", () =>
   navigator.serviceWorker.register("/sw.js").catch(() => {}));
-import {
-  parsePdfCfi,
-  pdfHighlightClass,
-  buildPdfSearchRegex,
-  getPdfTextOffset,
-  wrapPdfTextSpan,
-} from "/js/utils.js";
+import { lsGet, lsSet } from "/js/utils.js";
+import { createClientTransport } from "/js/client_transport.js";
+import { clearOfflineApiCache, offlineFileUrl } from "/js/offline_book_cache.js";
+import { createNoopFormat, createReaderFormat } from "/js/reader_format.js";
+import { createReaderProgress } from "/js/reader_progress.js";
+import { renderQuoteCard } from "/js/quote_card.js";
 const $ = (s) => document.querySelector(s);
 let Overlayer = null;  // drawn types for annotations — set when foliate loads (openFoliate)
 const urlParams = new URLSearchParams(location.search);
@@ -21,29 +20,33 @@ if (!rawId || !/^\d+$/.test(rawId)) {
 }
 const id = encodeURIComponent(rawId);
 const headers = {};
-const progressKey = `progress-${id}`;
-
-const bookRes = await fetch(`/api/books/${id}`, { credentials: "same-origin" });
-if (bookRes.status === 401) {
-  try { await caches?.delete?.("bookplate-api-v1"); } catch {}
-  try { navigator.serviceWorker?.controller?.postMessage({ type: "CLEAR_API_CACHE" }); } catch {}
+let signingOut = false;
+async function handleUnauthorized() {
+  if (signingOut) return;
+  signingOut = true;
+  await clearOfflineApiCache();
   location.assign("/");
-  throw new Error("unauthenticated");
 }
-if (!bookRes.ok) {
-  const err = new Error(`HTTP ${bookRes.status}`);
-  showOpenError(err);
+const transport = createClientTransport({ onUnauthorized: handleUnauthorized });
+const progress = createReaderProgress({
+  bookId: id,
+  transport,
+  storage: { get: lsGet, set: lsSet },
+});
+
+let book;
+try {
+  book = await transport.request(`/api/books/${id}`);
+} catch (err) {
+  if (err?.status !== 401) showOpenError(err);
   throw err;
 }
-const book = await bookRes.json();
 $("#title").textContent = book.title || "";
 $("#load-title").textContent = book.title || "Opening…";
 
 /* ---- reader settings (global, like the old reader-font) ----
    Invariant (test_frontend.py enforces it): settings keys ARE localStorage
    suffixes — put(k) writes "reader-<k>", reads come back via get(). */
-const lsGet = (k) => { try { return localStorage.getItem(k); } catch { return null; } };
-const lsSet = (k, v) => { try { localStorage.setItem(k, v); } catch {} };
 const get = (k, d) => lsGet(k) ?? d;
 const THEMES = ["day", "sepia", "night"];
 const validTheme = (t) => (THEMES.includes(t) ? t : "day");
@@ -194,8 +197,7 @@ const savedFontFamily = rawSavedFont;
 if (!FONTS[settings["font-family"]]) put("font-family", "literata");
 
 let view = null;
-let fontPx = 18;  // size — separate key from font-family
-try { fontPx = parseFloat(localStorage.getItem("reader-font")) || 18; } catch {}
+let fontPx = parseFloat(lsGet("reader-font")) || 18;  // size — separate key from font-family
 
 function saveFormatProfile(silent = false) {
   lsSet(`reader-profile-${profileKey}`, JSON.stringify({
@@ -216,9 +218,7 @@ if ($("#profile-status")) $("#profile-status").textContent = `${profileKey.toUpp
 
 async function loadCustomFonts() {
   try {
-    const r = await fetch("/api/fonts", { credentials: "same-origin" });
-    if (!r.ok) return;
-    const fonts = await r.json();
+    const fonts = await transport.request("/api/fonts");
     if (!Array.isArray(fonts) || !fonts.length) return;
     const sel = $("#font-family");
     for (const f of fonts) {
@@ -317,158 +317,29 @@ document.addEventListener("focusin", (e) => {
   if (e.target.closest("#top-bar, #bottom-bar")) document.body.classList.remove("chrome-hidden");
 });
 
-/* ---- progress sync (server + localStorage, newer-of resume) ---- */
-let putTimer = null, pendingPos = null;
-function syncProgress() {  // also flushes on close — server never staler than localStorage
-  clearTimeout(putTimer);
-  putTimer = null;
-  if (!pendingPos) return;
-  const pos = pendingPos;
-  const body = JSON.stringify(pos);
-  fetch(`/api/books/${id}/progress`, {
-    method: "PUT",
-    credentials: "same-origin",
-    headers: { "Content-Type": "application/json", "X-Requested-With": "fetch" },
-    body,
-    keepalive: true,
-  })
-    .then(async (r) => {
-      if (r.status >= 400 && r.status < 500) { pendingPos = null; return; }  // rejected token/body — permanent
-      if (!r.ok) throw new Error(`HTTP ${r.status}`);  // 5xx — transient
-      if (pendingPos === pos) pendingPos = null;
-      // anchor local clock to the server's — keeps newer-of resume skew-proof
-      const { updated_at } = await r.json().catch(() => ({}));
-      if (updated_at) lsSet(`${progressKey}-off`,
-        Date.parse(updated_at.replace(" ", "T") + "Z") - Date.now());
-    })
-    .catch(() => {  // network/5xx — retry, a dropped sync must not lose the position
-      putTimer = setTimeout(syncProgress, 2000);
-    });
-}
-
 /* ---- annotations: highlights, notes, bookmarks ---- */
 const annos = new Map();  // id -> {id, cfi, text, note, color, kind, shared, is_own, username}
+const annosByValue = new Map();  // cfi -> anno (show-annotation only hands us the value)
 let includeSharedAnnos = lsGet("reader-anno-shared") === "1";
 if ($("#anno-include-shared")) $("#anno-include-shared").checked = includeSharedAnnos;
 let selTimer = null, selRange = null, selCfi = "", selText = "", selIndex = -1;
-const IS_PDF = () => book.ext === "pdf";
-const ANNO_HIDDEN = () => view?.isFixedLayout && !IS_PDF();  // CBZ image-only; PDF & reflow enabled
-let pdfSearchQuery = "";
-
-function renderPdfHighlights(doc, pageIndex) {
-  if (!doc || pageIndex == null || !IS_PDF()) return;
-  const textLayer = doc.querySelector(".textLayer");
-  if (!textLayer) return;
-  for (const mark of textLayer.querySelectorAll("mark.bp-pdf-hl, mark.bp-pdf-search")) {
-    mark.replaceWith(...mark.childNodes);
-  }
-  textLayer.normalize();
-
-  for (const a of annos.values()) {
-    if (a.kind === "bookmark") continue;
-    const parsed = parsePdfCfi(a.cfi);
-    if (!parsed || parsed.index !== pageIndex) continue;
-    const cls = pdfHighlightClass(a.color, a.kind);
-    wrapPdfTextSpan(textLayer, parsed.start, parsed.end, () => {
-      const m = doc.createElement("mark");
-      m.className = cls;
-      m.dataset.annoId = String(a.id);
-      if (a.note) m.title = a.note;
-      m.addEventListener("click", (ev) => {
-        const sel = doc.getSelection?.();
-        if (sel && !sel.isCollapsed) return;
-        ev.stopPropagation();
-        openNotePop({ anno: a, color: a.color || "yellow", kind: a.kind || "highlight", note: a.note || "" });
-      });
-      return m;
-    });
-  }
-
-  const re = buildPdfSearchRegex(pdfSearchQuery);
-  if (re) {
-    const fullText = textLayer.textContent || "";
-    let m;
-    let hits = 0;
-    while ((m = re.exec(fullText)) && hits < 100) {
-      if (!m[0].length) { re.lastIndex++; continue; }
-      hits++;
-      wrapPdfTextSpan(textLayer, m.index, m.index + m[0].length, () => {
-        const el = doc.createElement("mark");
-        el.className = "bp-pdf-search";
-        return el;
-      });
-    }
-  }
-}
-
-function redrawAllVisiblePdfPages() {
-  if (!view || !IS_PDF()) return;
-  for (const { doc, index } of view.renderer.getContents()) {
-    if (doc && index != null) renderPdfHighlights(doc, index);
-  }
-}
-
-function drawSavedAnno(a) {
-  if (IS_PDF()) { redrawAllVisiblePdfPages(); return; }
-  view.addAnnotation({ value: a.cfi, color: a.color, note: a.note }).catch(() => {});
-}
-
-function removeDrawnAnno(cfi) {
-  if (IS_PDF()) { redrawAllVisiblePdfPages(); return; }
-  view.addAnnotation({ value: cfi }, true).catch(() => {});
-}
-
-function jumpToAnno(cfi) {
-  const p = parsePdfCfi(cfi);
-  if (p) return view.goTo({ index: p.index });
-  return view.goTo(cfi);
-}
-
-function drawAnnotation(e) {  // vendored view asks us HOW to draw; pass its own color through
-  const { draw, annotation } = e.detail;
-  const a = annotation.note != null ? annotation : annosByValue.get(annotation.value);
-  if (a?.kind === "underline" || a?.color === "under") draw(Overlayer.underline, { color: "currentColor" });
-  else draw(Overlayer.highlight, { color: a?.color || "yellow" });
-}
-const annosByValue = new Map();  // cfi -> anno (show-annotation only hands us the value)
-
-async function annoApi(path, opts = {}) {
-  const r = await fetch(path, {
-    credentials: "same-origin",
-    ...opts,
-    headers: { "Content-Type": "application/json", "X-Requested-With": "fetch", ...(opts.headers || {}) },
-  });
-  if (!r.ok) throw new Error(`HTTP ${r.status}`);
-  return r.status === 204 ? null : r.json();
-}
+let readerFormat = createNoopFormat({ isPdf: book.ext === "pdf" });
 
 async function loadAnnotations() {
-  if (ANNO_HIDDEN()) return;
-  if (!IS_PDF()) {
-    for (const a of annos.values()) {
-      if (a.kind !== "bookmark") view.addAnnotation({ value: a.cfi }, true).catch(() => {});
-    }
-  }
+  if (!readerFormat.supportsAnnotations) return;
+  const prev = [...annos.values()];
   annos.clear();
   annosByValue.clear();
+  readerFormat.clearAllAnnotations(prev);
   let items = [];
   const qs = includeSharedAnnos ? "?include_shared=1" : "";
-  try { items = await annoApi(`/api/books/${id}/annotations${qs}`); } catch { return; }
+  try { items = await transport.request(`/api/books/${id}/annotations${qs}`); } catch { return; }
   for (const a of items) {
     if (a.is_own === undefined) a.is_own = true;
     annos.set(a.id, a);
     if (!annosByValue.has(a.cfi) || a.is_own) annosByValue.set(a.cfi, a);
-    if (a.kind !== "bookmark" && !IS_PDF()) {
-      try { await view.addAnnotation({ value: a.cfi, color: a.color, note: a.note }); } catch {}
-    }
   }
-  if (IS_PDF()) redrawAllVisiblePdfPages();
-}
-
-function redrawAnnotation(a) {  // color/note edits: remove + re-add so the overlay picks it up
-  if (IS_PDF()) { redrawAllVisiblePdfPages(); return; }
-  view.addAnnotation({ value: a.cfi }, true).catch(() => {});
-  view.addAnnotation({ value: a.cfi, color: a.color, note: a.note }).catch(() => {});
+  await readerFormat.syncAllAnnotations(annos.values());
 }
 
 /* selection popover — coordinate mapping across blob iframes is flaky, so this
@@ -498,7 +369,7 @@ function extractContextSentence(sel, selectedText) {
 let selContext = "";
 
 function onSelectionChange() {
-  if (ANNO_HIDDEN()) return;
+  if (!readerFormat.supportsAnnotations) return;
   clearTimeout(selTimer);
   selTimer = setTimeout(() => {
     const sel = getActiveSelection();
@@ -508,15 +379,9 @@ function onSelectionChange() {
     if (!entry) { hideSelPop(); return; }
     try {
       const range = sel.getRangeAt(0);
-      if (IS_PDF()) {
-        if (entry.index == null) { hideSelPop(); return; }
-        const textLayer = entry.doc.querySelector(".textLayer");
-        const off = getPdfTextOffset(textLayer, range);
-        if (!off) { hideSelPop(); return; }
-        selCfi = `pdf:p${entry.index}:o${off.start}:${off.end}`;
-      } else {
-        selCfi = view.getCFI(entry.index, range);
-      }
+      const captured = readerFormat.captureSelection(entry, range);
+      if (!captured?.cfi) { hideSelPop(); return; }
+      selCfi = captured.cfi;
       selText = String(sel).slice(0, 2000);
       selContext = extractContextSentence(sel, selText);
       selRange = range;
@@ -535,7 +400,7 @@ function getActiveSelection() {  // selection lives inside blob-iframe docs, not
 }
 
 function onDocSelection() {  // fires on the SECTION doc — iframe selections don't reach the top document
-  if (ANNO_HIDDEN()) return;
+  if (!readerFormat.supportsAnnotations) return;
   clearTimeout(selTimer);
   selTimer = setTimeout(onSelectionChange, 300);
 }
@@ -592,12 +457,12 @@ function hideNotePop() { setNoteError(""); $("#note-pop").hidden = true; noteTar
 
 async function saveHighlightWithColor(color, kind = "highlight") {
   if (!selCfi) return;
-  const a = await annoApi(`/api/books/${id}/annotations`, {
-    method: "POST", body: JSON.stringify({ cfi: selCfi, text: selText, kind, color }),
+  const a = await transport.request(`/api/books/${id}/annotations`, {
+    method: "POST", json: { cfi: selCfi, text: selText, kind, color },
   }).catch(() => null);
   if (!a) return;
   annos.set(a.id, a); annosByValue.set(a.cfi, a);
-  drawSavedAnno(a);
+  readerFormat.drawAnnotation(a);
   hideSelPop(); getActiveSelection()?.removeAllRanges?.();
 }
 
@@ -617,16 +482,13 @@ async function saveVocabEntry(payload, btn) {
   btn.disabled = true;
   btn.textContent = "Saving…";
   try {
-    const res = await fetch("/api/vocab", {
+    const out = await transport.request("/api/vocab", {
       method: "POST",
-      credentials: "same-origin",
-      headers: { "Content-Type": "application/json", "X-Requested-With": "fetch" },
-      body: JSON.stringify(payload),
+      json: payload,
     });
-    const out = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(out.detail || res.statusText);
     btn.textContent = out.merged ? "Updated ✓" : "Saved ✓";
   } catch (err) {
+    if (err?.status === 401) return;
     btn.textContent = "+ Save to Vocab";
     btn.disabled = false;
     setNoteError("");
@@ -649,13 +511,9 @@ $("#sel-define").onclick = async () => {
   lastDefine = { word, definition: "", context_sentence: selContext || selText, cfi: selCfi || "" };
   $("#dict-pop").hidden = false;
   try {
-    const r = await fetch(`/api/define?word=${encodeURIComponent(word)}`, {
-      credentials: "same-origin",
+    const data = await transport.request(`/api/define?word=${encodeURIComponent(word)}`, {
       signal: ac.signal,
     });
-    if (gen !== defineGen) return;
-    if (!r.ok) { $("#dict-body").textContent = "No definition found."; return; }
-    const data = await r.json();
     if (gen !== defineGen) return;
     const lines = (data.meanings || []).map((m) => `${m.part ? m.part + ": " : ""}${m.definition}`);
     const defText = lines.length ? lines.join("\n\n") : "No definition found.";
@@ -665,8 +523,10 @@ $("#sel-define").onclick = async () => {
       if (saveBtn) saveBtn.hidden = false;
     }
   } catch (e) {
-    if (e?.name === "AbortError" || gen !== defineGen) return;
-    $("#dict-body").textContent = "Dictionary lookup unavailable (offline?).";
+    if (e?.name === "AbortError" || e?.status === 401 || gen !== defineGen) return;
+    $("#dict-body").textContent = typeof e?.status === "number"
+      ? "No definition found."
+      : "Dictionary lookup unavailable (offline?).";
   }
 };
 $("#dict-save-vocab")?.addEventListener("click", () => {
@@ -692,21 +552,18 @@ $("#sel-ai").onclick = async () => {
   $("#ai-passage-body").textContent = "Thinking…";
   $("#ai-passage-pop").hidden = false;
   try {
-    const r = await fetch("/api/ai/chat", {
+    const out = await transport.request("/api/ai/chat", {
       method: "POST",
-      credentials: "same-origin",
-      headers: { "Content-Type": "application/json", "X-Requested-With": "fetch" },
-      body: JSON.stringify({
+      json: {
         messages: [{
           role: "user",
           content: `In "${book.title || "this book"}"${book.authors ? ` by ${book.authors}` : ""}, briefly explain or give context for this passage:\n\n"${excerpt}"`,
         }],
-      }),
+      },
     });
-    const out = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(out.detail || r.statusText);
     $("#ai-passage-body").textContent = out.reply || "(empty reply)";
   } catch (e) {
+    if (e?.status === 401) return;
     $("#ai-passage-body").textContent = `AI error: ${e.message}`;
   }
 };
@@ -728,26 +585,22 @@ async function runTranslate(text) {
   lastTranslateResult = "";
   $("#translate-body").textContent = "Translating…";
   try {
-    const r = await fetch("/api/translate", {
+    const out = await transport.request("/api/translate", {
       method: "POST",
-      credentials: "same-origin",
       signal: ac.signal,
-      headers: { "Content-Type": "application/json", "X-Requested-With": "fetch" },
-      body: JSON.stringify({
+      json: {
         text: text.slice(0, 3000),
         target_lang: $("#translate-lang").value,
         context: [book.title, book.authors].filter(Boolean).join(" — ").slice(0, 500),
-      }),
+      },
     });
-    const out = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(out.detail || r.statusText);
     if (translateAbort === ac) {
       lastTranslateResult = out.translation || "";
       $("#translate-body").textContent = lastTranslateResult || "(empty translation)";
       if (lastTranslateResult && saveBtn) saveBtn.hidden = false;
     }
   } catch (e) {
-    if (e?.name === "AbortError") return;
+    if (e?.name === "AbortError" || e?.status === 401) return;
     if (translateAbort === ac) $("#translate-body").textContent = `Translation error: ${e.message}`;
   }
 }
@@ -782,82 +635,6 @@ $("#translate-close").onclick = () => { translateAbort?.abort(); $("#translate-p
 /* ---- shareable quote card ---- */
 let lastQuoteCanvas = null;
 let lastQuoteText = "";
-function wrapCanvasLines(ctx, text, maxWidth) {
-  const paras = String(text || "").split(/\n+/);
-  const lines = [];
-  for (const para of paras) {
-    const words = para.trim().split(/\s+/).filter(Boolean);
-    if (!words.length) continue;
-    let cur = words[0];
-    for (let i = 1; i < words.length; i++) {
-      const next = cur + " " + words[i];
-      if (ctx.measureText(next).width <= maxWidth) cur = next;
-      else { lines.push(cur); cur = words[i]; }
-    }
-    lines.push(cur);
-  }
-  return lines;
-}
-function renderQuoteCard(text, title, author) {
-  const W = 1080, H = 1080;
-  const canvas = document.createElement("canvas");
-  canvas.width = W; canvas.height = H;
-  const ctx = canvas.getContext("2d");
-
-  ctx.fillStyle = "#F6F3EC";
-  ctx.fillRect(0, 0, W, H);
-
-  ctx.strokeStyle = "#D8CFC0";
-  ctx.lineWidth = 2;
-  ctx.strokeRect(44, 44, W - 88, H - 88);
-
-  ctx.fillStyle = "#7C2D2D";
-  ctx.fillRect(96, 88, 72, 4);
-  ctx.font = "bold 96px Georgia, 'Times New Roman', serif";
-  ctx.fillText("“", 92, 196);
-
-  const maxW = W - 192;
-  const maxTextH = 560;
-  let fontSize = 42, lines = [], lineH = 58;
-  for (; fontSize >= 22; fontSize -= 2) {
-    ctx.font = `${fontSize}px Georgia, 'Times New Roman', serif`;
-    lineH = Math.round(fontSize * 1.44);
-    lines = wrapCanvasLines(ctx, text, maxW);
-    if (lines.length * lineH <= maxTextH) break;
-  }
-  const maxLines = Math.max(1, Math.floor(maxTextH / lineH));
-  if (lines.length > maxLines) {
-    lines = lines.slice(0, maxLines);
-    lines[lines.length - 1] = lines[lines.length - 1].replace(/\s*\S*$/, "…");
-  }
-
-  ctx.fillStyle = "#26221C";
-  const blockH = lines.length * lineH;
-  let y = Math.max(230, 210 + Math.floor((maxTextH - blockH) / 2)) + fontSize;
-  for (const line of lines) {
-    ctx.fillText(line, 96, y);
-    y += lineH;
-  }
-
-  ctx.fillStyle = "#7C2D2D";
-  ctx.fillRect(96, H - 236, 56, 3);
-
-  ctx.fillStyle = "#26221C";
-  ctx.font = "bold 30px Georgia, 'Times New Roman', serif";
-  const titleStr = (title || "Untitled").slice(0, 70);
-  ctx.fillText(titleStr, 96, H - 178, maxW);
-
-  if (author) {
-    ctx.fillStyle = "#5C5549";
-    ctx.font = "24px system-ui, -apple-system, 'Segoe UI', sans-serif";
-    ctx.fillText(author.slice(0, 70), 96, H - 138, maxW);
-  }
-
-  ctx.fillStyle = "#7C2D2D";
-  ctx.font = "600 18px system-ui, -apple-system, 'Segoe UI', sans-serif";
-  ctx.fillText("BOOKPLATE", 96, H - 82);
-  return canvas;
-}
 $("#sel-quote").onclick = () => {
   const excerpt = (selText || "").trim().slice(0, 800);
   if (!excerpt) return;
@@ -901,9 +678,9 @@ $("#note-del").onclick = async () => {
   const a = noteTarget;
   if (!a) return;
   hideNotePop();
-  await annoApi(`/api/annotations/${a.id}`, { method: "DELETE" }).catch(() => {});
+  await transport.request(`/api/annotations/${a.id}`, { method: "DELETE" }).catch(() => {});
   annos.delete(a.id); annosByValue.delete(a.cfi);
-  removeDrawnAnno(a.cfi);
+  readerFormat.removeAnnotation(a.cfi);
 };
 $("#note-save").onclick = async () => {
   const note = $("#note-text").value.trim();
@@ -916,12 +693,13 @@ $("#note-save").onclick = async () => {
     const patch = { note, color: noteColor, kind: noteKind, shared, tags };
     $("#note-save").disabled = true;
     try {
-      const updated = await annoApi(`/api/annotations/${a.id}`, { method: "PATCH", body: JSON.stringify(patch) });
+      const updated = await transport.request(`/api/annotations/${a.id}`, { method: "PATCH", json: patch });
       if (!updated) throw new Error("Empty response");
       a.note = updated.note; a.color = updated.color; a.kind = updated.kind; a.shared = updated.shared; a.tags = updated.tags || "";
-      redrawAnnotation(a);
+      readerFormat.redrawAnnotation(a);
       hideNotePop();
     } catch (err) {
+      if (err?.status === 401) return;
       setNoteError(`Could not save note: ${err?.message || "request failed"}`);
     } finally {
       $("#note-save").disabled = false;
@@ -931,16 +709,17 @@ $("#note-save").onclick = async () => {
   if (!selCfi) { hideNotePop(); return; }
   $("#note-save").disabled = true;
   try {
-    const a = await annoApi(`/api/books/${id}/annotations`, {
-      method: "POST", body: JSON.stringify({ cfi: selCfi, text: selText, note, kind: noteKind, color: noteColor, shared, tags }),
+    const a = await transport.request(`/api/books/${id}/annotations`, {
+      method: "POST", json: { cfi: selCfi, text: selText, note, kind: noteKind, color: noteColor, shared, tags },
     });
     if (!a) throw new Error("Empty response");
     hideNotePop();
     a.is_own = true;
     annos.set(a.id, a); annosByValue.set(a.cfi, a);
-    drawSavedAnno(a);
+    readerFormat.drawAnnotation(a);
     hideSelPop(); getActiveSelection()?.removeAllRanges?.();
   } catch (err) {
+    if (err?.status === 401) return;
     setNoteError(`Could not save note: ${err?.message || "request failed"}`);
   } finally {
     $("#note-save").disabled = false;
@@ -960,12 +739,12 @@ async function toggleBookmark() {
   if (!cfi) return;
   const existing = [...annos.values()].find(a => a.is_own !== false && a.kind === "bookmark" && a.cfi === cfi);
   if (existing) {
-    annoApi(`/api/annotations/${existing.id}`, { method: "DELETE" }).catch(() => {});
+    transport.request(`/api/annotations/${existing.id}`, { method: "DELETE" }).catch(() => {});
     annos.delete(existing.id); annosByValue.delete(existing.cfi);
     $("#btn-bookmark").classList.remove("active");
   } else {
-    const a = await annoApi(`/api/books/${id}/annotations`, {
-      method: "POST", body: JSON.stringify({ cfi, kind: "bookmark" }),
+    const a = await transport.request(`/api/books/${id}/annotations`, {
+      method: "POST", json: { cfi, kind: "bookmark" },
     }).catch(() => null);
     if (!a) return;
     a.is_own = true;
@@ -1026,14 +805,14 @@ function renderAnnoList() {
       del.type = "button"; del.className = "anno-del"; del.textContent = "×"; del.setAttribute("aria-label", "Delete");
       del.onclick = async (e) => {
         e.stopPropagation();
-        await annoApi(`/api/annotations/${a.id}`, { method: "DELETE" }).catch(() => {});
+        await transport.request(`/api/annotations/${a.id}`, { method: "DELETE" }).catch(() => {});
         annos.delete(a.id); annosByValue.delete(a.cfi);
-        removeDrawnAnno(a.cfi);
+        readerFormat.removeAnnotation(a.cfi);
         renderAnnoList(); syncBookmarkBtn();
       };
       row.append(del);
     }
-    const goAnno = () => { jumpToAnno(a.cfi).catch(() => {}); $("#anno-panel").hidden = true; };
+    const goAnno = () => { Promise.resolve(readerFormat.jumpToAnnotation(a.cfi)).catch(() => {}); $("#anno-panel").hidden = true; };
     row.onclick = goAnno;
     row.onkeydown = (e) => { if (!e.target.closest(".anno-del") && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); goAnno(); } };
     list.append(row);
@@ -1075,18 +854,13 @@ $("#anno-close").onclick = () => { $("#anno-panel").hidden = true; };
 $("#anno-export").onclick = () => open(`/api/annotations/export.md?book_id=${encodeURIComponent(id)}`, "_blank", "noopener,noreferrer");
 $("#anno-export-obsidian").onclick = () => open(`/api/annotations/export.md?book_id=${encodeURIComponent(id)}&format=obsidian`, "_blank", "noopener,noreferrer");
 
-/* ---- in-book search (foliate view.search; PDF page-text scan) ---- */
-let searchIter = null;
+/* ---- in-book search (delegated to Reader Format adapter) ---- */
 let searchGen = 0;
 const searchEsc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 
 function closeSearch() {
   searchGen++;
-  pdfSearchQuery = "";
-  searchIter?.return?.().catch?.(() => {});
-  searchIter = null;
-  view?.clearSearch();
-  if (IS_PDF()) redrawAllVisiblePdfPages();
+  readerFormat.clearSearch();
   $("#search-panel").hidden = true;
   $("#search-results").innerHTML = "";
   $("#search-input").value = "";
@@ -1095,83 +869,36 @@ function closeSearch() {
 
 async function runSearch() {
   const q = $("#search-input").value.trim();
-  if (!q || !view) return;
+  if (!q || !view || !readerFormat.supportsSearch) return;
   const gen = ++searchGen;
-  searchIter?.return?.().catch?.(() => {});  // a previous run may still be iterating
-  view.clearSearch();
+  readerFormat.clearSearch();
   $("#search-results").innerHTML = "";
   $("#search-status").textContent = "Searching…";
   const results = $("#search-results");
-  const addResult = (label, sub) => {
-    const row = document.createElement("button");
-    row.type = "button"; row.className = "search-row";
-    row.innerHTML = (label ? `<span class="search-label">${searchEsc(label)}</span>` : "") +
-      `<span class="search-excerpt">${sub}</span>`;
-    return row;
-  };
-  let count = 0;
-  if (IS_PDF() && typeof view.book?.getPageText === "function") {
-    pdfSearchQuery = q;
-    redrawAllVisiblePdfPages();
-    const total = view.book.sections.length;
-    const qLow = q.toLowerCase();
-    try {
-      for (let i = 0; i < total; i++) {
-        if (searchGen !== gen) return;
-        const text = await view.book.getPageText(i);
-        if (searchGen !== gen) return;
-        const low = text.toLowerCase();
-        let idx = 0;
-        let firstOnPage = true;
-        while ((idx = low.indexOf(qLow, idx)) !== -1 && count < 200) {
-          count++;
-          const pre = text.slice(Math.max(0, idx - 36), idx);
-          const match = text.slice(idx, idx + q.length);
-          const post = text.slice(idx + q.length, idx + q.length + 36);
-          const row = addResult(
-            firstOnPage ? `Page ${i + 1}` : "",
-            `${searchEsc(pre)}<mark>${searchEsc(match)}</mark>${searchEsc(post)}`,
-          );
-          firstOnPage = false;
-          row.onclick = async () => {
-            pdfSearchQuery = q;
-            await view.goTo({ index: i }).catch(() => {});
-            redrawAllVisiblePdfPages();
-          };
-          results.append(row);
-          idx += Math.max(1, q.length);
-        }
-        $("#search-status").textContent = count >= 200
-          ? "200+ results (showing first 200)"
-          : `Searching… ${Math.round(((i + 1) / Math.max(1, total)) * 100)}%`;
-        if (count >= 200) break;
-      }
-      if (searchGen !== gen) return;
-      if (count < 200) $("#search-status").textContent = `${count} result${count === 1 ? "" : "s"}`;
-    } catch {
-      if (searchGen === gen) $("#search-status").textContent = "Search failed";
-    }
-    return;
-  }
-  const iter = searchIter = view.search({ query: q, draw: Overlayer.highlight, drawOptions: { color: "orange" } });
   try {
-    for await (const result of iter) {
-      if (searchIter !== iter) return;  // closed / superseded mid-search
-      if (result === "done") { $("#search-status").textContent = `${count} result${count === 1 ? "" : "s"}`; break; }
-      if (result.progress != null) { $("#search-status").textContent = `Searching… ${Math.round(result.progress * 100)}%`; continue; }
-      const sectionLabel = result.label || "";
-      let firstInSection = true;
-      for (const sub of result.subitems) {
-        count++;
-        const row = addResult(sectionLabel && firstInSection ? sectionLabel : "",
-          `${searchEsc(sub.excerpt.pre)}<mark>${searchEsc(sub.excerpt.match)}</mark>${searchEsc(sub.excerpt.post)}`);
-        firstInSection = false;
-        row.onclick = () => { view.goTo(sub.cfi).catch(() => {}); };
+    const { count, capped } = await readerFormat.search(q, {
+      isCancelled: () => searchGen !== gen,
+      onProgress: (p) => {
+        if (searchGen !== gen) return;
+        $("#search-status").textContent = `Searching… ${Math.round(p * 100)}%`;
+      },
+      onResult: ({ label, pre, match, post, goTo }) => {
+        if (searchGen !== gen) return;
+        const row = document.createElement("button");
+        row.type = "button"; row.className = "search-row";
+        row.innerHTML = (label ? `<span class="search-label">${searchEsc(label)}</span>` : "") +
+          `<span class="search-excerpt">${searchEsc(pre)}<mark>${searchEsc(match)}</mark>${searchEsc(post)}</span>`;
+        row.onclick = () => { Promise.resolve(goTo?.()).catch(() => {}); };
         results.append(row);
-      }
-    }
-  } catch { $("#search-status").textContent = "Search failed"; }
-  if (searchIter === iter) searchIter = null;
+      },
+    });
+    if (searchGen !== gen) return;
+    $("#search-status").textContent = capped
+      ? "200+ results (showing first 200)"
+      : `${count} result${count === 1 ? "" : "s"}`;
+  } catch {
+    if (searchGen === gen) $("#search-status").textContent = "Search failed";
+  }
 }
 
 $("#btn-search").onclick = () => {
@@ -1193,9 +920,7 @@ const neuralTtsActive = () => neuralTtsAvailable && !!$("#tts-neural")?.checked;
 
 async function initNeuralTts() {
   try {
-    const r = await fetch("/api/tts/config", { credentials: "same-origin" });
-    if (!r.ok) return;
-    const cfg = await r.json();
+    const cfg = await transport.request("/api/tts/config");
     if (!cfg?.enabled) return;
     neuralTtsAvailable = true;
     const sel = $("#tts-neural-voice");
@@ -1286,12 +1011,10 @@ async function speakSSMLNeural(text, gen) {
   const rate = +(lsGet("reader-tts-rate") || 1);
   const voice = $("#tts-neural-voice")?.value || "";
   try {
-    const r = await fetch("/api/tts", {
+    const r = await transport.fetchRaw("/api/tts", {
       method: "POST",
-      credentials: "same-origin",
       signal: ttsAbort.signal,
-      headers: { "Content-Type": "application/json", "X-Requested-With": "fetch" },
-      body: JSON.stringify({ text: text.slice(0, 2000), voice, speed: Math.min(2, Math.max(0.5, rate)) }),
+      json: { text: text.slice(0, 2000), voice, speed: Math.min(2, Math.max(0.5, rate)) },
     });
     if (!r.ok) {
       const err = await r.json().catch(() => ({}));
@@ -1314,7 +1037,7 @@ async function speakSSMLNeural(text, gen) {
     };
     await audio.play();
   } catch (e) {
-    if (e?.name === "AbortError" || gen !== ttsGen) return;
+    if (e?.name === "AbortError" || e?.status === 401 || gen !== ttsGen) return;
     ttsShowError(`Neural TTS failed: ${e.message}`);
   }
 }
@@ -1481,6 +1204,20 @@ async function openFoliate(file) {
   view = document.createElement("foliate-view");
   $("#viewer").prepend(view);
   await view.open(file);
+  readerFormat = createReaderFormat({
+    ext: book.ext,
+    isFixedLayout: view.isFixedLayout,
+    view,
+    Overlayer,
+    getAnnotations: () => [...annos.values()],
+    getAnnotationByValue: (v) => annosByValue.get(v),
+    onOpenAnnotation: (a) => openNotePop({
+      anno: a,
+      color: a.color || "yellow",
+      kind: a.kind || "highlight",
+      note: a.note || "",
+    }),
+  });
   $("#fixed-controls").hidden = !view.isFixedLayout;
   $("#cbz-rtl-wrap").hidden = book.ext !== "cbz";
   if (view.isFixedLayout) {
@@ -1493,7 +1230,7 @@ async function openFoliate(file) {
   applyLayout();
   $("#zone-left").hidden = $("#zone-center").hidden = $("#zone-right").hidden = false;
   $("#type-wrap").hidden = view.isFixedLayout;  // typography controls are reflow-only
-  $("#btn-search").hidden = view.isFixedLayout && !IS_PDF();  // reflow + PDF text search (CBZ hidden)
+  $("#btn-search").hidden = !readerFormat.supportsSearch;  // reflow + PDF text search (CBZ hidden)
   $("#btn-tts").hidden = view.isFixedLayout;  // TTS reads text — reflow only
   $("#btn-tts-stop").hidden = true;  // shown only while TTS is active
 
@@ -1537,18 +1274,10 @@ async function openFoliate(file) {
     ticks.append(t);
   }
 
-  let suppressProgressSave = false;
   view.addEventListener("relocate", (e) => {
     const { cfi, fraction, location, section, tocItem, pageItem } = e.detail;
     const pct = Math.round((fraction ?? 0) * 100);
-    if (!suppressProgressSave) {
-      lsSet(progressKey, cfi);  // instant/offline resume cache
-      lsSet(`${progressKey}-pct`, String(pct));
-      lsSet(`${progressKey}-t`, String(Date.now()));
-      pendingPos = { cfi, pct };
-      clearTimeout(putTimer);
-      putTimer = setTimeout(syncProgress, 2000);
-    }
+    progress.recordLocation({ cfi, pct });
     const chap = tocItem?.label?.trim() || "";
     if (view.isFixedLayout) {
       $("#progress").textContent = `Page ${section.current + 1} of ${section.total}`;
@@ -1582,73 +1311,29 @@ async function openFoliate(file) {
 
   // annotation wiring: draw HOW (colors), re-draw when a section's overlay is
   // (re)created (annotations only render in the open section), tap -> manage
-  view.addEventListener("draw-annotation", drawAnnotation);
-  view.addEventListener("create-overlay", (e) => {
-    for (const a of annos.values())
-      if (a.kind !== "bookmark") view.addAnnotation({ value: a.cfi, color: a.color, note: a.note }).catch(() => {});
-  });
+  view.addEventListener("draw-annotation", (e) => readerFormat.handleDrawAnnotationEvent(e.detail));
+  view.addEventListener("create-overlay", () => readerFormat.handleCreateOverlay(annos.values()));
   view.addEventListener("show-annotation", onShowAnnotation);
   view.addEventListener("external-link", (e) => {
     if (!/^https?:\/\//i.test(e.detail?.href_ || "")) e.preventDefault();
   });
   view.addEventListener("load", ({ detail }) => {  // per-section selection watching
     detail.doc.addEventListener("selectionchange", onDocSelection);
-    if (IS_PDF()) {
-      detail.doc.addEventListener("pdf-text-rendered", () => renderPdfHighlights(detail.doc, detail.index));
-      renderPdfHighlights(detail.doc, detail.index);
-    }
+    readerFormat.onSectionLoad(detail.doc, detail.index);
   });
 
   await loadAnnotations();
 
   // resume at the NEWER position (server syncs across devices, local wins when
   // the last sync failed); offset re-anchors the local clock to the server's
-  const off = +(lsGet(`${progressKey}-off`) || 0);
-  const localT = (+(lsGet(`${progressKey}-t`) || 0)) + off;
-  const serverT = book.progress_at ? Date.parse(book.progress_at.replace(" ", "T") + "Z") : 0;
-  const localCfi = lsGet(progressKey);
-  const cfi = serverT >= localT ? (book.progress_cfi || localCfi)
-                                : localCfi || book.progress_cfi;
+  const cfi = progress.resolveResume({ progressCfi: book.progress_cfi, progressAt: book.progress_at });
   if (targetCfi) {
-    suppressProgressSave = true;
-    const pdfParsed = parsePdfCfi(targetCfi);
+    progress.beginDeepLink();
     let jumped = false;
     try {
-      if (pdfParsed) {
-        const totalPages = view.book?.sections?.length || 0;
-        if (pdfParsed.index >= 0 && pdfParsed.index < totalPages) {
-          await view.init({ lastLocation: cfi });
-          await jumpToAnno(targetCfi);
-          jumped = true;
-        } else {
-          await view.init({ lastLocation: cfi });
-        }
-      } else if (typeof view.resolveNavigation === "function") {
-        let resolved = null;
-        try {
-          resolved = await Promise.resolve(view.resolveNavigation(targetCfi));
-        } catch {
-          resolved = null;
-        }
-        const totalSections = view.book?.sections?.length || 0;
-        const inBounds = resolved && (resolved.index == null || (resolved.index >= 0 && resolved.index < totalSections));
-        if (inBounds) {
-          await view.init({ lastLocation: targetCfi });
-          jumped = true;
-        } else {
-          await view.init({ lastLocation: cfi });
-        }
-      } else {
-        await view.init({ lastLocation: targetCfi });
-        jumped = true;
-      }
-    } catch {
-      try {
-        await view.init({ lastLocation: cfi });
-      } catch {}
+      ({ jumped } = await readerFormat.openAtDeepLink(targetCfi, cfi));
     } finally {
-      if (!jumped) suppressProgressSave = false;
-      else setTimeout(() => { suppressProgressSave = false; }, 600);
+      progress.endDeepLink({ jumped });
       try { history.replaceState(null, "", `/reader.html?id=${encodeURIComponent(rawId)}`); } catch {}
     }
     if (!jumped && !cfi) view.goToTextStart?.();
@@ -1658,8 +1343,8 @@ async function openFoliate(file) {
   }
 }
 
-addEventListener("pagehide", syncProgress);
-document.addEventListener("visibilitychange", () => { if (document.hidden) syncProgress(); });
+addEventListener("pagehide", () => progress.flush());
+document.addEventListener("visibilitychange", () => { if (document.hidden) progress.flush(); });
 
 // One Range-backed pseudo-File for EVERY format. foliate/pdf.js/zip.js all
 // consume only {size, slice(a,b).arrayBuffer()} (zip.js's BlobReader does
@@ -1674,12 +1359,12 @@ function makeStreamingFile(fileUrl, headers, name, size) {
     size,
     name,
     // full fetch; also marks this object as a File for makeBook()
-    arrayBuffer: () => fetch(fileUrl, { headers }).then(r => r.arrayBuffer()),
+    arrayBuffer: () => transport.fetchRaw(fileUrl, { headers }).then(r => r.arrayBuffer()),
     slice: (begin = 0, end = size) => ({
       arrayBuffer: () => {
         end = Math.min(end ?? size, size)  // never request past EOF (416)
         if (fullBody) return Promise.resolve(fullBody.slice(begin, end))
-        const get = () => fetch(fileUrl, { headers: { ...headers, Range: `bytes=${begin}-${end - 1}` } })
+        const get = () => transport.fetchRaw(fileUrl, { headers: { ...headers, Range: `bytes=${begin}-${end - 1}` } })
           .then(r => r.arrayBuffer().then(buf => {
             if (r.status !== 206) {  // Range stripped — body IS the whole file
               fullBody = buf
@@ -1712,7 +1397,7 @@ const isPdf = book.ext === "pdf"
 // ignored for non-PDF. The derivative's byte length can differ from books.size
 // (the original's) — pdf.js validates slices against the declared size, so the
 // PDF path probes the real one. Non-PDF has no derivative: book.size is exact.
-const fileUrl = `/api/books/${id}/file${isPdf ? "?reader=1" : ""}`
+const fileUrl = offlineFileUrl({ id, ext: book.ext })
 // first open of a non-warmed PDF pays a one-time server linearize — say so
 const prepTimer = isPdf ? setTimeout(() => {
   const sub = document.getElementById("load-sub")
@@ -1723,13 +1408,13 @@ try {
   if (isPdf) {
     // If a proxy strips Range we get 200 here; the true size then only surfaces
     // with the body — handled inside makeStreamingFile via the fullBody fallback.
-    const probe = await fetch(fileUrl, { headers: { ...headers, Range: "bytes=0-0" } })
+    const probe = await transport.fetchRaw(fileUrl, { headers: { ...headers, Range: "bytes=0-0" } })
     size = Number((probe.headers.get("content-range") || "").split("/")[1]) || size
   }
   if (!size) throw new Error("book file is empty")
   await openFoliate(makeStreamingFile(fileUrl, headers, `${book.title || "book"}.${book.ext}`, size))
 } catch (e) {
-  showOpenError(e)
+  if (e?.status !== 401) showOpenError(e)
 } finally {
   if (prepTimer) clearTimeout(prepTimer)
 }
@@ -1815,7 +1500,7 @@ document.onkeydown = (e) => {
   if (e.key === "ArrowLeft" || e.key === "PageUp") { isCbzRtl() ? view?.next() : view?.prev(); return; }
   if (e.key === "ArrowRight" || e.key === "PageDown") { isCbzRtl() ? view?.prev() : view?.next(); return; }
   if (e.key === " " && !e.target.closest("button, a")) { e.preventDefault(); e.shiftKey ? view?.prev() : view?.next(); return; }
-  if ((e.key === "f" || e.key === "/") && !ANNO_HIDDEN()) {
+  if ((e.key === "f" || e.key === "/") && readerFormat.supportsSearch) {
     e.preventDefault(); closePopovers("search"); $("#search-panel").hidden = false; $("#search-input").focus(); return;
   }
   if (e.key === "b") { toggleBookmark(); return; }

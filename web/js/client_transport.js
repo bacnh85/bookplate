@@ -89,6 +89,12 @@ export function createClientTransport({ fetchImpl, onUnauthorized } = {}) {
     return data;
   }
 
+  async function fetchRaw(path, opts = {}) {
+    const r = await doFetch(path, buildFetchInit(opts));
+    checkUnauthorized(r, path, opts.noLogout);
+    return r;
+  }
+
   async function* streamSSE(path, opts = {}) {
     const { signal } = opts;
     if (signal?.aborted) throw makeAbortError(signal);
@@ -147,5 +153,5 @@ export function createClientTransport({ fetchImpl, onUnauthorized } = {}) {
     }
   }
 
-  return { request, streamSSE };
+  return { request, fetchRaw, streamSSE };
 }

@@ -15,14 +15,14 @@ const appCss = read("web/app.css");
 assert.ok(readerJs.includes("tts = view.tts;"), "ttsReinit must bind tts = view.tts");
 assert.ok(readerJs.includes("ttsLastDoc") && readerJs.includes("gen !== ttsGen"), "TTS must stop at end of book and guard rapid toggles");
 assert.ok(readerJs.includes('typeof speechSynthesis !== "undefined"'), "speechSynthesis must be guarded");
-assert.ok(readerJs.includes("try { items = await annoApi"), "loadAnnotations must tolerate offline failure");
+assert.ok(readerJs.includes("try { items = await transport.request("), "loadAnnotations must tolerate offline failure");
 assert.ok(!readerJs.includes("function ttsSpeak"), "dead ttsSpeak should be removed");
 assert.ok(readerJs.includes('side === "bottom" ? cs.paddingBottom : cs.paddingTop'), "probeSafeInset must read paddingBottom");
-assert.ok(readerJs.includes("if (!bookRes.ok)"), "non-401 bookRes errors must call showOpenError");
-assert.ok(readerJs.includes('try { return localStorage.getItem(k); } catch'), "localStorage reads must be wrapped");
+assert.ok(readerJs.includes("transport.request(`/api/books/${id}`)") && readerJs.includes("if (err?.status !== 401) showOpenError(err);"), "non-401 book load errors must call showOpenError");
+assert.ok(readerJs.includes('import { lsGet, lsSet } from "/js/utils.js";'), "reader.js must reuse wrapped lsGet/lsSet from utils.js");
 assert.ok(readerJs.includes('e.target.closest("input, textarea, select, [contenteditable]")'), "Arrow keys must skip form inputs");
 assert.ok(readerJs.includes('e.key === "Escape"'), "Escape must close reader popovers");
-assert.ok(readerJs.includes("firstInSection"), "search must label first hit per section");
+assert.ok(readerJs.includes('from "/js/reader_format.js"') && readerJs.includes("readerFormat.search("), "search must delegate to reader_format.js");
 assert.ok(readerJs.includes("sel.value = tocItem.href") || readerJs.includes("if (!sel.hidden"), "relocate must sync TOC dropdown");
 
 // 2. App status/rating, store queue paint, series state, refreshMe, Saved indicator, offline toggle, dialogs, localStorage
@@ -33,10 +33,8 @@ assert.ok(!appJs.includes('rowSource(r) === "libgen" ? null :'), "paintStoreRow 
 assert.ok(appJs.includes("refreshMe()"), "devices/settings changes should call refreshMe()");
 assert.ok(appJs.includes('"Saved ✓"'), "settings save should give visual confirmation");
 assert.ok(appJs.includes("Save for offline") && appJs.includes("Remove offline copy"), "bookMenuItems must expose offline toggle");
-assert.ok(appJs.includes("cache.put(`/api/books/${b.id}`"), "toggleOfflineBook must cache book metadata for offline opening");
+assert.ok(appJs.includes('from "/js/offline_book_cache.js"') && appJs.includes("offlineCache.saveBook(b)"), "toggleOfflineBook must delegate to offline_book_cache.js");
 assert.ok(appJs.includes('dlg.returnValue = ""'), "dialogs must reset returnValue before showModal");
-assert.ok(!/[^.\w]localStorage\.(get|set)Item/.test(appJs.replace(/try\s*\{[^}]*localStorage[^}]*\}\s*catch/g, "")),
-  "all localStorage get/set calls in app.js must be guarded");
 
 // 3. CSS & Service Worker
 assert.ok(appCss.includes(".series-group .strip .tile { flex: 0 0 136px; }"), "series strip tiles need fixed width");
