@@ -24,7 +24,7 @@ def editable_collection(con: sqlite3.Connection, collection_id: int, user_id: in
     return row
 
 
-def _own_collection(con: sqlite3.Connection, collection_id: int, user_id: int) -> None:
+def own_collection(con: sqlite3.Connection, collection_id: int, user_id: int) -> None:
     if not con.execute(
         "SELECT 1 FROM collections WHERE id=? AND user_id=?",
         (collection_id, user_id),
@@ -103,7 +103,7 @@ def rename_collection(user_id: int, collection_id: int, name: str) -> dict:
     if not clean:
         raise ValidationError("name required")
     with db.conn() as con:
-        _own_collection(con, collection_id, user_id)
+        own_collection(con, collection_id, user_id)
         try:
             con.execute("UPDATE collections SET name=? WHERE id=?", (clean, collection_id))
         except sqlite3.IntegrityError as exc:

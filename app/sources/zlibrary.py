@@ -17,7 +17,7 @@ from typing import Protocol
 
 import httpx
 
-from .. import db, metadata
+from .. import db, errors, metadata
 from . import (
     BookSource,
     SourceConfigError,
@@ -41,6 +41,9 @@ class AccountContext:
 
 class ZlibTransport(Protocol):
     """Internal transport seam for Z-Library CLI subprocess operations."""
+
+    def __init__(self, *, http_transport: httpx.AsyncBaseTransport | None = None) -> None:
+        self._http_transport = http_transport
 
     def is_available(self) -> bool:
         ...
@@ -78,6 +81,9 @@ class ZlibTransport(Protocol):
 
 class CliZlibTransport:
     """Production CLI transport spawning the `zlib` binary per account."""
+
+    def __init__(self, *, http_transport: httpx.AsyncBaseTransport | None = None) -> None:
+        self._http_transport = http_transport
 
     def is_available(self) -> bool:
         return shutil.which("zlib") is not None
@@ -188,7 +194,11 @@ class CliZlibTransport:
         timeout: float = 20.0,
     ) -> tuple[int, str]:
         try:
-            async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as cx:
+            async with httpx.AsyncClient(
+                timeout=timeout,
+                follow_redirects=False,
+                transport=self._http_transport,
+            ) as cx:
                 r = await cx.get(url, params=params, cookies=cookies, headers=headers)
         except httpx.HTTPError as e:
             raise SourceUnavailable(f"Z-Library unreachable: {e}") from e
@@ -368,7 +378,7 @@ class ZLibrarySource(BookSource):
                     (norm_label, norm_email, password, norm_domain),
                 )
             except sqlite3.IntegrityError:
-                raise ValueError(f"account {norm_email} already exists")
+                raise errors.ConflictError(f"account {norm_email} already exists")
             return con.execute(
                 "SELECT * FROM zlib_accounts WHERE id=?", (cur.lastrowid,)
             ).fetchone()
@@ -405,7 +415,7 @@ class ZLibrarySource(BookSource):
             try:
                 self.update_account(account_id, **clean)
             except sqlite3.IntegrityError as e:
-                raise ValueError("email already configured in pool") from e
+                raise errors.ConflictError("email already configured in pool") from e
             self.delete_session_cache(account_id)
 
     def delete_account(self, account_id: int) -> None:
@@ -881,10 +891,13 @@ class ZLibrarySource(BookSource):
 
     async def account_limits(self, account_id: int | None = None) -> dict:
         row = self._resolve_account(account_id)
-        ctx = self.account_context(row)
         async with self._lock:
+            fresh = self.get_account(row["id"])
+            if fresh is None or (account_id is None and not fresh["enabled"]):
+                raise SourceUnavailable(f"Z-Library account {row['id']} not available")
+            ctx = self.account_context(fresh)
             limits = await self._limits_for(ctx)
-        self.snapshot(row["id"], limits)
+        self.snapshot(fresh["id"], limits)
         return limits
 
     async def verify_account(self, account_id: int) -> dict:
@@ -911,8 +924,11 @@ class ZLibrarySource(BookSource):
         account_id: int | None = None,
     ) -> dict:
         row = self._resolve_account(account_id)
-        ctx = self.account_context(row)
         async with self._lock:
+            fresh = self.get_account(row["id"])
+            if fresh is None or (account_id is None and not fresh["enabled"]):
+                raise SourceUnavailable(f"Z-Library account {row['id']} not available")
+            ctx = self.account_context(fresh)
             return await self._history_for(ctx, page=page, fmt=fmt)
 
     # ---------- EAPI probing (My Library / Booklists) ----------
@@ -1101,17 +1117,20 @@ class ZLibrarySource(BookSource):
         self._require_cli()
         accs = self.enabled_accounts()
         if not accs:
-            raise SourceConfigError("No Z-Library account configured in pool")
+            raise SourceUnavailable("No Z-Library account configured in pool")
         res = None
         last_err: Exception | None = None
         for acc in accs:
-            ctx = self.account_context(acc)
             try:
                 async with self._lock:
+                    fresh = self.get_account(acc["id"])
+                    if fresh is None or not fresh["enabled"]:
+                        continue
+                    ctx = self.account_context(fresh)
                     res = await self._search_for(
                         ctx, q, count=count, page=page, ext=ext
                     )
-                self.clear_error(acc["id"])
+                self.clear_error(fresh["id"])
                 break
             except (_AccountAuthError, SourceConfigError) as e:
                 if isinstance(e, SourceConfigError) and not self._transport.is_available():
@@ -1165,11 +1184,14 @@ class ZLibrarySource(BookSource):
             if acc is None:
                 break
             tried.add(acc["id"])
-            ctx = self.account_context(acc)
             try:
                 async with self._lock:
+                    fresh = self.get_account(acc["id"])
+                    if fresh is None or not fresh["enabled"]:
+                        continue
+                    ctx = self.account_context(fresh)
                     limits = await self._limits_for(ctx)
-                self.snapshot(acc["id"], limits)
+                self.snapshot(fresh["id"], limits)
                 if (
                     isinstance(limits.get("daily_remaining"), int)
                     and limits["daily_remaining"] <= 0
@@ -1186,17 +1208,19 @@ class ZLibrarySource(BookSource):
                         on_progress=on_progress,
                         expected_size=expected_size,
                     )
-                q = self.cached_quota(acc["id"], ttl=None)
+                q = self.cached_quota(fresh["id"], ttl=None)
                 if q and isinstance(q.get("remaining"), int) and q["remaining"] > 0:
                     q["remaining"] -= 1
                 self.record_event(
-                    acc["id"],
+                    fresh["id"],
                     "download_ok",
                     detail=(meta.get("_filename") or bid)[:200],
                 )
-                self.clear_error(acc["id"])
+                self.clear_error(fresh["id"])
                 return data, meta
             except SourceConfigError as e:
+                if not self._transport.is_available():
+                    raise
                 last_err = e
                 self.note_failure(acc["id"], str(e))
                 self.record_event(acc["id"], "download_fail", detail=str(e))

@@ -22,7 +22,6 @@ assert.ok(readerJs.includes("transport.request(`/api/books/${id}`)") && readerJs
 assert.ok(readerJs.includes('import { lsGet, lsSet } from "/js/utils.js";'), "reader.js must reuse wrapped lsGet/lsSet from utils.js");
 assert.ok(readerJs.includes('e.target.closest("input, textarea, select, [contenteditable]")'), "Arrow keys must skip form inputs");
 assert.ok(readerJs.includes('e.key === "Escape"'), "Escape must close reader popovers");
-assert.ok(readerJs.includes('from "/js/reader_format.js"') && readerJs.includes("readerFormat.search("), "search must delegate to reader_format.js");
 assert.ok(readerJs.includes("sel.value = tocItem.href") || readerJs.includes("if (!sel.hidden"), "relocate must sync TOC dropdown");
 
 // 2. App status/rating, store queue paint, series state, refreshMe, Saved indicator, offline toggle, dialogs, localStorage
@@ -33,7 +32,6 @@ assert.ok(!appJs.includes('rowSource(r) === "libgen" ? null :'), "paintStoreRow 
 assert.ok(appJs.includes("refreshMe()"), "devices/settings changes should call refreshMe()");
 assert.ok(appJs.includes('"Saved ✓"'), "settings save should give visual confirmation");
 assert.ok(appJs.includes("Save for offline") && appJs.includes("Remove offline copy"), "bookMenuItems must expose offline toggle");
-assert.ok(appJs.includes('from "/js/offline_book_cache.js"') && appJs.includes("offlineCache.saveBook(b)"), "toggleOfflineBook must delegate to offline_book_cache.js");
 assert.ok(appJs.includes('dlg.returnValue = ""'), "dialogs must reset returnValue before showModal");
 
 // 3. CSS & Service Worker

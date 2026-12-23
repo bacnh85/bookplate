@@ -27,7 +27,7 @@ os.environ["BOOKPLATE_ADMIN_PASS"] = "bootpass1"
 
 from unittest import mock
 
-from fastapi import BackgroundTasks, HTTPException  # noqa: E402
+from fastapi import BackgroundTasks  # noqa: E402
 from pydantic import ValidationError  # noqa: E402
 
 from app import main  # noqa: E402  (runs db.init on the temp dir)
@@ -99,10 +99,10 @@ class ProgressTests(unittest.TestCase):
         self.assertIsNone(by_u2[bid])  # reader progress never leaks across users
 
     def test_invisible_book_404(self):
+        from app import errors
         bid = mk_book("Secret", self.u2, "sea-404" + "0" * 32)
-        with self.assertRaises(HTTPException) as ctx:
+        with self.assertRaises(errors.NotFoundError):
             main.put_progress(bid, main.ProgressReq(cfi="", pct=10), {"id": self.u1})
-        self.assertEqual(ctx.exception.status_code, 404)
 
     def test_delete_book_cascades(self):
         bid = mk_book("Doomed", self.u1, "sha-del" + "0" * 32)

@@ -205,19 +205,22 @@ class ReadingActivityTests(unittest.TestCase):
         self.assertEqual(mins_exp, 17.25)
 
     def test_record_progress_validates_numeric_inputs_and_none_pct(self):
+        from app import errors
         for bad in (float("inf"), float("-inf"), float("nan"), True, False):
-            with self.assertRaises(ValueError):
+            with self.assertRaises(errors.ValidationError):
                 ra.record_progress(self.u1, self.b1, bad)
-        with self.assertRaises(ValueError):
+        with self.assertRaises(errors.ValidationError):
+            ra.record_progress(self.u1, self.b1, 10, cfi="x" * 513)
+        with self.assertRaises(errors.ValidationError):
             ra.record_progress(self.u1, self.b1, 10, locator_mode="bogus")
-        with self.assertRaises(ValueError):
+        with self.assertRaises(errors.ValidationError):
             ra.record_progress(self.u1, self.b1, 10, status_hint="Unknown")
-        with self.assertRaises(ValueError):
+        with self.assertRaises(errors.ValidationError):
             ra.record_progress(self.u1, self.b1, 10, session_minutes=-1)
-        with self.assertRaises(ValueError):
+        with self.assertRaises(errors.ValidationError):
             ra.record_progress(self.u1, self.b1, 10, session_minutes=float("nan"))
         for bad_sm in (True, False):
-            with self.assertRaises(ValueError):
+            with self.assertRaises(errors.ValidationError):
                 ra.record_progress(self.u1, self.b1, 10, session_minutes=bad_sm)
 
         # cfi=None is coerced to empty string (never IntegrityError)
@@ -310,22 +313,29 @@ class ReadingActivityTests(unittest.TestCase):
         self.assertIsNone(r_ready.scrobble)
 
     def test_update_book_meta_validation_autofill_clearing_and_scrobble(self):
+        from app import errors
         with self.assertRaises(ra.EmptyUpdateError):
             ra.update_book_meta(self.u1, self.b1)
         with self.assertRaises(ra.BookNotVisibleError):
             ra.update_book_meta(self.u2, self.b1, status="reading")
-        with self.assertRaises(ValueError):
+        with self.assertRaises(errors.ValidationError):
             ra.update_book_meta(self.u1, self.b1, status="paused")
-        with self.assertRaises(ValueError):
+        with self.assertRaises(errors.ValidationError):
             ra.update_book_meta(self.u1, self.b1, rating=4.3)
-        with self.assertRaises(ValueError):
+        with self.assertRaises(errors.ValidationError):
             ra.update_book_meta(self.u1, self.b1, started_at="2025/01/01")
-        with self.assertRaises(ValueError):
+        with self.assertRaises(errors.ValidationError):
+            ra.update_book_meta(self.u1, self.b1, review="r" * 8001)
+        with self.assertRaises(errors.ValidationError):
+            ra.update_book_meta(self.u1, self.b1, tags="t" * 1001)
+        with self.assertRaises(errors.ValidationError):
             ra.update_book_meta(self.u1, self.b1, reread_count=-1)
+        with self.assertRaises(errors.ValidationError):
+            ra.update_book_meta(self.u1, self.b1, reread_count=501)
         for bad_rc in (True, False, 1.5, 2.0):
-            with self.assertRaises(ValueError):
+            with self.assertRaises(errors.ValidationError):
                 ra.update_book_meta(self.u1, self.b1, reread_count=bad_rc)
-            with self.assertRaises(ValueError):
+            with self.assertRaises(errors.ValidationError):
                 ra.merge_imported_meta(self.u1, self.b1, reread_count=bad_rc)
 
         # Setting reading + half-star rating + messy tags auto-fills started_at and scrobbles
@@ -611,12 +621,17 @@ class ReadingActivityTests(unittest.TestCase):
         self.assertEqual(g1["yearly_pct"], 50)
         self.assertEqual(g1["daily_pct"], 100)
 
-        with self.assertRaises(ValueError):
+        from app import errors
+        with self.assertRaises(errors.ValidationError):
             ra.set_reading_goals(self.u1, -1, 10)
-        with self.assertRaises(ValueError):
+        with self.assertRaises(errors.ValidationError):
             ra.set_reading_goals(self.u1, 1001, 10)
-        with self.assertRaises(ValueError):
+        with self.assertRaises(errors.ValidationError):
             ra.set_reading_goals(self.u1, 10, 1441)
+        with self.assertRaises(errors.ValidationError):
+            ra.set_reading_goals(self.u1, True, 10)
+        with self.assertRaises(errors.ValidationError):
+            ra.create_read_log(self.u1, self.b1, notes="n" * 4001)
 
     def test_caller_transaction_and_shared_book_visibility(self):
         # Caller-managed transaction rolls back cleanly on exception

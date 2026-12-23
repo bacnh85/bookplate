@@ -44,6 +44,7 @@ class PersistedCover(NamedTuple):
     cover_color: str | None
     cover_mtime: int
     created_path: Path | None
+    stale_path: Path | None = None
 
 
 def _check_ext(ext: str) -> str:
@@ -87,10 +88,11 @@ def persist_cover_bytes(
 ) -> PersistedCover:
     """Atomically write cover bytes and compute edge color + monotonic mtime.
 
-    Returns a ``PersistedCover(cover_ext, cover_color, cover_mtime, created_path)``
+    Returns a ``PersistedCover(cover_ext, cover_color, cover_mtime, created_path, stale_path)``
     where ``created_path`` is set only when the destination file did not previously
-    exist (so callers can roll back newly created files on DB failure). Unlinks the
-    old cover file when ``old_ext`` differs from ``ext``.
+    exist (so callers can roll back newly created files on DB failure), and
+    ``stale_path`` points at the superseded ``old_ext`` cover file so callers can
+    unlink it **after** the DB transaction commits.
     """
     clean_ext = (ext or "jpg").lower().lstrip(".")
     cp = cover_path(sha, clean_ext)
@@ -99,9 +101,12 @@ def persist_cover_bytes(
     created_path = None if existed else cp
     color = metadata.cover_color(data, clean_ext)
     mtime = max(int(cp.stat().st_mtime), (old_mtime or 0) + 1)
-    if old_ext and old_ext != clean_ext:
-        cover_path(sha, old_ext, mkdir=False).unlink(missing_ok=True)
-    return PersistedCover(clean_ext, color, mtime, created_path)
+    stale_path = (
+        cover_path(sha, old_ext, mkdir=False)
+        if (old_ext and old_ext != clean_ext)
+        else None
+    )
+    return PersistedCover(clean_ext, color, mtime, created_path, stale_path)
 
 
 def _update_cover_columns(
@@ -518,37 +523,51 @@ async def remetadata_book(
             cur_b.get("cover_mtime"),
         )
 
-    with db.conn() as con:
-        cur_row = con.execute("SELECT locked_fields FROM books WHERE id=?", (book_id,)).fetchone()
-        if not cur_row:
-            if persisted and persisted.created_path:
-                persisted.created_path.unlink(missing_ok=True)
-            raise errors.NotFoundError("not found")
-        if not force:
-            latest_locked = set(services.parse_locked_fields(cur_row["locked_fields"]))
-            sets = {k: v for k, v in sets.items() if k not in latest_locked}
-            if "title" not in sets:
-                sets.pop("norm_title", None)
-            if "cover" in latest_locked and persisted is not None:
-                if persisted.created_path:
+    stale_cover: Path | None = None
+    try:
+        with db.conn() as con:
+            cur_row = con.execute(
+                "SELECT locked_fields, cover_ext, cover_mtime FROM books WHERE id=?",
+                (book_id,),
+            ).fetchone()
+            if not cur_row:
+                if persisted and persisted.created_path:
                     persisted.created_path.unlink(missing_ok=True)
-                persisted = None
-        if sets:
-            assignments = ", ".join(f"{k}=?" for k in sets)
-            con.execute(f"UPDATE books SET {assignments} WHERE id=?", (*sets.values(), book_id))
-        if persisted is not None:
-            _update_cover_columns(
-                con,
-                book_id,
-                persisted.cover_ext,
-                persisted.cover_color,
-                persisted.cover_mtime,
-            )
-        row = con.execute("SELECT * FROM books WHERE id=?", (book_id,)).fetchone()
-        if not row:
-            raise errors.NotFoundError("not found")
-        after = {k: row[k] for k in services.META_FIELDS}
-        changed = [k for k in services.META_FIELDS if (before[k] or None) != (after[k] or None)]
+                raise errors.NotFoundError("not found")
+            if not force:
+                latest_locked = set(services.parse_locked_fields(cur_row["locked_fields"]))
+                sets = {k: v for k, v in sets.items() if k not in latest_locked}
+                if "title" not in sets:
+                    sets.pop("norm_title", None)
+                if "cover" in latest_locked and persisted is not None:
+                    if persisted.created_path:
+                        persisted.created_path.unlink(missing_ok=True)
+                    persisted = None
+            if sets:
+                assignments = ", ".join(f"{k}=?" for k in sets)
+                con.execute(f"UPDATE books SET {assignments} WHERE id=?", (*sets.values(), book_id))
+            if persisted is not None:
+                final_mtime = max(persisted.cover_mtime, (cur_row["cover_mtime"] or 0) + 1)
+                if cur_row["cover_ext"] and cur_row["cover_ext"] != persisted.cover_ext:
+                    stale_cover = cover_path(cur_b["sha256"], cur_row["cover_ext"], mkdir=False)
+                _update_cover_columns(
+                    con,
+                    book_id,
+                    persisted.cover_ext,
+                    persisted.cover_color,
+                    final_mtime,
+                )
+            row = con.execute("SELECT * FROM books WHERE id=?", (book_id,)).fetchone()
+            if not row:
+                raise errors.NotFoundError("not found")
+            after = {k: row[k] for k in services.META_FIELDS}
+            changed = [k for k in services.META_FIELDS if (before[k] or None) != (after[k] or None)]
+    except BaseException:
+        if persisted and persisted.created_path:
+            persisted.created_path.unlink(missing_ok=True)
+        raise
+    if stale_cover is not None:
+        stale_cover.unlink(missing_ok=True)
     return {"before": before, "after": after, "changed": changed}
 
 
@@ -599,23 +618,37 @@ async def refetch_book_cover(
         b.get("cover_ext"),
         b.get("cover_mtime"),
     )
-    with db.conn() as con:
-        cur_row = con.execute("SELECT locked_fields FROM books WHERE id=?", (book_id,)).fetchone()
-        if not cur_row:
-            if persisted.created_path:
-                persisted.created_path.unlink(missing_ok=True)
-            raise errors.NotFoundError("not found")
-        if not force and "cover" in services.parse_locked_fields(cur_row["locked_fields"]):
-            if persisted.created_path:
-                persisted.created_path.unlink(missing_ok=True)
-            return {"updated": False, "locked": True}
-        _update_cover_columns(
-            con,
-            book_id,
-            persisted.cover_ext,
-            persisted.cover_color,
-            persisted.cover_mtime,
-        )
+    stale_cover: Path | None = None
+    try:
+        with db.conn() as con:
+            cur_row = con.execute(
+                "SELECT locked_fields, cover_ext, cover_mtime FROM books WHERE id=?",
+                (book_id,),
+            ).fetchone()
+            if not cur_row:
+                if persisted.created_path:
+                    persisted.created_path.unlink(missing_ok=True)
+                raise errors.NotFoundError("not found")
+            if not force and "cover" in services.parse_locked_fields(cur_row["locked_fields"]):
+                if persisted.created_path:
+                    persisted.created_path.unlink(missing_ok=True)
+                return {"updated": False, "locked": True}
+            final_mtime = max(persisted.cover_mtime, (cur_row["cover_mtime"] or 0) + 1)
+            if cur_row["cover_ext"] and cur_row["cover_ext"] != persisted.cover_ext:
+                stale_cover = cover_path(b["sha256"], cur_row["cover_ext"], mkdir=False)
+            _update_cover_columns(
+                con,
+                book_id,
+                persisted.cover_ext,
+                persisted.cover_color,
+                final_mtime,
+            )
+    except BaseException:
+        if persisted.created_path:
+            persisted.created_path.unlink(missing_ok=True)
+        raise
+    if stale_cover is not None:
+        stale_cover.unlink(missing_ok=True)
     return {"updated": True, "cover_ext": persisted.cover_ext}
 
 
@@ -644,19 +677,34 @@ async def upload_book_cover(
         b.get("cover_ext"),
         b.get("cover_mtime"),
     )
-    with db.conn() as con:
-        if not con.execute("SELECT 1 FROM books WHERE id=?", (book_id,)).fetchone():
-            if persisted.created_path:
-                persisted.created_path.unlink(missing_ok=True)
-            raise errors.NotFoundError("not found")
-        _update_cover_columns(
-            con,
-            book_id,
-            persisted.cover_ext,
-            persisted.cover_color,
-            persisted.cover_mtime,
-        )
-    return {"ok": True, "cover_ext": persisted.cover_ext, "cover_v": persisted.cover_mtime}
+    stale_cover: Path | None = None
+    try:
+        with db.conn() as con:
+            cur_row = con.execute(
+                "SELECT cover_ext, cover_mtime FROM books WHERE id=?",
+                (book_id,),
+            ).fetchone()
+            if not cur_row:
+                if persisted.created_path:
+                    persisted.created_path.unlink(missing_ok=True)
+                raise errors.NotFoundError("not found")
+            final_mtime = max(persisted.cover_mtime, (cur_row["cover_mtime"] or 0) + 1)
+            if cur_row["cover_ext"] and cur_row["cover_ext"] != persisted.cover_ext:
+                stale_cover = cover_path(b["sha256"], cur_row["cover_ext"], mkdir=False)
+            _update_cover_columns(
+                con,
+                book_id,
+                persisted.cover_ext,
+                persisted.cover_color,
+                final_mtime,
+            )
+    except BaseException:
+        if persisted.created_path:
+            persisted.created_path.unlink(missing_ok=True)
+        raise
+    if stale_cover is not None:
+        stale_cover.unlink(missing_ok=True)
+    return {"ok": True, "cover_ext": persisted.cover_ext, "cover_v": final_mtime}
 
 
 async def search_metadata_candidates(
@@ -734,29 +782,45 @@ async def apply_metadata_changes(
         updates["cover_mtime"] = persisted.cover_mtime
         cover_applied = True
 
-    with db.conn() as con:
-        cur_row = con.execute("SELECT locked_fields FROM books WHERE id=?", (book_id,)).fetchone()
-        if not cur_row:
-            if created_cover:
-                created_cover.unlink(missing_ok=True)
-            raise errors.NotFoundError("not found")
-        if lock_applied:
-            locked = services.parse_locked_fields(cur_row["locked_fields"])
-            for k in norm_fields:
-                if k in services.LOCKABLE_FIELDS and k not in locked:
-                    locked.append(k)
-            if cover_applied and "cover" not in locked:
-                locked.append("cover")
-            updates["locked_fields"] = json.dumps(locked)
-        if updates:
-            sets = ", ".join(f"{k}=?" for k in updates)
-            con.execute(f"UPDATE books SET {sets} WHERE id=?", (*updates.values(), book_id))
-        row = con.execute("SELECT * FROM books WHERE id=?", (book_id,)).fetchone()
-        if not row:
-            if created_cover:
-                created_cover.unlink(missing_ok=True)
-            raise errors.NotFoundError("not found")
-        return services.with_cover_v([dict(row)])[0]
+    stale_cover: Path | None = None
+    try:
+        with db.conn() as con:
+            cur_row = con.execute(
+                "SELECT locked_fields, cover_ext, cover_mtime FROM books WHERE id=?",
+                (book_id,),
+            ).fetchone()
+            if not cur_row:
+                if created_cover:
+                    created_cover.unlink(missing_ok=True)
+                raise errors.NotFoundError("not found")
+            if cover_applied:
+                updates["cover_mtime"] = max(
+                    updates["cover_mtime"], (cur_row["cover_mtime"] or 0) + 1
+                )
+                if cur_row["cover_ext"] and cur_row["cover_ext"] != updates["cover_ext"]:
+                    stale_cover = cover_path(b["sha256"], cur_row["cover_ext"], mkdir=False)
+            if lock_applied:
+                locked = services.parse_locked_fields(cur_row["locked_fields"])
+                for k in norm_fields:
+                    if k in services.LOCKABLE_FIELDS and k not in locked:
+                        locked.append(k)
+                if cover_applied and "cover" not in locked:
+                    locked.append("cover")
+                updates["locked_fields"] = json.dumps(locked)
+            if updates:
+                sets = ", ".join(f"{k}=?" for k in updates)
+                con.execute(f"UPDATE books SET {sets} WHERE id=?", (*updates.values(), book_id))
+            row = con.execute("SELECT * FROM books WHERE id=?", (book_id,)).fetchone()
+            if not row:
+                raise errors.NotFoundError("not found")
+            out = services.with_cover_v([dict(row)])[0]
+    except BaseException:
+        if created_cover:
+            created_cover.unlink(missing_ok=True)
+        raise
+    if stale_cover is not None:
+        stale_cover.unlink(missing_ok=True)
+    return out
 
 
 def update_book_locks(user: dict, book_id: int, locked_fields: list[str]) -> dict:

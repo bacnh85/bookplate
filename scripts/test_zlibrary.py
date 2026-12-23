@@ -182,8 +182,9 @@ class TestAccountPoolCrud(BaseZlibTest):
         self.assertTrue(self.src.enabled)
         self.assertEqual(self.src.status_summary(), "Connected · https://mirror1.test")
 
-        # Duplicate email raises ValueError (case-insensitive)
-        with self.assertRaises(ValueError):
+        # Duplicate email raises ConflictError (case-insensitive)
+        from app import errors
+        with self.assertRaises(errors.ConflictError):
             self.src.create_account("Dup", "alice@example.com", "other", "")
 
         # Public listing strips password and adds masked email + quota fields
@@ -213,10 +214,11 @@ class TestAccountPoolCrud(BaseZlibTest):
         self.assertEqual(self.src.get_account(a["id"])["email"], "a@example.com")
 
     def test_patch_account_duplicate_email_raises_value_error(self):
+        from app import errors
         self.src.create_account("A", "a@example.com", "pw", "https://one.test")
         b = self.src.create_account("B", "b@example.com", "pw", "https://one.test")
         sess = self._seed_session(b["id"], "https://one.test")
-        with self.assertRaises(ValueError) as cm:
+        with self.assertRaises(errors.ConflictError) as cm:
             run(self.src.patch_account(b["id"], email="a@example.com"))
         self.assertIn("email", str(cm.exception).lower())
         # Failed patch must not wipe existing session cache or modify email
@@ -873,8 +875,8 @@ class TestDownloadRotationAndPoolOnly(BaseZlibTest):
                 run(self.src.download(bad))
 
     def test_pool_only_mode_errors_when_empty_or_cli_missing(self):
-        # Empty pool -> SourceConfigError (NO host-session fallback)
-        with self.assertRaises(SourceConfigError):
+        # Empty pool -> search_page raises SourceUnavailable (503), download raises SourceConfigError (fail fast)
+        with self.assertRaises(SourceUnavailable):
             run(self.src.search_page("q"))
         with self.assertRaises(SourceConfigError):
             run(self.src.download("42:ab"))
@@ -887,6 +889,61 @@ class TestDownloadRotationAndPoolOnly(BaseZlibTest):
             run(self.src.search_page("q"))
         with self.assertRaises(SourceConfigError):
             run(self.src.download("42:ab"))
+
+    def test_download_short_circuits_when_cli_disappears_mid_loop(self):
+        a = self.src.create_account("A", "a@example.com", "pw", "https://m.test")
+        self.src.create_account("B", "b@example.com", "pw", "https://m.test")
+        self._seed_session(a["id"], "https://m.test")
+
+        async def on_cli_gone(account, *args, timeout=90):
+            self.transport.available = False
+            raise SourceConfigError("zlib CLI not installed")
+
+        self.transport.on_run(on_cli_gone)
+        with self.assertRaises(SourceConfigError):
+            run(self.src.download("42:ab"))
+        self.assertEqual({acc.id for acc, _ in self.transport.run_calls}, {a["id"]})
+
+    def test_lock_re_reads_account_state_after_waiting(self):
+        a = self.src.create_account("A", "a@example.com", "pw", "https://old.test")
+        self._seed_session(a["id"], "https://old.test")
+        seen_domains: list[str] = []
+
+        async def on_run(account, *args, timeout=90):
+            seen_domains.append(account.domain)
+            if args[0] == "search":
+                return 0, json.dumps({"books": [], "page": 1, "total_pages": 1}), ""
+            return 0, json.dumps({"daily_allowed": 10, "daily_remaining": 5}), ""
+
+        self.transport.on_run(on_run)
+
+        async def scenario():
+            await self.src._lock.acquire()
+            task = asyncio.create_task(self.src.search_page("q"))
+            await asyncio.sleep(0)
+            self.src.update_account(a["id"], domain="https://new.test")
+            self.src._lock.release()
+            await task
+
+            await self.src._lock.acquire()
+            task2 = asyncio.create_task(self.src.account_limits(a["id"]))
+            await asyncio.sleep(0)
+            self.src.update_account(a["id"], domain="https://newer.test")
+            self.src._lock.release()
+            await task2
+
+            await self.src._lock.acquire()
+            task3 = asyncio.create_task(self.src.download("42:ab"))
+            await asyncio.sleep(0)
+            self.src.delete_account(a["id"])
+            self.src._lock.release()
+            with self.assertRaises(SourceUnavailable):
+                await task3
+
+        run(scenario())
+        self.assertTrue(seen_domains)
+        self.assertNotIn("https://old.test", seen_domains)
+        self.assertEqual(dict.fromkeys(seen_domains).keys(), {"https://new.test", "https://newer.test"})
 
     def test_live_admin_helpers(self):
         # Empty pool -> SourceUnavailable
@@ -1078,56 +1135,37 @@ class TestCliZlibTransport(unittest.TestCase):
     def test_http_get_and_error_translation(self):
         import httpx
 
-        t = CliZlibTransport()
         seen = {}
 
-        class _Resp:
-            status_code = 200
-            text = '{"success": 1}'
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen["url"] = str(request.url)
+            seen["params"] = dict(request.url.params)
+            seen["cookie"] = request.headers.get("cookie")
+            seen["ua"] = request.headers.get("user-agent")
+            return httpx.Response(200, text='{"success": 1}')
 
-        class _Client:
-            def __init__(self, *, timeout, follow_redirects):
-                seen["timeout"] = timeout
-                seen["follow_redirects"] = follow_redirects
-
-            async def __aenter__(self):
-                return self
-
-            async def __aexit__(self, *args):
-                return False
-
-            async def get(self, url, *, params=None, cookies=None, headers=None):
-                seen["url"] = url
-                seen["params"] = params
-                seen["cookies"] = cookies
-                seen["headers"] = headers
-                return _Resp()
-
-        with mock.patch("app.sources.zlibrary.httpx.AsyncClient", _Client):
-            status, body = run(
-                t.http_get(
-                    "https://z-lib.gd/eapi/user/book/saved",
-                    params={"page": 2},
-                    cookies={"remix_userid": "1"},
-                    headers={"User-Agent": "bookplate-eapi"},
-                    timeout=15.0,
-                )
+        t = CliZlibTransport(http_transport=httpx.MockTransport(handler))
+        status, body = run(
+            t.http_get(
+                "https://z-lib.gd/eapi/user/book/saved",
+                params={"page": 2},
+                cookies={"remix_userid": "1"},
+                headers={"User-Agent": "bookplate-eapi"},
+                timeout=15.0,
             )
+        )
         self.assertEqual((status, body), (200, '{"success": 1}'))
-        self.assertEqual(seen["timeout"], 15.0)
-        self.assertFalse(seen["follow_redirects"])
-        self.assertEqual(seen["url"], "https://z-lib.gd/eapi/user/book/saved")
-        self.assertEqual(seen["params"], {"page": 2})
-        self.assertEqual(seen["cookies"], {"remix_userid": "1"})
-        self.assertEqual(seen["headers"], {"User-Agent": "bookplate-eapi"})
+        self.assertTrue(seen["url"].startswith("https://z-lib.gd/eapi/user/book/saved"))
+        self.assertEqual(seen["params"], {"page": "2"})
+        self.assertIn("remix_userid=1", seen["cookie"] or "")
+        self.assertEqual(seen["ua"], "bookplate-eapi")
 
-        class _FailClient(_Client):
-            async def get(self, url, *, params=None, cookies=None, headers=None):
-                raise httpx.ConnectError("refused")
+        def fail_handler(request: httpx.Request) -> httpx.Response:
+            raise httpx.ConnectError("refused", request=request)
 
-        with mock.patch("app.sources.zlibrary.httpx.AsyncClient", _FailClient):
-            with self.assertRaises(SourceUnavailable) as cm:
-                run(t.http_get("https://z-lib.gd/eapi/user/book/saved"))
+        t_fail = CliZlibTransport(http_transport=httpx.MockTransport(fail_handler))
+        with self.assertRaises(SourceUnavailable) as cm:
+            run(t_fail.http_get("https://z-lib.gd/eapi/user/book/saved"))
         self.assertIn("unreachable", str(cm.exception).lower())
 
 
@@ -1537,10 +1575,10 @@ class TestRoutesAndWorker(unittest.TestCase):
     def test_search_route_success_and_error_mapping(self):
         from fastapi import HTTPException
 
-        # Empty pool -> SourceConfigError -> HTTP 400
+        # Empty pool -> SourceUnavailable -> HTTP 503
         with self.assertRaises(HTTPException) as cm:
             run(self.main.zlib_search("dune", user=self.user))
-        self.assertEqual(cm.exception.status_code, 400)
+        self.assertEqual(cm.exception.status_code, 503)
 
         a = self.zsrc.create_account("A", "a@example.com", "pw", "https://m.test")
         self._seed_session(a["id"], "https://m.test")
@@ -1586,15 +1624,15 @@ class TestRoutesAndWorker(unittest.TestCase):
         self.assertNotIn("password", listed[0])
         self.assertEqual(listed[0]["email_masked"], "us…@example.com")
 
-        # Duplicate email on add -> 409
-        with self.assertRaises(HTTPException) as cm:
+        # Duplicate email on add -> ConflictError (mapped to 409 at HTTP edge)
+        from app import errors
+        with self.assertRaises(errors.ConflictError):
             run(
                 self.main.admin_zlib_account_add(
                     self.main.ZlibAccountReq(email="user@example.com", password="pw"),
                     admin=self.admin,
                 )
             )
-        self.assertEqual(cm.exception.status_code, 409)
 
         # Verify when CLI unavailable -> 503
         with self.assertRaises(HTTPException) as cm:
@@ -1628,9 +1666,9 @@ class TestRoutesAndWorker(unittest.TestCase):
         self.assertFalse((self.zsrc.account_dir(aid) / ".config").exists())
         self.assertIsNone(self.zsrc.cached_quota(aid, ttl=None))
 
-        # Duplicate email on patch -> 409
+        # Duplicate email on patch -> ConflictError (mapped to 409 at HTTP edge)
         other = self.zsrc.create_account("Other", "other@example.com", "pw", "https://new.test")
-        with self.assertRaises(HTTPException) as cm:
+        with self.assertRaises(errors.ConflictError):
             run(
                 self.main.admin_zlib_account_patch(
                     other["id"],
@@ -1638,7 +1676,6 @@ class TestRoutesAndWorker(unittest.TestCase):
                     admin=self.admin,
                 )
             )
-        self.assertEqual(cm.exception.status_code, 409)
 
         # Verify failure records last_error & returns 503
         self._seed_session(aid, "https://new.test")

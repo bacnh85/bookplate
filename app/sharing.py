@@ -8,7 +8,7 @@ import secrets
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from . import db, services
+from . import collections, db, services
 from .errors import ForbiddenError, GoneError, NotFoundError, ValidationError
 from .storage import book_path
 
@@ -29,14 +29,6 @@ def _book_share_owner_or_admin(con, user: dict, book_id: int, action: str) -> bo
     if not is_owner:
         raise ForbiddenError(f"only an owner or admin can {action}")
     return False
-
-
-def _own_collection(con, collection_id: int, user_id: int) -> None:
-    if not con.execute(
-        "SELECT 1 FROM collections WHERE id=? AND user_id=?",
-        (collection_id, user_id),
-    ).fetchone():
-        raise NotFoundError("not found")
 
 
 # ---------- Direct Book Shares ----------
@@ -108,7 +100,7 @@ def revoke_book_share(user: dict, book_id: int, target_user_id: int) -> dict:
 
 def list_collection_shares(user_id: int, collection_id: int) -> list[dict]:
     with db.conn() as con:
-        _own_collection(con, collection_id, user_id)
+        collections.own_collection(con, collection_id, user_id)
         rows = con.execute(
             """SELECT cs.to_user AS user_id, u.username, cs.can_edit, cs.created_at
                FROM collection_shares cs
@@ -131,7 +123,7 @@ def list_collection_shares(user_id: int, collection_id: int) -> list[dict]:
 def share_collection(user_id: int, collection_id: int, username: str, *, can_edit: bool = False) -> dict:
     uname = username.strip().lower()
     with db.conn() as con:
-        _own_collection(con, collection_id, user_id)
+        collections.own_collection(con, collection_id, user_id)
         target = con.execute(
             "SELECT id, username, status FROM users WHERE username=?",
             (uname,),
@@ -164,7 +156,7 @@ def share_collection(user_id: int, collection_id: int, username: str, *, can_edi
 def revoke_collection_share(user_id: int, collection_id: int, target_user_id: int) -> dict:
     unlink_targets: list[Path] = []
     with db.conn() as con:
-        _own_collection(con, collection_id, user_id)
+        collections.own_collection(con, collection_id, user_id)
         cand_ids = [
             r["book_id"]
             for r in con.execute(
@@ -294,7 +286,7 @@ def create_public_link(
             ).fetchone():
                 raise NotFoundError("not found")
         else:
-            _own_collection(con, target_id, user_id)
+            collections.own_collection(con, target_id, user_id)
 
         token = "sh_" + secrets.token_urlsafe(24)
         token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
@@ -370,7 +362,7 @@ def resolve_public_link(con, token: str) -> dict:
         if not con.execute("SELECT 1 FROM books WHERE id=?", (link["target_id"],)).fetchone():
             raise NotFoundError("not found")
     elif link["target_type"] == "collection":
-        _own_collection(con, link["target_id"], link["user_id"])
+        collections.own_collection(con, link["target_id"], link["user_id"])
     else:
         raise NotFoundError("not found")
     return link

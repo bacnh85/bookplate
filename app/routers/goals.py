@@ -1,5 +1,5 @@
 """Per-user reading goals (yearly book target + daily minutes target)."""
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter
 from pydantic import BaseModel, Field
 
 from .. import reading_activity
@@ -20,7 +20,4 @@ def get_goals(user=UserDep):
 
 @router.put("/goals")
 def put_goals(req: GoalsReq, user=UserDep):
-    try:
-        return reading_activity.set_reading_goals(user["id"], req.yearly_books, req.daily_minutes)
-    except ValueError as exc:
-        raise HTTPException(400, str(exc)) from exc
+    return reading_activity.set_reading_goals(user["id"], req.yearly_books, req.daily_minutes)

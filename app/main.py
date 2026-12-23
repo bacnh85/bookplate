@@ -560,18 +560,13 @@ def put_progress(
 ):
     """Reading position sync from the reader. Per-user; upsert. A forward jump
     also logs a reading session — delegated to reading_activity."""
-    try:
-        result = reading_activity.record_progress(
-            user["id"],
-            book_id,
-            req.pct,
-            cfi=req.cfi,
-            locator_mode="replace",
-        )
-    except reading_activity.BookNotVisibleError as exc:
-        raise HTTPException(404, "not found") from exc
-    except ValueError as exc:
-        raise HTTPException(400, str(exc)) from exc
+    result = reading_activity.record_progress(
+        user["id"],
+        book_id,
+        req.pct,
+        cfi=req.cfi,
+        locator_mode="replace",
+    )
     journal_router.schedule_scrobble(background_tasks, result.scrobble)
     return {"ok": True, "updated_at": result.updated_at}
 
@@ -695,26 +690,16 @@ def put_book_meta(
     explicitly passed so clients can clear fields independently."""
     allowed = set(reading_activity.META_FIELDS)
     fields = req.model_fields_set & allowed
-    if not fields:
-        raise HTTPException(400, "nothing to update")
     kwargs = {f: getattr(req, f) for f in fields}
-    try:
-        res = reading_activity.update_book_meta(user["id"], book_id, **kwargs)
-    except reading_activity.BookNotVisibleError as exc:
-        raise HTTPException(404, "not found") from exc
-    except reading_activity.EmptyUpdateError as exc:
-        raise HTTPException(400, "nothing to update") from exc
-    except ValueError as exc:
-        raise HTTPException(400, str(exc)) from exc
+    res = reading_activity.update_book_meta(user["id"], book_id, **kwargs)
     journal_router.schedule_scrobble(background_tasks, res.scrobble)
     if req.model_fields_set <= {"status", "rating"}:
         return {"status": res.meta["status"], "rating": res.meta["rating"]}
     return res.meta
 
 
-@app.post("/api/books")
-async def upload(file: UploadFile = File(...), user=UserDep):
-    ext = ingestion.validate_extension(file.filename or "")
+@asynccontextmanager
+async def _stage_upload(file: UploadFile, ext: str):
     fd, name = tempfile.mkstemp(dir=ingestion.tmp_dir(), suffix=f".{ext}")
     os.close(fd)  # mkstemp leaks an fd if the int is discarded
     tmp = Path(name)
@@ -729,11 +714,18 @@ async def upload(file: UploadFile = File(...), user=UserDep):
                         f"file exceeds maximum upload size ({MAX_UPLOAD_BYTES // (1024 * 1024)} MB)",
                     )
                 f.write(chunk)
+        yield tmp
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+@app.post("/api/books")
+async def upload(file: UploadFile = File(...), user=UserDep):
+    ext = ingestion.validate_extension(file.filename or "")
+    async with _stage_upload(file, ext) as tmp:
         book, dup = await ingestion.ingest_path(tmp, file.filename or "", "upload", user["id"])
         similar = [] if dup else ingestion.find_similar_books(user["id"], book["id"], book["title"])
         return {"book": book, "duplicate": dup, "similar": similar}
-    finally:
-        tmp.unlink(missing_ok=True)
 
 
 @app.post("/api/books/{book_id}/replace")
@@ -742,25 +734,10 @@ async def replace_book(book_id: int, file: UploadFile = File(...), user=UserDep)
     collections, journal metadata, and reading logs, and moving the old copy to Trash."""
     ingestion.ensure_owned_book(user["id"], book_id)
     ext = ingestion.validate_extension(file.filename or "")
-    fd, name = tempfile.mkstemp(dir=ingestion.tmp_dir(), suffix=f".{ext}")
-    os.close(fd)
-    tmp = Path(name)
-    try:
-        total = 0
-        with open(tmp, "wb") as f:
-            while chunk := await file.read(1 << 20):
-                total += len(chunk)
-                if total > MAX_UPLOAD_BYTES:
-                    raise HTTPException(
-                        413,
-                        f"file exceeds maximum upload size ({MAX_UPLOAD_BYTES // (1024 * 1024)} MB)",
-                    )
-                f.write(chunk)
+    async with _stage_upload(file, ext) as tmp:
         return await ingestion.replace_book_from_path(
             user["id"], book_id, tmp, file.filename or "", source="upload"
         )
-    finally:
-        tmp.unlink(missing_ok=True)
 
 
 @app.get("/api/books/{book_id}/file")
@@ -935,8 +912,6 @@ def bulk_books(
                     )
                 except reading_activity.BookNotVisibleError:
                     continue
-                except ValueError as exc:
-                    raise HTTPException(400, str(exc)) from exc
                 affected += 1
                 if res.scrobble is not None:
                     scrobbles.append(res.scrobble)
@@ -1149,17 +1124,24 @@ def list_sources(user=UserDep):
     return {"sources": registry.describe(), "default": registry.default_id()}
 
 
-@app.get("/api/sources/search")
-async def sources_search_all(q: str, page: int = 1, ext: str = "", lang: str = "", user=UserDep):
-    eff_ext = download_queue.check_queue_ext(ext)
+async def _search_source_response(user_id: int, coro):
     try:
-        j = await registry.search_all(q, count=25, page=page, ext=eff_ext, lang=lang.strip())
+        j = await coro
     except SourceConfigError as e:
         raise HTTPException(400, str(e))
     except SourceUnavailable as e:
         raise HTTPException(503, str(e))
-    j["results"] = _mark_shelf_rows(user["id"], j["results"])
+    j["results"] = _mark_shelf_rows(user_id, j["results"])
     return j
+
+
+@app.get("/api/sources/search")
+async def sources_search_all(q: str, page: int = 1, ext: str = "", lang: str = "", user=UserDep):
+    eff_ext = download_queue.check_queue_ext(ext)
+    return await _search_source_response(
+        user["id"],
+        registry.search_all(q, count=25, page=page, ext=eff_ext, lang=lang.strip()),
+    )
 
 
 @app.get("/api/sources/queue")
@@ -1205,28 +1187,20 @@ async def source_search(source_id: str, q: str, page: int = 1, ext: str = "", la
         raise HTTPException(404, f"unknown source '{source_id}'")
     eff_ext = download_queue.check_queue_ext(ext)
     count = 50 if adapter.id == "libgen" else 20
-    try:
-        j = await adapter.search_page(q, count=count, page=page, ext=eff_ext, lang=lang.strip())
-    except SourceConfigError as e:
-        raise HTTPException(400, str(e))
-    except SourceUnavailable as e:
-        raise HTTPException(503, str(e))
-    j["results"] = _mark_shelf_rows(user["id"], j["results"])
-    return j
+    return await _search_source_response(
+        user["id"],
+        adapter.search_page(q, count=count, page=page, ext=eff_ext, lang=lang.strip()),
+    )
 
 
 @app.get("/api/zlib/search")
 async def zlib_search(q: str, page: int = 1, ext: str = "", lang: str = "", user=UserDep):
-    try:
-        j = await zlib_source.search_page(
+    return await _search_source_response(
+        user["id"],
+        zlib_source.search_page(
             q, count=20, page=page, ext=download_queue.check_queue_ext(ext), lang=lang.strip()
-        )
-    except SourceConfigError as e:
-        raise HTTPException(400, str(e))
-    except SourceUnavailable as e:
-        raise HTTPException(503, str(e))
-    j["results"] = _mark_shelf_rows(user["id"], j["results"])
-    return j
+        ),
+    )
 
 
 @app.get("/api/zlib/limits")
@@ -1253,8 +1227,7 @@ class ZlibQueueReq(BaseModel):
 QueueReq = ZlibQueueReq
 
 
-@app.post("/api/sources/{source_id}/queue")
-def source_enqueue(source_id: str, req: ZlibQueueReq, user=UserDep):
+def _enqueue_source_job(source_id: str, req: ZlibQueueReq, user: dict):
     return download_queue.enqueue_for_source(
         user["id"],
         source_id,
@@ -1272,23 +1245,14 @@ def source_enqueue(source_id: str, req: ZlibQueueReq, user=UserDep):
     )
 
 
+@app.post("/api/sources/{source_id}/queue")
+def source_enqueue(source_id: str, req: ZlibQueueReq, user=UserDep):
+    return _enqueue_source_job(source_id, req, user)
+
+
 @app.post("/api/zlib/queue")
 def zlib_enqueue(req: ZlibQueueReq, user=UserDep):
-    return download_queue.enqueue_for_source(
-        user["id"],
-        "zlibrary",
-        book_id=req.id,
-        name=req.name,
-        authors=req.authors,
-        cover=req.cover,
-        extension=req.extension,
-        size=req.size,
-        isbn=req.isbn,
-        year=req.year,
-        language=req.language,
-        publisher=req.publisher,
-        description=req.description,
-    )
+    return _enqueue_source_job("zlibrary", req, user)
 
 
 @app.get("/api/zlib/queue")
@@ -1784,11 +1748,8 @@ async def admin_zlib_account_add(req: ZlibAccountReq, admin=AdminDep):
     email = req.email.strip().lower()
     if not email or not req.password:
         raise HTTPException(400, "email and password required")
-    try:
-        a = zlib_source.create_account(req.label.strip(), email, req.password,
-                                       req.domain.strip())
-    except ValueError as e:
-        raise HTTPException(409, str(e))
+    a = zlib_source.create_account(req.label.strip(), email, req.password,
+                                   req.domain.strip())
     # one-time login right away: a bad password/domain is reported at creation,
     # not by the download worker at 3am
     if zlib_source.cli_available:
@@ -1806,10 +1767,7 @@ async def admin_zlib_account_patch(account_id: int, req: ZlibAccountPatch,
     if not zlib_source.get_account(account_id):
         _raise404()
     fields = {k: v for k, v in req.model_dump().items() if v is not None}
-    try:
-        await zlib_source.patch_account(account_id, **fields)
-    except ValueError as e:
-        raise HTTPException(409, str(e))
+    await zlib_source.patch_account(account_id, **fields)
     return {"ok": True}
 
 

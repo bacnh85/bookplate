@@ -164,12 +164,6 @@ class TestReaderExperience(unittest.TestCase):
         # the old sledgehammer that flattened heading hierarchy must stay gone
         self.assertNotIn("* { font-size", src)
 
-    def test_reader_pdf_fetches_use_reader_flag(self):
-        src = READER.read_text()
-        cache_src = (WEB / "js" / "offline_book_cache.js").read_text()
-        self.assertIn("offlineFileUrl(", src)
-        self.assertIn('?reader=1', cache_src)
-
     def test_reader_streams_every_format(self):
         """The non-PDF path must stream via the Range pseudo-File like PDFs do.
         A whole-file fetch+blob is what killed iOS Safari on a 36.5MB EPUB

@@ -24,7 +24,7 @@ os.environ["BOOKPLATE_ADMIN_PASS"] = "bootpass1"
 
 from unittest import mock
 
-from fastapi import BackgroundTasks, HTTPException  # noqa: E402
+from fastapi import BackgroundTasks  # noqa: E402
 from pydantic import ValidationError  # noqa: E402
 
 from app import main  # noqa: E402
@@ -75,14 +75,14 @@ class MetaTests(unittest.TestCase):
         self.assertEqual(out, {"status": "reading", "rating": 4})  # status kept
         out = main.put_book_meta(self.b1, main.BookMetaReq(status="read"), {"id": self.u1})
         self.assertEqual(out, {"status": "read", "rating": 4})  # rating kept
-        with self.assertRaises(HTTPException) as cm:  # both null = nothing to do
+        from app import errors
+        with self.assertRaises(errors.ValidationError):  # both null = nothing to do
             main.put_book_meta(self.b1, main.BookMetaReq(), {"id": self.u1})
-        self.assertEqual(cm.exception.status_code, 400)
 
     def test_visibility_404(self):
-        with self.assertRaises(HTTPException) as cm:
+        from app import errors
+        with self.assertRaises(errors.NotFoundError):
             main.put_book_meta(self.b1, main.BookMetaReq(status="want"), {"id": self.u2})
-        self.assertEqual(cm.exception.status_code, 404)
 
     def test_per_user_isolation(self):
         with db.conn() as con:

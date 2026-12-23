@@ -77,19 +77,14 @@ def ko_put_progress(
         ).fetchone()
         if book:
             pct = round(req.percentage * 100)
-            try:
-                result = reading_activity.record_progress(
-                    user["id"],
-                    book["id"],
-                    pct,
-                    cfi="",
-                    locator_mode="keep_existing",
-                    con=con,
-                )
-            except reading_activity.BookNotVisibleError as exc:
-                raise HTTPException(404, "not found") from exc
-            except ValueError as exc:
-                raise HTTPException(400, str(exc)) from exc
+            result = reading_activity.record_progress(
+                user["id"],
+                book["id"],
+                pct,
+                cfi="",
+                locator_mode="keep_existing",
+                con=con,
+            )
             scrobble = result.scrobble
     journal_router.schedule_scrobble(background_tasks, scrobble)
     return {"document": req.document, "timestamp": ts}

@@ -2,12 +2,12 @@
 
 Non-obvious cross-cutting couplings across HTTP routes, MCP tools, domain modules, and offline tests.
 
-## MCP invokes FastAPI handlers directly (remaining out-of-scope tools)
+## MCP calls domain modules directly (zero lazy route imports)
 
-`app/mcp_server.py` still calls a few out-of-scope route functions directly in-process (for example `put_book_meta`, `put_progress`, `get_reading_goals`, `set_reading_goals`, `list_read_logs`) without FastAPI dependency injection.
+All tools in `app/mcp_server.py` call transport-agnostic domain modules (`library`, `collections`, `sharing`, `ingestion`, `download_queue`, `kindle`, `notebook`, `reading_activity`, `services`) directly without lazy imports or FastAPI route invocation.
 
-- Default `background_tasks: BackgroundTasks = None` on handlers that MCP calls directly so they remain callable without a FastAPI request context.
-- Preserve existing response dict shapes asserted by `scripts/test_mcp.py` (for example `put_progress` returns `{"ok": True, "updated_at": ...}`; `put_book_meta` returns only `{"status", "rating"}` when only those fields are set).
+- Preserve existing response dict shapes asserted by `scripts/test_mcp.py` (for example `update_reading_progress` returns `{"ok": True, "updated_at": ...}`; `update_book_journal` returns only `{"status", "rating"}` when only those fields are set).
+- Enforced mechanically by `scripts/test_architecture.py` (zero `_lazy`/`_lazy_mod` definitions or calls in `app/mcp_server.py`).
 
 ## Pure domain import boundaries
 

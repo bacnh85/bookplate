@@ -106,6 +106,7 @@ def _render_password_page(token: str, label: str = "", error: str = "") -> str:
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{title_txt} — Bookplate</title>
+<link rel="icon" type="image/png" href="/icons/icon-192.png">
 <style>{_PAGE_CSS}</style>
 </head>
 <body>
@@ -190,6 +191,7 @@ def _render_share_page(token: str, link: dict, target_title: str, books: list[di
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{page_title} — Bookplate</title>
+<link rel="icon" type="image/png" href="/icons/icon-192.png">
 <style>{_PAGE_CSS}</style>
 </head>
 <body>

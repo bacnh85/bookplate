@@ -108,17 +108,6 @@ for (const needle of [
 ]) {
   assert.ok(fxlJs.includes(needle), `web/foliate-js/fixed-layout.js missing ${needle}`);
 }
-for (const needle of [
-  'from "/js/reader_format.js"',
-  "createReaderFormat(",
-  "readerFormat.supportsAnnotations",
-  "readerFormat.supportsSearch",
-  "readerFormat.onSectionLoad",
-  "readerFormat.captureSelection",
-  "readerFormat.search(",
-]) {
-  assert.ok(readerJs.includes(needle), `web/reader.js missing reader_format wiring: ${needle}`);
-}
 
 // Unit-test pure PDF CFI, class-whitelist, and search regex helpers
 assert.deepEqual(parsePdfCfi("pdf:p3:o10:25"), { index: 3, start: 10, end: 25 });

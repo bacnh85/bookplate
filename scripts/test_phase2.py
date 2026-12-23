@@ -23,7 +23,6 @@ os.environ["BOOKPLATE_ADMIN_PASS"] = "bootpass1"
 from app import ingestion, main, metadata, storage  # noqa: E402
 from app.sources.zlibrary import AccountContext, CliZlibTransport, ZLibrarySource  # noqa: E402
 from app.auth import hash_password  # noqa: E402
-from fastapi import HTTPException  # noqa: E402
 
 
 def mk_user(username: str) -> dict:
@@ -365,12 +364,12 @@ class Phase2Tests(unittest.TestCase):
             proc.kill.assert_called_once()
             proc.wait.assert_awaited_once()
 
-            # Duplicate email patch returns 409 instead of 500
+            # Duplicate email patch raises ConflictError (mapped to 409 at HTTP edge)
+            from app import errors
             acc2 = main.zlib_source.create_account("Pool2", "pool2@example.com", "pw", "https://good.example")
-            with self.assertRaises(HTTPException) as cm:
+            with self.assertRaises(errors.ConflictError):
                 asyncio.run(main.admin_zlib_account_patch(
                     acc2["id"], main.ZlibAccountPatch(email="pool1@example.com"), admin={"role": "admin"}))
-            self.assertEqual(cm.exception.status_code, 409)
         finally:
             main.zlib_source.set_transport(prev_transport)
 

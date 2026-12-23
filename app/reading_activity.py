@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Iterator
 
-from . import db
+from . import db, errors
 
 VALID_STATUSES = ("want", "reading", "read", "dnf")
 VALID_LOCATOR_MODES = ("replace", "preserve_epub_cfi", "keep_existing")
@@ -32,19 +32,19 @@ META_FIELDS = (
 IDLE_SESSION_CAP_MINUTES = 30.0
 
 
-class ReadingActivityError(Exception):
+class ReadingActivityError(errors.DomainError):
     """Base domain error for Reading Activity operations."""
 
 
-class BookNotVisibleError(ReadingActivityError):
+class BookNotVisibleError(ReadingActivityError, errors.NotFoundError):
     """Raised when the target book does not exist or is not visible to the user."""
 
 
-class EmptyUpdateError(ReadingActivityError):
+class EmptyUpdateError(ReadingActivityError, errors.ValidationError):
     """Raised when a metadata update provides no fields to change."""
 
 
-class ReadLogNotFoundError(ReadingActivityError):
+class ReadLogNotFoundError(ReadingActivityError, errors.NotFoundError):
     """Raised when a reading log entry does not exist for the user and book."""
 
 
@@ -222,9 +222,9 @@ def _upsert_meta_row(
 
 def _validate_reread_count(val: Any) -> int:
     if isinstance(val, bool) or not isinstance(val, int):
-        raise ValueError("reread_count must be a non-negative integer")
-    if val < 0:
-        raise ValueError("reread_count must be non-negative")
+        raise errors.ValidationError("reread_count must be a non-negative integer")
+    if val < 0 or val > 500:
+        raise errors.ValidationError("reread_count must be between 0 and 500")
     return val
 
 
@@ -263,13 +263,13 @@ def _resolve_pct(
             return 100
         return existing_pct if existing_pct is not None else 0
     if isinstance(pct, bool):
-        raise ValueError("invalid pct")
+        raise errors.ValidationError("invalid pct")
     try:
         pct_val = float(pct)
     except (TypeError, ValueError, OverflowError) as exc:
-        raise ValueError("invalid pct") from exc
+        raise errors.ValidationError("invalid pct") from exc
     if not math.isfinite(pct_val):
-        raise ValueError("pct must be finite")
+        raise errors.ValidationError("pct must be finite")
     return max(0, min(100, round(pct_val)))
 
 
@@ -336,19 +336,21 @@ def record_progress(
     con: sqlite3.Connection | None = None,
 ) -> ProgressResult:
     """Record Reading Progress, optional Reading Session, and status transitions."""
+    if cfi is not None and len(str(cfi)) > 512:
+        raise errors.ValidationError("cfi must be at most 512 characters")
     if locator_mode not in VALID_LOCATOR_MODES:
-        raise ValueError(f"invalid locator_mode: {locator_mode!r}")
+        raise errors.ValidationError(f"invalid locator_mode: {locator_mode!r}")
     if status_hint is not None and status_hint not in VALID_STATUS_HINTS:
-        raise ValueError(f"invalid status_hint: {status_hint!r}")
+        raise errors.ValidationError(f"invalid status_hint: {status_hint!r}")
     if session_minutes is not None:
         if isinstance(session_minutes, bool):
-            raise ValueError("invalid session_minutes")
+            raise errors.ValidationError("invalid session_minutes")
         try:
             sm = float(session_minutes)
         except (TypeError, ValueError, OverflowError) as exc:
-            raise ValueError("invalid session_minutes") from exc
+            raise errors.ValidationError("invalid session_minutes") from exc
         if not math.isfinite(sm) or sm < 0:
-            raise ValueError("session_minutes must be finite and non-negative")
+            raise errors.ValidationError("session_minutes must be finite and non-negative")
     with _use_conn(con) as active_con:
         if not book_visible(active_con, user_id, book_id):
             raise BookNotVisibleError(f"book {book_id} not visible to user {user_id}")
@@ -451,29 +453,42 @@ def update_book_meta(
     provided: set[str] = set()
     if status is not UNSET:
         if status is not None and status not in VALID_STATUSES:
-            raise ValueError(f"invalid status: {status!r}")
+            raise errors.ValidationError(f"invalid status: {status!r}")
         provided.add("status")
     if rating is not UNSET:
-        validated_rating = validate_half_star(rating)
+        try:
+            validated_rating = validate_half_star(rating)
+        except ValueError as exc:
+            raise errors.ValidationError(str(exc)) from exc
         provided.add("rating")
     else:
         validated_rating = None
     if started_at is not UNSET:
-        validated_started = validate_iso_date(started_at)
+        try:
+            validated_started = validate_iso_date(started_at)
+        except ValueError as exc:
+            raise errors.ValidationError(str(exc)) from exc
         provided.add("started_at")
     else:
         validated_started = None
     if finished_at is not UNSET:
-        validated_finished = validate_iso_date(finished_at)
+        try:
+            validated_finished = validate_iso_date(finished_at)
+        except ValueError as exc:
+            raise errors.ValidationError(str(exc)) from exc
         provided.add("finished_at")
     else:
         validated_finished = None
     if review is not UNSET:
         cleaned_review = "" if review is None else str(review)
+        if len(cleaned_review) > 8000:
+            raise errors.ValidationError("review must be at most 8000 characters")
         provided.add("review")
     else:
         cleaned_review = ""
     if tags is not UNSET:
+        if tags is not None and len(str(tags)) > 1000:
+            raise errors.ValidationError("tags must be at most 1000 characters")
         cleaned_tags = normalize_tags(tags)
         provided.add("tags")
     else:
@@ -601,12 +616,15 @@ def merge_imported_meta(
     is not bumped. Returns ``True`` when a row was inserted or modified.
     """
     if status is not None and status not in VALID_STATUSES:
-        raise ValueError(f"invalid status: {status!r}")
-    norm_in_rating = (
-        None if rating is None else normalize_rating(validate_half_star(float(rating)))
-    )
-    val_started = validate_iso_date(started_at)
-    val_finished = validate_iso_date(finished_at)
+        raise errors.ValidationError(f"invalid status: {status!r}")
+    try:
+        norm_in_rating = (
+            None if rating is None else normalize_rating(validate_half_star(float(rating)))
+        )
+        val_started = validate_iso_date(started_at)
+        val_finished = validate_iso_date(finished_at)
+    except ValueError as exc:
+        raise errors.ValidationError(str(exc)) from exc
     cleaned_reread = _validate_reread_count(reread_count)
 
     with _use_conn(con) as active_con:
@@ -691,11 +709,16 @@ def create_read_log(
     con: sqlite3.Connection | None = None,
 ) -> dict[str, Any]:
     """Insert a read-log entry and update user_book_meta.reread_count invariants."""
-    val_started = validate_iso_date(started_at)
-    val_finished = validate_iso_date(finished_at)
-    val_rating = validate_half_star(rating)
+    try:
+        val_started = validate_iso_date(started_at)
+        val_finished = validate_iso_date(finished_at)
+        val_rating = validate_half_star(rating)
+    except ValueError as exc:
+        raise errors.ValidationError(str(exc)) from exc
     norm_rating = normalize_rating(val_rating)
     cleaned_notes = (notes or "").strip()
+    if len(cleaned_notes) > 4000:
+        raise errors.ValidationError("notes must be at most 4000 characters")
 
     with _use_conn(con) as active_con:
         if not book_visible(active_con, user_id, book_id):
@@ -891,10 +914,14 @@ def set_reading_goals(
     con: sqlite3.Connection | None = None,
 ) -> dict[str, Any]:
     """Persist per-user yearly book and daily minute targets and return computed goals."""
+    if isinstance(yearly_books, bool) or not isinstance(yearly_books, int):
+        raise errors.ValidationError("yearly_books must be an integer")
+    if isinstance(daily_minutes, bool) or not isinstance(daily_minutes, int):
+        raise errors.ValidationError("daily_minutes must be an integer")
     if not (0 <= yearly_books <= 1000):
-        raise ValueError("yearly_books must be between 0 and 1000")
+        raise errors.ValidationError("yearly_books must be between 0 and 1000")
     if not (0 <= daily_minutes <= 1440):
-        raise ValueError("daily_minutes must be between 0 and 1440")
+        raise errors.ValidationError("daily_minutes must be between 0 and 1440")
     with _use_conn(con) as active_con:
         active_con.execute(
             """INSERT INTO reading_goals(user_id, yearly_books, daily_minutes, updated_at)

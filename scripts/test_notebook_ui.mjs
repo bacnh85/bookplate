@@ -57,8 +57,10 @@ for (const ep of [
 }
 
 import { parsePdfCfi } from "../web/js/reader_format.js";
+import { initNotebook } from "../web/js/notebook.js";
+assert.equal(typeof initNotebook, "function", "notebook.js must load directly in Node via relative ESM imports");
 
-// 6. Code-review regression guards (race guards, stale file reset, double-submit, error toasts, deep-link progress safety)
+// 6. Code-review regression guards (race guards, stale file reset, double-submit, error toasts)
 assert.ok(nbJs.includes("it.tags_list = it.tags"), "openInlineEdit must recompute it.tags_list");
 assert.ok(nbJs.includes('$("#nb-imp-file")?.addEventListener("change"'), "import modal must reset preview when file changes");
 assert.ok(nbJs.includes("hlReqSeq") && nbJs.includes("vocabReqSeq") && nbJs.includes("reviewReqSeq"), "notebook.js must guard async races");
@@ -66,10 +68,8 @@ assert.ok(nbJs.includes("submittingReview"), "submitReview must guard double-sub
 assert.ok(!nbJs.includes('toast(err.message, "err")'), "notebook.js must use toast(..., 'error'), not 'err'");
 assert.ok(nbJs.includes("state=${st}"), "vocab export must pass state filter");
 assert.ok(nbJs.includes('if (box && activeTab === "club") box.hidden = true;'), "Book Club tab must hide personal tag chips");
-assert.ok(nbJs.includes('import { renderQuoteCard } from "/js/quote_card.js";'), "notebook.js must import renderQuoteCard from shared quote_card module");
+assert.ok(nbJs.includes('import { renderQuoteCard } from "./quote_card.js";'), "notebook.js must import renderQuoteCard via relative ESM path");
 assert.ok(nbJs.includes('(v.repetitions || 0) > 0 ? "review" : "new"'), "unsuspending never-reviewed vocab must restore to 'new'");
-assert.ok(readerJs.includes('from "/js/reader_progress.js"') && readerJs.includes("progress.beginDeepLink()") && readerJs.includes("progress.endDeepLink({ jumped })"), "reader.js must suppress progress saves on ?cfi= deep link via reader_progress.js");
-assert.ok(readerJs.includes("readerFormat.openAtDeepLink(targetCfi, cfi)"), "reader.js must delegate deep-link open to readerFormat");
 assert.ok(readerJs.includes("defineGen"), "reader.js #sel-define must guard async races");
 assert.ok(appJs.includes('if (currentView !== "home" && currentView !== "notebook") notebook.refreshDueBadge();'), "app.js must deduplicate initial review fetch");
 

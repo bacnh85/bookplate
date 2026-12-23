@@ -712,20 +712,15 @@ async def kobo_put_reading_state(
                     raise ValueError("non-finite ProgressPercent")
             except (TypeError, ValueError, OverflowError) as exc:
                 raise HTTPException(400, "invalid ProgressPercent") from exc
-        try:
-            result = reading_activity.record_progress(
-                user_id,
-                bid,
-                pct_val,
-                cfi=loc_val,
-                locator_mode="preserve_epub_cfi",
-                status_hint=status_hint,
-                con=con,
-            )
-        except reading_activity.BookNotVisibleError as exc:
-            raise HTTPException(404, "not found") from exc
-        except ValueError as exc:
-            raise HTTPException(400, str(exc)) from exc
+        result = reading_activity.record_progress(
+            user_id,
+            bid,
+            pct_val,
+            cfi=loc_val,
+            locator_mode="preserve_epub_cfi",
+            status_hint=status_hint,
+            con=con,
+        )
 
     journal_router.schedule_scrobble(background_tasks, result.scrobble)
 

@@ -21,18 +21,7 @@ ALLOWED_ROUTER_IMPORTS: set[tuple[str, str, str]] = {
     ("koreader", "journal", "journal"),
 }
 
-# Functions in app/mcp_server.py still pending separate out-of-scope spec:
-# Reading Activity.
-ALLOWED_MCP_LAZY_FUNCS = {
-    "update_book_journal",
-    "get_reading_stats",
-    "update_reading_progress",
-    "get_reading_goals",
-    "set_reading_goals",
-    "list_read_logs",
-    "add_read_log",
-    "delete_read_log",
-}
+ALLOWED_MCP_LAZY_FUNCS: set[str] = set()
 
 ALLOWED_API_TOKEN_FILES = {"app/auth.py", "app/db.py"}
 ALLOWED_API_TOKEN_MAIN_FUNCS = {"token_create", "token_list", "token_delete"}
@@ -272,7 +261,10 @@ class TestDomainImportBoundaries(unittest.TestCase):
         for node in tree.body:
             if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 continue
-            if node.name in {"_lazy", "_lazy_mod"} or node.name in ALLOWED_MCP_LAZY_FUNCS:
+            if node.name in {"_lazy", "_lazy_mod"}:
+                violations.append(f"app/mcp_server.py defines forbidden lazy helper {node.name}")
+                continue
+            if node.name in ALLOWED_MCP_LAZY_FUNCS:
                 continue
             for sub in ast.walk(node):
                 if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name) and sub.func.id in {"_lazy", "_lazy_mod"}:

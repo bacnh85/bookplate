@@ -11,7 +11,6 @@ import asyncio
 import base64
 import binascii
 import hashlib
-import inspect
 import math
 import os
 from contextlib import contextmanager
@@ -23,7 +22,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 from starlette.datastructures import Headers
 from starlette.responses import JSONResponse
 
-from . import auth, collections, db, download_queue, ingestion, kindle, library, notebook, services, sharing, webfetch
+from . import auth, collections, db, download_queue, errors, ingestion, kindle, library, notebook, reading_activity, services, sharing, webfetch
 
 # Injectable SMTP sender hook for MCP tests (passed to kindle.send_book_to_device).
 _KINDLE_SENDER_VAR: ContextVar = ContextVar("bookplate_mcp_kindle_sender", default=None)
@@ -78,24 +77,6 @@ def _tool_user(ctx: Context) -> dict:
         if row:
             return dict(row)
     raise PermissionError("no authenticated user for this MCP request")
-
-
-async def _call(fn, *a, **kw):
-    """Route functions are a sync/async mix — await only when awaitable."""
-    out = fn(*a, **kw)
-    return await out if inspect.isawaitable(out) else out
-
-
-def _lazy(name):
-    """Import app.main at call time — main.py imports this module at startup."""
-    import importlib
-    return getattr(importlib.import_module("app.main"), name)
-
-
-def _lazy_mod(mod: str, attr: str):
-    """Import a submodule attribute lazily to keep startup order clean."""
-    import importlib
-    return getattr(importlib.import_module(mod), attr)
 
 
 def _mcp_max_upload_bytes() -> int:
@@ -573,7 +554,6 @@ async def update_book_journal(
 ) -> dict:
     """Update per-user reading status ('want'|'reading'|'read'|'dnf'), rating (0..5 in 0.5 steps; 0 clears),
     dates (YYYY-MM-DD; '' clears), review, tags ('' clears), or reread_count. Omitted parameters stay untouched."""
-    from .main import BookMetaReq
     kwargs = {
         k: v
         for k, v in (
@@ -588,14 +568,11 @@ async def update_book_journal(
         if v is not None
     }
     if not kwargs:
-        raise ValueError("nothing to update")
-    return await _call(
-        _lazy("put_book_meta"),
-        book_id,
-        BookMetaReq(**kwargs),
-        user=_tool_user(ctx),
-        background_tasks=None,
-    )
+        raise errors.ValidationError("nothing to update")
+    res = reading_activity.update_book_meta(_tool_user(ctx)["id"], book_id, **kwargs)
+    if set(kwargs) <= {"status", "rating"}:
+        return {"status": res.meta["status"], "rating": res.meta["rating"]}
+    return res.meta
 
 
 @mcp.tool()
@@ -607,7 +584,7 @@ async def list_tags(ctx: Context = None) -> list[dict]:
 @mcp.tool()
 async def get_reading_stats(ctx: Context = None) -> dict:
     """Get your reading statistics (minutes, streak, yearly finished count, top books)."""
-    return await _call(_lazy("get_stats"), user=_tool_user(ctx))
+    return reading_activity.get_reading_stats(_tool_user(ctx)["id"])
 
 
 @mcp.tool()
@@ -772,41 +749,33 @@ async def revoke_public_link(link_id: int, ctx: Context = None) -> dict:
 async def update_reading_progress(book_id: int, pct: int, cfi: str = "",
                                   ctx: Context = None) -> dict:
     """Update reading progress (pct 0..100 and optional CFI) for a visible book."""
-    from .main import ProgressReq
-    return await _call(
-        _lazy("put_progress"),
-        book_id=book_id,
-        req=ProgressReq(cfi=cfi, pct=pct),
-        user=_tool_user(ctx),
+    res = reading_activity.record_progress(
+        _tool_user(ctx)["id"],
+        book_id,
+        pct,
+        cfi=cfi,
+        locator_mode="replace",
     )
+    return {"ok": True, "updated_at": res.updated_at}
 
 
 @mcp.tool()
 async def get_reading_goals(ctx: Context = None) -> dict:
     """Get your yearly book target, daily minutes target, and current progress."""
-    return await _call(_lazy_mod("app.routers.goals", "get_goals"), user=_tool_user(ctx))
+    return reading_activity.get_reading_goals(_tool_user(ctx)["id"])
 
 
 @mcp.tool()
 async def set_reading_goals(yearly_books: int, daily_minutes: int,
                             ctx: Context = None) -> dict:
     """Set your yearly book goal (0..1000) and daily reading minutes goal (0..1440)."""
-    from .routers.goals import GoalsReq
-    return await _call(
-        _lazy_mod("app.routers.goals", "put_goals"),
-        req=GoalsReq(yearly_books=yearly_books, daily_minutes=daily_minutes),
-        user=_tool_user(ctx),
-    )
+    return reading_activity.set_reading_goals(_tool_user(ctx)["id"], yearly_books, daily_minutes)
 
 
 @mcp.tool()
 async def list_read_logs(book_id: int, ctx: Context = None) -> list[dict]:
     """List your reading/re-read log entries for a visible book."""
-    return await _call(
-        _lazy_mod("app.routers.journal", "list_read_logs"),
-        book_id=book_id,
-        user=_tool_user(ctx),
-    )
+    return reading_activity.list_read_logs(_tool_user(ctx)["id"], book_id)
 
 
 @mcp.tool()
@@ -814,30 +783,21 @@ async def add_read_log(book_id: int, started_at: str | None = None,
                        finished_at: str | None = None, rating: float | None = None,
                        notes: str = "", ctx: Context = None) -> dict:
     """Add a reading/re-read log entry for a visible book."""
-    from .routers.journal import ReadLogReq
-    req = ReadLogReq(
+    return reading_activity.create_read_log(
+        _tool_user(ctx)["id"],
+        book_id,
         started_at=started_at,
         finished_at=finished_at,
         rating=rating,
         notes=notes,
-    )
-    return await _call(
-        _lazy_mod("app.routers.journal", "create_read_log"),
-        book_id=book_id,
-        req=req,
-        user=_tool_user(ctx),
     )
 
 
 @mcp.tool()
 async def delete_read_log(book_id: int, log_id: int, ctx: Context = None) -> dict:
     """Delete one of your reading log entries for a book."""
-    return await _call(
-        _lazy_mod("app.routers.journal", "delete_read_log"),
-        book_id=book_id,
-        log_id=log_id,
-        user=_tool_user(ctx),
-    )
+    reading_activity.delete_read_log(_tool_user(ctx)["id"], book_id, log_id)
+    return {"ok": True}
 
 
 @mcp.tool()

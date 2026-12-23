@@ -175,8 +175,19 @@ const FONTS = {
   sans: "system-ui, -apple-system, 'Segoe UI', sans-serif",
 };
 // book sections load as blob: documents — font URLs inside them must be absolute
-const FONT_URLS = {
-  literata: `@font-face { font-family: 'Literata';
+// and match the content-stamped ?v=... URLs emitted in reader.html / sw.js SHELL.
+function literataFontRules() {
+  const rules = [];
+  for (const st of document.head?.querySelectorAll?.("style") || []) {
+    const matches = (st.textContent || "").match(/@font-face\s*\{[^}]*font-family:\s*['"]Literata['"][^}]*\}/gi);
+    if (!matches) continue;
+    for (const block of matches) {
+      rules.push(block.replace(/url\(\s*(['"]?)([^'")]+)\1\s*\)/gi, (_, _q, u) =>
+        `url('${new URL(u, location.href)}')`));
+    }
+  }
+  if (rules.length) return rules.join("\n  ");
+  return `@font-face { font-family: 'Literata';
     src: url('${new URL('/fonts/Literata-VF.woff2', location.href)}') format('woff2');
     font-weight: 200 900; font-style: normal; font-display: swap; }
   @font-face { font-family: 'Literata';
@@ -189,7 +200,10 @@ const FONT_URLS = {
   @font-face { font-family: 'Literata';
     src: url('${new URL('/fonts/Literata-Italic-VF-viet.woff2', location.href)}') format('woff2');
     font-weight: 200 900; font-style: italic; font-display: swap;
-    unicode-range: U+0102-0103, U+0110-0111, U+0128-0129, U+0168-0169, U+01A0-01A1, U+01AF-01B0, U+0300-0301, U+0303-0304, U+0308-0309, U+0323, U+0329, U+1EA0-1EF9, U+20AB; }`,
+    unicode-range: U+0102-0103, U+0110-0111, U+0128-0129, U+0168-0169, U+01A0-01A1, U+01AF-01B0, U+0300-0301, U+0303-0304, U+0308-0309, U+0323, U+0329, U+1EA0-1EF9, U+20AB; }`;
+}
+const FONT_URLS = {
+  literata: literataFontRules(),
 };
 const savedFontFamily = rawSavedFont;
 /* stale/removed font keys (e.g. pre-2026-09 'serif') heal to the default —
@@ -1336,10 +1350,10 @@ async function openFoliate(file) {
       progress.endDeepLink({ jumped });
       try { history.replaceState(null, "", `/reader.html?id=${encodeURIComponent(rawId)}`); } catch {}
     }
-    if (!jumped && !cfi) view.goToTextStart?.();
+    if (!jumped && !cfi) await view.goToTextStart?.();
   } else {
     await view.init({ lastLocation: cfi });
-    if (!cfi) view.goToTextStart?.();  // brand-new book: no position anywhere
+    if (!cfi) await view.goToTextStart?.();  // brand-new book: no position anywhere
   }
 }
 

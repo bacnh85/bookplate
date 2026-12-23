@@ -54,35 +54,24 @@ class ReadLogReq(BaseModel):
 
 @router.get("/books/{book_id}/reads")
 def list_read_logs(book_id: int, user=UserDep):
-    try:
-        return reading_activity.list_read_logs(user["id"], book_id)
-    except reading_activity.BookNotVisibleError as exc:
-        raise HTTPException(404, "not found") from exc
+    return reading_activity.list_read_logs(user["id"], book_id)
 
 
 @router.post("/books/{book_id}/reads", status_code=201)
 def create_read_log(book_id: int, req: ReadLogReq, user=UserDep):
-    try:
-        return reading_activity.create_read_log(
-            user["id"],
-            book_id,
-            started_at=req.started_at,
-            finished_at=req.finished_at,
-            rating=req.rating,
-            notes=req.notes,
-        )
-    except reading_activity.BookNotVisibleError as exc:
-        raise HTTPException(404, "not found") from exc
-    except ValueError as exc:
-        raise HTTPException(400, str(exc)) from exc
+    return reading_activity.create_read_log(
+        user["id"],
+        book_id,
+        started_at=req.started_at,
+        finished_at=req.finished_at,
+        rating=req.rating,
+        notes=req.notes,
+    )
 
 
 @router.delete("/books/{book_id}/reads/{log_id}")
 def delete_read_log(book_id: int, log_id: int, user=UserDep):
-    try:
-        reading_activity.delete_read_log(user["id"], book_id, log_id)
-    except reading_activity.ReadLogNotFoundError as exc:
-        raise HTTPException(404, "not found") from exc
+    reading_activity.delete_read_log(user["id"], book_id, log_id)
     return {"ok": True}
 
 

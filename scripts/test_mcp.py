@@ -1127,6 +1127,16 @@ class McpTests(unittest.TestCase):
             )
             self.assertEqual(g1["yearly_books"], 24)
             self.assertEqual(g1["daily_minutes"], 45)
+            # Validation bounds enforced in domain layer for MCP direct calls
+            for tool, bad_args in (
+                ("update_reading_progress", {"book_id": b1, "pct": 10, "cfi": "c" * 513}),
+                ("update_book_journal", {"book_id": b1, "review": "r" * 8001}),
+                ("update_book_journal", {"book_id": b1, "tags": "t" * 1001}),
+                ("update_book_journal", {"book_id": b1, "reread_count": 501}),
+                ("add_read_log", {"book_id": b1, "notes": "n" * 4001}),
+                ("set_reading_goals", {"yearly_books": 1001, "daily_minutes": 10}),
+            ):
+                self.assertTrue((await s.call_tool(tool, bad_args)).isError, f"{tool} should reject {list(bad_args)}")
 
             # Read logs
             rlog = _tool_payload(

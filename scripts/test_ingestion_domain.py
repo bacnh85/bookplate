@@ -1006,6 +1006,78 @@ class TestMetadataAndCoverMutations(IngestionTestCase):
                 )
             )
 
+    def test_cover_db_failure_rolls_back_new_file_and_preserves_old_cover(self):
+        from app import ingestion
+        # Upload_book_cover: DB failure must unlink newly created PNG and preserve existing JPG cover
+        b1 = self._add_book("rollback-upload", title="RB1")
+        old_jpg = storage.cover_path(b1["sha256"], "jpg")
+        old_jpg.write_bytes(FAKE_JPG)
+        with db.conn() as con:
+            con.execute("UPDATE books SET cover_ext='jpg', cover_mtime=10 WHERE id=?", (b1["id"],))
+        with mock.patch.object(ingestion, "_update_cover_columns", side_effect=RuntimeError("db boom")):
+            with self.assertRaises(RuntimeError):
+                asyncio.run(ingestion.upload_book_cover(self.alice, b1["id"], FAKE_PNG))
+        self.assertTrue(old_jpg.exists(), "old cover must remain untouched when DB commit fails")
+        self.assertFalse(storage.cover_path(b1["sha256"], "png", mkdir=False).exists(), "new cover must be rolled back")
+
+        # Refetch_book_cover: concurrent cover lock leaves existing JPG intact and rolls back new PNG
+        b2 = self._add_book("rollback-refetch-lock", title="RB2")
+        old_jpg2 = storage.cover_path(b2["sha256"], "jpg")
+        old_jpg2.write_bytes(FAKE_JPG)
+        with db.conn() as con:
+            con.execute("UPDATE books SET cover_ext='jpg', cover_mtime=10 WHERE id=?", (b2["id"],))
+
+        async def builder_lock(_path, _orig):
+            with db.conn() as con:
+                con.execute("UPDATE books SET locked_fields='[\"cover\"]' WHERE id=?", (b2["id"],))
+            meta = metadata.blank()
+            meta["cover"] = FAKE_PNG
+            meta["cover_ext"] = "png"
+            return meta
+
+        res = asyncio.run(ingestion.refetch_book_cover(self.alice, b2["id"], metadata_builder=builder_lock))
+        self.assertEqual(res, {"updated": False, "locked": True})
+        self.assertTrue(old_jpg2.exists())
+
+        # Apply_metadata_changes: DB failure unlinks newly created PNG and preserves existing JPG
+        b3 = self._add_book("rollback-apply", title="RB3")
+        old_jpg3 = storage.cover_path(b3["sha256"], "jpg")
+        old_jpg3.write_bytes(FAKE_JPG)
+        with db.conn() as con:
+            con.execute("UPDATE books SET cover_ext='jpg', cover_mtime=10 WHERE id=?", (b3["id"],))
+        async def fetch_png(_url):
+            return FAKE_PNG, "png"
+        real_conn = db.conn
+        from contextlib import contextmanager
+        @contextmanager
+        def fail_on_update():
+            with real_conn() as con:
+                class _ConProxy:
+                    def execute(self, sql, *args):
+                        if sql.lstrip().startswith("UPDATE books SET"):
+                            raise RuntimeError("db update boom")
+                        return con.execute(sql, *args)
+                    def __getattr__(self, name):
+                        return getattr(con, name)
+                yield _ConProxy()
+        calls = 0
+        def maybe_fail_conn():
+            nonlocal calls
+            calls += 1
+            return fail_on_update() if calls == 3 else real_conn()
+        with mock.patch.object(db, "conn", side_effect=maybe_fail_conn):
+            with self.assertRaises(RuntimeError):
+                asyncio.run(
+                    ingestion.apply_metadata_changes(
+                        self.alice,
+                        b3["id"],
+                        cover_url="https://covers.example/new.png",
+                        cover_fetcher=fetch_png,
+                    )
+                )
+        self.assertTrue(old_jpg3.exists())
+        self.assertFalse(storage.cover_path(b3["sha256"], "png", mkdir=False).exists())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -448,12 +448,13 @@ class MetadataEndpointTests(unittest.TestCase):
             con.execute("UPDATE books SET cover_ext='svg' WHERE id=?", (self.bid,))
         old = storage.cover_path(sha, "svg")
         old.write_bytes(b"old-svg")
-        ext, _color, _mtime, _created = ingestion.persist_cover_bytes(
+        ext, _color, _mtime, _created, stale = ingestion.persist_cover_bytes(
             sha, b"png-bytes", "png", old_ext="svg"
         )
         self.assertEqual(ext, "png")
         self.assertEqual(storage.cover_path(sha, "png").read_bytes(), b"png-bytes")
-        self.assertFalse(old.exists())  # old extension unlinked
+        self.assertTrue(old.exists())  # old cover kept until caller's DB commit succeeds
+        self.assertEqual(stale, old)
 
     def _sha(self):
         with db.conn() as con:

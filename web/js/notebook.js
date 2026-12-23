@@ -1,5 +1,5 @@
 /* Bookplate Unified Notebook, Vocabulary & Hybrid Daily Review Hub. */
-import { renderQuoteCard } from "/js/quote_card.js";
+import { renderQuoteCard } from "./quote_card.js";
 
 export function initNotebook({ api, esc, toast, openReader, showView, confirmDialog }) {
   const $ = (s) => document.querySelector(s);

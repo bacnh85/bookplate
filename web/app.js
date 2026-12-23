@@ -20,7 +20,9 @@ const transport = createClientTransport({
   onUnauthorized: () => logout(),
 });
 
-const offlineCache = createOfflineBookCache();
+const offlineCache = createOfflineBookCache({
+  fetchImpl: (...args) => transport.fetchRaw(...args),
+});
 
 const downloadQueue = createDownloadQueue({
   transport,
@@ -320,10 +322,7 @@ async function loadShelf(q = "", resetLimit = true) {
   const grpParam = groupEditions ? "&group_editions=1" : "";
   const serverPaged = !q.trim() && !shelfFilter && !metaFilter && shelfSort === "recent" && shelfSortDir === "desc";
   if (serverPaged) {
-    const r = await fetch(`/api/books?limit=${shelfShownCount}&offset=0${grpParam}`, {
-      credentials: "same-origin", headers: { "X-Requested-With": "fetch" },
-    });
-    if (r.status === 401) { logout(); throw new Error("signed out"); }
+    const r = await transport.fetchRaw(`/api/books?limit=${shelfShownCount}&offset=0${grpParam}`);
     if (!r.ok) throw new Error(r.statusText);
     totalHdr = Number(r.headers.get("X-Total-Count") || "0") || null;
     books = await r.json();
@@ -2786,11 +2785,9 @@ $("#sd-cover-file").onchange = async (e) => {
   const fd = new FormData();
   fd.append("file", f);
   try {
-    const r = await fetch(`/api/books/${sdBook.id}/cover`, {
-      method: "PUT", credentials: "same-origin", headers: { "X-Requested-With": "fetch" }, body: fd,
+    const out = await transport.request(`/api/books/${sdBook.id}/cover`, {
+      method: "PUT", body: fd,
     });
-    const out = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(out.detail || r.statusText);
     sdBook.cover_v = out.cover_v || ((sdBook.cover_v || 0) + 1);
     sdBook.cover_ext = out.cover_ext;
     await openShelfDetail(sdBook);
@@ -4701,14 +4698,10 @@ $("#admin-font-upload-btn")?.addEventListener("click", async () => {
   try {
     const fd = new FormData();
     fd.append("file", file);
-    const r = await fetch("/api/admin/fonts", {
+    const body = await transport.request("/api/admin/fonts", {
       method: "POST",
-      credentials: "same-origin",
-      headers: { "X-Requested-With": "fetch" },
       body: fd,
     });
-    const body = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(body.detail || r.statusText);
     input.value = "";
     if (status) status.textContent = `Uploaded ${body.family || body.filename}`;
     loadAdminFonts();
