@@ -181,6 +181,63 @@ class TestEpubToolsUnit(unittest.TestCase):
         metadata.from_epub(out_svg_ep, m2)
         self.assertIsNone(m2["cover"])
 
+    def test_embed_metadata_writes_year_and_clears_emptied_fields(self):
+        src = _TMP / "unit_clear_src.epub"
+        src.write_bytes(_broken_epub_bytes("Original"))
+        seeded = epub_tools.embed_metadata_in_epub(
+            src,
+            {
+                "title": "Seeded Book",
+                "authors": "Alice Author",
+                "description": "Original synopsis",
+                "language": "en",
+                "categories": "Fiction, Drama",
+                "isbn": "9780441172696",
+                "year": 1998,
+                "series": "Saga",
+                "series_index": 3.0,
+            },
+        )
+        m_seed = metadata.blank()
+        seed_ep = _TMP / "unit_clear_seed.epub"
+        seed_ep.write_bytes(seeded)
+        metadata.from_epub(seed_ep, m_seed)
+        self.assertEqual(m_seed["year"], 1998)
+        self.assertEqual(m_seed["series"], "Saga")
+        self.assertEqual(m_seed["series_index"], 3.0)
+
+        # Now clear every optional field explicitly -> OPF must drop them cleanly
+        cleared = epub_tools.embed_metadata_in_epub(
+            seeded,
+            {
+                "title": "Cleared Book",
+                "authors": "",
+                "description": "",
+                "language": "en",
+                "categories": "",
+                "isbn": "",
+                "year": None,
+                "series": "",
+                "series_index": None,
+            },
+        )
+        cleared_ep = _TMP / "unit_clear_out.epub"
+        cleared_ep.write_bytes(cleared)
+        m_clr = metadata.blank()
+        metadata.from_epub(cleared_ep, m_clr)
+        self.assertEqual(m_clr["title"], "Cleared Book")
+        self.assertEqual(m_clr["authors"], "")
+        self.assertEqual(m_clr["description"], "")
+        self.assertEqual(m_clr["categories"], "")
+        self.assertEqual(m_clr["isbn"], "")
+        self.assertIsNone(m_clr["year"])
+        self.assertEqual(m_clr["series"], "")
+        self.assertIsNone(m_clr["series_index"])
+        # Package unique-identifier must still remain intact
+        with zipfile.ZipFile(io.BytesIO(cleared), "r") as z:
+            opf_txt = z.read("OEBPS/content.opf").decode("utf-8")
+            self.assertIn("urn:uuid:11111111-1111-1111-1111-111111111111", opf_txt)
+
     def test_convert_to_epub_bytes_fb2_txt_md(self):
         fb2_path = _TMP / "sample.fb2"
         fb2_path.write_bytes(_sample_fb2_bytes())
@@ -337,6 +394,37 @@ class TestCandidatesSearch(unittest.TestCase):
         self.assertEqual(hc["description"], "Arrakis desert epic.")
         self.assertEqual(hc["categories"], "Sci-Fi, Classic")
         self.assertEqual(sources["openlibrary"]["cover_url"], "https://covers.openlibrary.org/b/id/12345-L.jpg")
+
+    def test_enrich_queries_hardcover_when_configured_and_fills_series(self):
+        self.addCleanup(settings.set, "hardcover.api_key", "")
+        settings.set("hardcover.api_key", "hc_configured_key")
+        meta = metadata.blank()
+        meta["title"] = "Dune"
+        meta["authors"] = "Frank Herbert"
+        hc_hit = [{
+            "source": "hardcover",
+            "title": "Dune",
+            "authors": "Frank Herbert",
+            "isbn": "9780441172719",
+            "language": "en",
+            "categories": "Sci-Fi, Classic",
+            "description": "Arrakis desert epic.",
+            "year": 1965,
+            "series": "Dune Chronicles",
+            "series_index": 1.0,
+            "cover_url": "https://assets.hardcover.app/dune.jpg",
+        }]
+        with patch.object(metadata, "_hardcover_search", AsyncMock(return_value=hc_hit)) as mock_hc, \
+                patch.object(metadata, "_google", AsyncMock(return_value=None)), \
+                patch.object(metadata, "_openlibrary", AsyncMock(return_value=None)), \
+                patch.object(metadata, "fetch_bytes", AsyncMock(return_value=_PNG_BYTES)):
+            asyncio.run(metadata.enrich(meta))
+        mock_hc.assert_awaited_once()
+        self.assertEqual(meta["year"], 1965)
+        self.assertEqual(meta["series"], "Dune Chronicles")
+        self.assertEqual(meta["series_index"], 1.0)
+        self.assertEqual(meta["cover"], _PNG_BYTES)
+        self.assertEqual(meta["cover_ext"], "png")
 
 
 class TestMetadataToolsAPI(unittest.TestCase):

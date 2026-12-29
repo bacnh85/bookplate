@@ -268,6 +268,12 @@ def _set_opf_meta_nv(meta_el: ET.Element, name: str, content: str) -> None:
     target.set("content", content)
 
 
+def _remove_opf_meta_nv(meta_el: ET.Element, name: str) -> None:
+    for child in list(meta_el):
+        if _local_tag(child) == "meta" and child.get("name") == name:
+            meta_el.remove(child)
+
+
 def _format_series_index(val) -> str:
     try:
         num = float(val)
@@ -295,15 +301,20 @@ def embed_metadata_in_epub(
     if title:
         _set_dc_single(meta_el, "title", title)
 
-    authors_raw = str(book.get("authors") or "").strip()
-    if authors_raw:
+    if "authors" in book:
+        authors_raw = str(book.get("authors") or "").strip()
         authors = [a.strip() for a in authors_raw.split(",") if a.strip()]
         if authors:
             _set_dc_list(meta_el, "creator", authors)
+        else:
+            _remove_dc(meta_el, "creator")
 
-    desc = str(book.get("description") or "").strip()
-    if desc:
-        _set_dc_single(meta_el, "description", desc)
+    if "description" in book:
+        desc = str(book.get("description") or "").strip()
+        if desc:
+            _set_dc_single(meta_el, "description", desc)
+        else:
+            _remove_dc(meta_el, "description")
 
     lang = str(book.get("language") or "").strip()
     if lang:
@@ -311,18 +322,50 @@ def embed_metadata_in_epub(
     else:
         _ensure_opf_language(opf_root, "en")
 
-    cats_raw = str(book.get("categories") or "").strip()
-    if cats_raw:
+    if "categories" in book:
+        cats_raw = str(book.get("categories") or "").strip()
         cats = [c.strip() for c in cats_raw.split(",") if c.strip()]
         if cats:
             _set_dc_list(meta_el, "subject", cats)
+        else:
+            _remove_dc(meta_el, "subject")
 
-    isbn = str(book.get("isbn") or "").replace("-", "").strip()
-    if isbn:
+    if "year" in book:
+        year_val = book.get("year")
+        year_str = str(year_val).strip() if year_val not in (None, "") else ""
+        if year_str:
+            _set_dc_single(meta_el, "date", year_str)
+        else:
+            _remove_dc(meta_el, "date")
+
+    if "isbn" in book:
+        isbn = str(book.get("isbn") or "").replace("-", "").strip()
         unique_id = opf_root.get("unique-identifier") or ""
-        updated_isbn = False
-        for child in meta_el:
-            if _local_tag(child) == "identifier":
+        if isbn:
+            updated_isbn = False
+            for child in meta_el:
+                if _local_tag(child) == "identifier":
+                    scheme = (
+                        child.get(f"{{{_OPF_NS}}}scheme")
+                        or child.get("scheme")
+                        or ""
+                    ).lower()
+                    val = (child.text or "").replace("urn:isbn:", "").replace("-", "").strip()
+                    if "isbn" in scheme or (val.isdigit() and len(val) in (10, 13)):
+                        if child.get("id") != unique_id or "isbn" in scheme:
+                            child.text = f"urn:isbn:{isbn}" if (child.text or "").startswith("urn:isbn:") else isbn
+                            updated_isbn = True
+                            break
+            if not updated_isbn:
+                id_el = ET.SubElement(meta_el, f"{{{_DC_NS}}}identifier")
+                id_el.set(f"{{{_OPF_NS}}}scheme", "ISBN")
+                id_el.text = isbn
+        else:
+            for child in list(meta_el):
+                if _local_tag(child) != "identifier":
+                    continue
+                if child.get("id") and child.get("id") == unique_id:
+                    continue
                 scheme = (
                     child.get(f"{{{_OPF_NS}}}scheme")
                     or child.get("scheme")
@@ -330,28 +373,28 @@ def embed_metadata_in_epub(
                 ).lower()
                 val = (child.text or "").replace("urn:isbn:", "").replace("-", "").strip()
                 if "isbn" in scheme or (val.isdigit() and len(val) in (10, 13)):
-                    if child.get("id") != unique_id or "isbn" in scheme:
-                        child.text = f"urn:isbn:{isbn}" if (child.text or "").startswith("urn:isbn:") else isbn
-                        updated_isbn = True
-                        break
-        if not updated_isbn:
-            id_el = ET.SubElement(meta_el, f"{{{_DC_NS}}}identifier")
-            id_el.set(f"{{{_OPF_NS}}}scheme", "ISBN")
-            id_el.text = isbn
+                    meta_el.remove(child)
 
-    series = str(book.get("series") or "").strip()
-    if series:
+    if "series" in book or "series_index" in book:
+        series = str(book.get("series") or "").strip()
         # Remove stale EPUB3 collection metadata so Calibre & EPUB3 readers agree
-        for child in list(meta_el):
-            if _local_tag(child) == "meta" and child.get("property") in (
-                "belongs-to-collection",
-                "group-position",
-                "collection-type",
-            ):
-                meta_el.remove(child)
-        _set_opf_meta_nv(meta_el, "calibre:series", series)
-        if book.get("series_index") is not None and str(book.get("series_index")).strip() != "":
-            _set_opf_meta_nv(meta_el, "calibre:series_index", _format_series_index(book["series_index"]))
+        if "series" in book:
+            for child in list(meta_el):
+                if _local_tag(child) == "meta" and child.get("property") in (
+                    "belongs-to-collection",
+                    "group-position",
+                    "collection-type",
+                ):
+                    meta_el.remove(child)
+        if series:
+            _set_opf_meta_nv(meta_el, "calibre:series", series)
+            if book.get("series_index") is not None and str(book.get("series_index")).strip() != "":
+                _set_opf_meta_nv(meta_el, "calibre:series_index", _format_series_index(book["series_index"]))
+            elif "series_index" in book:
+                _remove_opf_meta_nv(meta_el, "calibre:series_index")
+        elif "series" in book:
+            _remove_opf_meta_nv(meta_el, "calibre:series")
+            _remove_opf_meta_nv(meta_el, "calibre:series_index")
 
     # Optional raster cover replacement (skip SVG / missing / unreadable)
     if cover_file is not None and cover_file.exists():
