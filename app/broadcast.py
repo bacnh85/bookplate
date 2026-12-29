@@ -5,7 +5,7 @@ import re
 import smtplib
 import sqlite3
 
-from . import db, kindle, services, storage
+from . import db, errors, kindle, services, storage
 
 TARGETS = ("email", "kindle", "both")
 MAX_SIZE = kindle.MAX_SIZE  # 50 MB
@@ -17,14 +17,30 @@ _WAKE_EVENT: asyncio.Event | None = None
 
 
 def resolve_recipients(
-    con: sqlite3.Connection, target: str, book_ext: str
+    con: sqlite3.Connection,
+    target: str,
+    book_ext: str,
+    *,
+    user_ids: list[int] | None = None,
 ) -> tuple[list[dict], list[dict], bool]:
     """Resolve active-user recipients and skipped active users for a target mode."""
     ext = (book_ext or "").lower().lstrip(".")
     kindle_format_ok = ext in kindle.SENDEXTS or ext in kindle.CONVERTIBLE_TO_EPUB
-    users = con.execute(
-        "SELECT id, username, email FROM users WHERE status='active' ORDER BY id"
-    ).fetchall()
+    if user_ids is not None:
+        id_set = sorted({int(uid) for uid in user_ids})
+        if not id_set:
+            return [], [], kindle_format_ok
+        ph = ",".join("?" for _ in id_set)
+        users = con.execute(
+            f"SELECT id, username, email, COALESCE(broadcast_kindle_opt_out, 0) AS broadcast_kindle_opt_out "
+            f"FROM users WHERE status='active' AND id IN ({ph}) ORDER BY id",
+            id_set,
+        ).fetchall()
+    else:
+        users = con.execute(
+            "SELECT id, username, email, COALESCE(broadcast_kindle_opt_out, 0) AS broadcast_kindle_opt_out "
+            "FROM users WHERE status='active' ORDER BY id"
+        ).fetchall()
 
     devices_by_uid: dict[int, list[str]] = {}
     if target in ("kindle", "both") and kindle_format_ok:
@@ -43,10 +59,15 @@ def resolve_recipients(
     recipients: list[dict] = []
     seen_emails: set[str] = set()
     covered_uids: set[int] = set()
+    opted_out_uids: set[int] = set()
 
     if target in ("kindle", "both") and kindle_format_ok:
         for u in users:
-            for addr in devices_by_uid.get(u["id"], []):
+            devs = devices_by_uid.get(u["id"], [])
+            if devs and bool(u["broadcast_kindle_opt_out"]):
+                opted_out_uids.add(u["id"])
+                continue
+            for addr in devs:
                 covered_uids.add(u["id"])
                 key = addr.lower()
                 if key not in seen_emails:
@@ -81,11 +102,66 @@ def resolve_recipients(
                     )
 
     skipped = [
-        {"user_id": u["id"], "username": u["username"]}
+        {
+            "user_id": u["id"],
+            "username": u["username"],
+            "reason": "kindle_opt_out" if (target == "kindle" and u["id"] in opted_out_uids) else "no_address",
+        }
         for u in users
         if u["id"] not in covered_uids
     ]
     return recipients, skipped, kindle_format_ok
+
+
+def book_is_broadcastable(con: sqlite3.Connection, book_id: int):
+    """Return book row if it exists and has at least one active (non-trashed) owner copy."""
+    b = con.execute("SELECT * FROM books WHERE id=?", (book_id,)).fetchone()
+    if not b:
+        return None
+    live = con.execute(
+        "SELECT 1 FROM user_books WHERE book_id=? AND deleted_at IS NULL LIMIT 1",
+        (book_id,),
+    ).fetchone()
+    if not live:
+        return None
+    return b
+
+
+def retry_failed_recipients(broadcast_id: int) -> dict:
+    """Re-queue all failed recipients of a completed/partial/failed broadcast."""
+    with db.conn() as con:
+        job = con.execute(
+            "SELECT * FROM email_broadcasts WHERE id=?", (broadcast_id,)
+        ).fetchone()
+        if not job:
+            raise errors.NotFoundError("not found")
+        if job["status"] in ("queued", "sending"):
+            raise errors.ConflictError("broadcast is already queued or sending")
+        if job["book_id"] is None or not book_is_broadcastable(con, int(job["book_id"])):
+            raise errors.NotFoundError("book is unavailable or in trash")
+        failed = con.execute(
+            "SELECT COUNT(*) c FROM email_broadcast_recipients WHERE broadcast_id=? AND status='failed'",
+            (broadcast_id,),
+        ).fetchone()["c"]
+        if failed == 0:
+            raise errors.ValidationError("no failed recipients to retry")
+        con.execute(
+            """UPDATE email_broadcast_recipients
+               SET status='pending', error=''
+               WHERE broadcast_id=? AND status='failed'""",
+            (broadcast_id,),
+        )
+        con.execute(
+            """UPDATE email_broadcasts
+               SET status='queued', failed_count=0, error='', finished_at=NULL
+               WHERE id=?""",
+            (broadcast_id,),
+        )
+        updated = dict(
+            con.execute("SELECT * FROM email_broadcasts WHERE id=?", (broadcast_id,)).fetchone()
+        )
+    notify_broadcast()
+    return updated
 
 
 def notify_broadcast() -> None:

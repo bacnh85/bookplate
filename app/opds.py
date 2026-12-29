@@ -126,7 +126,7 @@ def catalog(books, self_url: str, *, title: str = "My shelf",
     return f"""<?xml version="1.0" encoding="UTF-8"?>
 <feed xmlns="http://www.w3.org/2005/Atom" xmlns:opds="http://opds-spec.org/2010/catalog"
       xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:dcterms="http://purl.org/dc/terms/">
-  <id>urn:ebook-manager:catalog:{escape(self_url)}</id>
+  <id>urn:bookplate:catalog:{escape(self_url)}</id>
   <title>{escape(title)}</title>
   <updated>{escape(feed_updated)}</updated>
   {' '.join(nav_links)}

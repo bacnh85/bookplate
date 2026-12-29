@@ -146,7 +146,8 @@ let docsTab = "api", docsLoaded = false;
 let zhPage = 1, zhTotal = 1;
 let me_sources = { zlib: false, libgen: false, zlib_domain: "", libgen_mirrors: [] };
 let me_devices = [], me_role = "";
-let me_email = "", me_timezone = "UTC", me_smtp_ready = false, me_kindle_from = "";
+let me_email = "", me_timezone = "UTC", me_smtp_ready = false, me_kindle_from = "", me_username = "";
+let me_broadcast_kindle_opt_out = false;
 let me_has_password = true, me_oidc_linked = false, me_oidc_enabled = false, me_oidc_name = "Pocket ID";
 
 /* ---------- transfer stack (upload progress) ---------- */
@@ -1086,7 +1087,7 @@ function bookMenuItems(b) {
   if (me_kindle && ["epub", "pdf", "fb2"].includes(b.ext))
     items.push({ label: "Send to Kindle…", fn: () => sendToKindle(null, b) });
   if (me_role === "admin")
-    items.push({ label: "Email to all users…", fn: () => openBroadcastDialog(b) });
+    items.push({ label: "Broadcast…", fn: () => openBroadcastDialog(b) });
   if (b.own) items.push({ label: "Share…", fn: () => shareBook(b) });
   for (const [key, label] of Object.entries(STATUS_NAMES))
     if (b.status !== key) items.push({ label: `Mark as ${label}`, fn: () => setStatus(b, key) });
@@ -1488,7 +1489,7 @@ async function doKindleSend(b, device, fail) {
 async function sendToKindle(btn, b) {
   if (btn?.disabled) return;
   if (me_devices.length > 1) { renderKindleDialog(b); return; }
-  if (!me_devices.length) { toast("Add a Kindle device first (Settings → Kindle devices).", "error"); return; }
+  if (!me_devices.length) { toast("Add a Kindle device first (Settings → Devices & Sync).", "error"); return; }
   if (btn) { btn.disabled = true; btn.textContent = "Sending…"; }
   if (await doKindleSend(b, me_devices[0], (m) => toast(`Send failed: ${m}`, "error"))) {
     if (btn) {
@@ -1525,26 +1526,68 @@ function renderKindleDialog(b) {
 }
 $("#kindle-close").onclick = () => $("#kindle-dialog").close();
 
-/* ---------- admin email broadcast ---------- */
-let bcBook = null, bcPollTimer = null, bcSeq = 0;
+/* ---------- admin broadcast ---------- */
+let bcBook = null, bcPollTimer = null, bcSeq = 0, bcCurrentId = null;
 function stopBroadcastPoll() {
   if (bcPollTimer) { clearTimeout(bcPollTimer); bcPollTimer = null; }
 }
 $("#bc-close").onclick = () => $("#broadcast-dialog").close();
 $("#broadcast-dialog").addEventListener("close", stopBroadcastPoll);
 
-async function loadBroadcastPreview(bookId, target) {
+function selectedBroadcastUserIds() {
+  if ($("#bc-scope")?.value !== "selected") return null;
+  const boxes = document.querySelectorAll("#bc-users-list input[type=checkbox]:checked");
+  return [...boxes].map((el) => Number(el.value)).filter((n) => Number.isFinite(n) && n > 0);
+}
+
+function renderBroadcastUserCheckboxes(users, preserveIds) {
+  const wrap = $("#bc-users-wrap");
+  const list = $("#bc-users-list");
+  if (!wrap || !list) return;
+  const isSelected = $("#bc-scope")?.value === "selected";
+  wrap.hidden = !isSelected;
+  if (!isSelected) return;
+  const checkedSet = preserveIds instanceof Set ? preserveIds : new Set((users || []).map((u) => u.id));
+  list.innerHTML = "";
+  for (const u of (users || [])) {
+    const lbl = document.createElement("label");
+    lbl.className = "check-row";
+    const cb = document.createElement("input");
+    cb.type = "checkbox";
+    cb.value = String(u.id);
+    cb.checked = checkedSet.has(u.id);
+    cb.onchange = () => { if (bcBook) loadBroadcastPreview(bcBook.id, $("#bc-target").value, true); };
+    const meta = [];
+    if (u.email) meta.push(u.email);
+    if (u.kindle_count) meta.push(u.kindle_opt_out ? "Kindle opted out" : `${u.kindle_count} Kindle`);
+    const span = document.createElement("span");
+    span.textContent = meta.length ? `${u.username} (${meta.join(", ")})` : `${u.username} (no address)`;
+    lbl.append(cb, span);
+    list.append(lbl);
+  }
+}
+
+async function loadBroadcastPreview(bookId, target, keepUserSelection = false) {
   const seq = ++bcSeq;
   $("#bc-error").textContent = "";
   $("#bc-notice").hidden = true;
   $("#bc-preview-summary").textContent = "Checking recipients…";
   $("#bc-preview-details").hidden = true;
   $("#bc-send").disabled = true;
+  const uidList = keepUserSelection ? selectedBroadcastUserIds() : ($("#bc-scope")?.value === "selected" ? selectedBroadcastUserIds() : null);
+  const qs = new URLSearchParams({ target });
+  if (uidList !== null) qs.set("user_ids", uidList.join(","));
   try {
-    const p = await api(`/api/admin/books/${bookId}/broadcast/preview?target=${encodeURIComponent(target)}`);
+    const p = await api(`/api/admin/books/${bookId}/broadcast/preview?${qs.toString()}`);
     if (seq !== bcSeq || !$("#broadcast-dialog").open) return;
+    const preserve = keepUserSelection && uidList !== null ? new Set(uidList) : null;
+    if (!keepUserSelection || !$("#bc-users-list")?.children.length) {
+      renderBroadcastUserCheckboxes(p.users || [], preserve);
+    } else if ($("#bc-users-wrap")) {
+      $("#bc-users-wrap").hidden = $("#bc-scope")?.value !== "selected";
+    }
     const notes = [];
-    if (!p.smtp_ready) notes.push("SMTP gateway is not configured (Settings → App settings).");
+    if (!p.smtp_ready) notes.push("SMTP gateway is not configured (Settings → App settings → Email & Auth).");
     if (!p.size_ok) notes.push("File exceeds the 50 MB email attachment limit.");
     else if (p.size_warn_25mb) notes.push("File exceeds 25 MB — some email providers reject attachments over 25 MB.");
     if (!p.kindle_format_ok && target === "kindle")
@@ -1557,7 +1600,7 @@ async function loadBroadcastPreview(bookId, target) {
     }
     $("#bc-preview-summary").textContent =
       `Will send to ${p.recipient_count} address${p.recipient_count === 1 ? "" : "es"}`
-      + (p.skipped_users ? ` (${p.skipped_users} active user${p.skipped_users === 1 ? "" : "s"} without an address will be skipped)` : "")
+      + (p.skipped_users ? ` (${p.skipped_users} user${p.skipped_users === 1 ? "" : "s"} skipped)` : "")
       + ".";
     const list = $("#bc-preview-list");
     list.innerHTML = "";
@@ -1570,7 +1613,8 @@ async function loadBroadcastPreview(bookId, target) {
       }
       for (const s of p.skipped) {
         const line = document.createElement("div");
-        line.textContent = `${s.username} — skipped (no matching address)`;
+        const reason = s.reason === "kindle_opt_out" ? "opted out of Kindle broadcasts" : "no matching address";
+        line.textContent = `${s.username} — skipped (${reason})`;
         list.append(line);
       }
     }
@@ -1586,22 +1630,33 @@ async function loadBroadcastPreview(bookId, target) {
 function openBroadcastDialog(b) {
   stopBroadcastPoll();
   bcBook = b;
+  bcCurrentId = null;
   $("#bc-form").hidden = false;
   $("#bc-progress").hidden = true;
+  if ($("#bc-retry-btn")) $("#bc-retry-btn").hidden = true;
   $("#bc-error").textContent = "";
   $("#bc-target").value = "email";
+  if ($("#bc-scope")) $("#bc-scope").value = "all";
+  if ($("#bc-users-wrap")) $("#bc-users-wrap").hidden = true;
+  if ($("#bc-users-list")) $("#bc-users-list").innerHTML = "";
   $("#bc-subject").value = b.title || "";
   $("#bc-message").value = "Sent from Bookplate.";
   $("#bc-book-info").textContent = [b.title || "Untitled", b.authors, (b.ext || "").toUpperCase(), b.size ? fmtBytes(b.size) : ""].filter(Boolean).join(" · ");
   $("#broadcast-dialog").showModal();
-  loadBroadcastPreview(b.id, $("#bc-target").value);
+  loadBroadcastPreview(b.id, $("#bc-target").value, false);
 }
 
 $("#bc-target").onchange = () => {
-  if (bcBook) loadBroadcastPreview(bcBook.id, $("#bc-target").value);
+  if (bcBook) loadBroadcastPreview(bcBook.id, $("#bc-target").value, $("#bc-scope")?.value === "selected");
 };
+if ($("#bc-scope")) {
+  $("#bc-scope").onchange = () => {
+    if (bcBook) loadBroadcastPreview(bcBook.id, $("#bc-target").value, false);
+  };
+}
 
 function renderBroadcastReport(job) {
+  bcCurrentId = job.id;
   const doneCount = (job.sent_count || 0) + (job.failed_count || 0);
   const total = job.total_count || 0;
   const pct = total ? Math.round((doneCount / total) * 100) : 0;
@@ -1614,6 +1669,10 @@ function renderBroadcastReport(job) {
     job.error ? job.error : "",
   ].filter(Boolean);
   $("#bc-status-line").textContent = parts.join(" · ");
+  const retryBtn = $("#bc-retry-btn");
+  if (retryBtn) {
+    retryBtn.hidden = !(job.failed_count > 0 && job.status !== "queued" && job.status !== "sending");
+  }
   const box = $("#bc-results");
   box.innerHTML = "";
   for (const r of (job.recipients || [])) {
@@ -1640,6 +1699,23 @@ function renderBroadcastReport(job) {
     row.append(info, ch, st);
     box.append(row);
   }
+}
+
+if ($("#bc-retry-btn")) {
+  $("#bc-retry-btn").onclick = async () => {
+    if (!bcCurrentId) return;
+    $("#bc-retry-btn").disabled = true;
+    try {
+      const job = await api(`/api/admin/broadcasts/${bcCurrentId}/retry`, { method: "POST" });
+      toast("Retrying failed recipients", "ok");
+      renderBroadcastReport(job);
+      pollBroadcast(job.id);
+    } catch (err) {
+      toast(err.message, "error");
+    } finally {
+      $("#bc-retry-btn").disabled = false;
+    }
+  };
 }
 
 async function pollBroadcast(broadcastId) {
@@ -1679,13 +1755,16 @@ $("#bc-form").onsubmit = async (e) => {
   btn.disabled = true;
   $("#bc-error").textContent = "";
   try {
+    const payload = {
+      target: $("#bc-target").value,
+      subject: $("#bc-subject").value.trim(),
+      message: $("#bc-message").value.trim(),
+    };
+    const uidList = selectedBroadcastUserIds();
+    if (uidList !== null) payload.user_ids = uidList;
     const job = await api(`/api/admin/books/${bcBook.id}/broadcast`, {
       method: "POST",
-      json: {
-        target: $("#bc-target").value,
-        subject: $("#bc-subject").value.trim(),
-        message: $("#bc-message").value.trim(),
-      },
+      json: payload,
     });
     $("#bc-form").hidden = true;
     $("#bc-progress").hidden = false;
@@ -4938,6 +5017,8 @@ function applyMe(me) {
     .forEach((b) => { b.hidden = me_role !== "admin"; });
   me_kindle = !!me.kindle;
   me_email = me.email || "";
+  me_username = me.username || "";
+  me_broadcast_kindle_opt_out = !!me.broadcast_kindle_opt_out;
   me_timezone = me.timezone || "UTC";
   me_smtp_ready = !!me.smtp_ready;
   me_kindle_from = me.kindle_from || "";
@@ -5166,8 +5247,13 @@ async function loadTokens() {
   for (const t of toks) {
     const row = document.createElement("div");
     row.className = "admin-row";
-    row.innerHTML = `<div class="au-email">${esc(t.label || "token")}</div>
-      <span class="result-sub">created ${esc(t.created_at || "")}</span>
+    const prefixTxt = t.token_prefix ? ` (${esc(t.token_prefix)}…)` : "";
+    const metaParts = [`created ${esc(t.created_at || "")}`];
+    if (t.last_used_at) metaParts.push(`last used ${esc(t.last_used_at)}`);
+    else metaParts.push("never used");
+    if (t.expires_at) metaParts.push(`expires ${esc(t.expires_at)}`);
+    row.innerHTML = `<div class="au-email">${esc(t.label || "token")}${prefixTxt}</div>
+      <span class="result-sub">${metaParts.join(" · ")}</span>
       <span class="au-actions"></span>`;
     const act = row.querySelector(".au-actions");
     const rm = document.createElement("button");
@@ -5186,11 +5272,15 @@ async function loadTokens() {
 $("#token-form").onsubmit = async (e) => {
   e.preventDefault();
   try {
-    const out = await api("/api/tokens", { method: "POST", json: { label: $("#token-label").value } });
+    const payload = { label: $("#token-label").value };
+    const expDays = ($("#token-expires-days")?.value || "").trim();
+    if (expDays) payload.expires_days = Number(expDays);
+    const out = await api("/api/tokens", { method: "POST", json: payload });
     const shown = $("#token-shown");
     shown.hidden = false;
     shown.innerHTML = `Token for ${esc(out.label || "external tool")} — copy now, shown once: <code>${esc(out.token)}</code>`;
     $("#token-label").value = "";
+    if ($("#token-expires-days")) $("#token-expires-days").value = "";
     loadTokens();
   } catch (err) { adminFail(err); }
 };
@@ -5211,9 +5301,15 @@ function setAdminTab(tab, fromHash = false) {
   ["devices", "account", "users", "settings", "zlib", "api", "import", "sso"].forEach((t) => { $(`#admin-${t}`).hidden = t !== tab; });
   $("#admin-error").textContent = "";
   if (currentView === "admin" && (!fromHash || clamped)) syncHash("admin");
-  if (tab === "devices") { loadDevices(); loadKoboConfig(); loadKoreaderConfig(); }
+  if (tab === "devices") {
+    loadDevices(); loadKoboConfig(); loadKoreaderConfig();
+    if ($("#opds-username")) $("#opds-username").textContent = me_username || "";
+    if ($("#opds-v1-url")) $("#opds-v1-url").textContent = `${location.origin}/opds`;
+    if ($("#opds-v2-url")) $("#opds-v2-url").textContent = `${location.origin}/opds/v2`;
+  }
   if (tab === "account") {
     $("#account-email").value = me_email || "";
+    if ($("#account-kindle-opt-out")) $("#account-kindle-opt-out").checked = me_broadcast_kindle_opt_out;
     const tzInput = $("#account-timezone");
     if (tzInput) tzInput.value = me_timezone || "UTC";
     const tzList = $("#account-timezone-list");
@@ -5360,10 +5456,26 @@ $("#password-form").onsubmit = async (e) => {
     toast("Password updated", "ok");
   } catch (err) { adminFail(err); }
 };
-$("#logout-all-btn").onclick = async () => {
-  if (!(await confirmDialog("Sign out everywhere?", "Revoke sessions on every browser and device (including this one)?", "Sign out everywhere"))) return;
+$("#account-kindle-opt-out")?.addEventListener("change", async (e) => {
+  const checked = !!e.target.checked;
   try {
-    await api("/api/auth/logout-all", { method: "POST" });
+    const out = await api("/api/me/broadcast-preferences", { method: "PUT", json: { kindle_opt_out: checked } });
+    me_broadcast_kindle_opt_out = !!out.kindle_opt_out;
+    toast(me_broadcast_kindle_opt_out ? "Opted out of Kindle broadcasts" : "Kindle broadcasts enabled", "ok");
+  } catch (err) {
+    e.target.checked = me_broadcast_kindle_opt_out;
+    adminFail(err);
+  }
+});
+$("#logout-all-btn").onclick = async () => {
+  const revokeTokens = !!$("#logout-all-revoke-tokens")?.checked;
+  const msg = revokeTokens
+    ? "Revoke all browser sessions, all personal API tokens, and your Kobo sync token (including this browser)?"
+    : "Revoke browser sessions on every device (including this one)? API tokens and Kobo sync will stay active.";
+  if (!(await confirmDialog("Sign out everywhere?", msg, "Sign out everywhere"))) return;
+  try {
+    await api("/api/auth/logout-all", { method: "POST", json: { revoke_tokens: revokeTokens } });
+    if ($("#logout-all-revoke-tokens")) $("#logout-all-revoke-tokens").checked = false;
     await logout();
   } catch (err) { adminFail(err); }
 };
@@ -5902,6 +6014,107 @@ $("#libgen-test-btn").onclick = async () => {
   $("#libgen-test-btn").disabled = false;
 };
 
+let adminSettingsSection = "sources";
+function setSettingsSection(sec) {
+  const valid = ["sources", "email-auth", "watch", "appearance", "maintenance", "audit"];
+  if (!valid.includes(sec)) sec = "sources";
+  adminSettingsSection = sec;
+  document.querySelectorAll(".admin-subtabs [data-ssec]").forEach((b) => {
+    const active = b.dataset.ssec === sec;
+    b.classList.toggle("active", active);
+    b.setAttribute("aria-selected", String(active));
+  });
+  document.querySelectorAll("[data-ssec-panel]").forEach((panel) => {
+    panel.hidden = panel.dataset.ssecPanel !== sec;
+  });
+  if ($("#settings-save")) {
+    $("#settings-save").hidden = !["sources", "email-auth", "watch"].includes(sec);
+  }
+  if (sec === "watch") loadIngestFailed();
+  if (sec === "appearance") loadAdminFonts();
+  if (sec === "maintenance") { loadAdminDiagnostics(); loadAdminBroadcasts(); }
+  if (sec === "audit") loadAdminAudit();
+}
+document.querySelectorAll(".admin-subtabs [data-ssec]").forEach((b) => {
+  b.onclick = () => setSettingsSection(b.dataset.ssec);
+});
+
+async function loadIngestUsers(selectedId) {
+  const sel = $("#set-ingest-user");
+  if (!sel) return;
+  let users = [];
+  try { users = await api("/api/admin/users"); } catch { return; }
+  sel.innerHTML = '<option value="">Auto (first active admin)</option>';
+  for (const u of (users || [])) {
+    if (u.status !== "active") continue;
+    const opt = document.createElement("option");
+    opt.value = String(u.id);
+    opt.textContent = `${u.username} (${u.role})`;
+    if (selectedId && String(u.id) === String(selectedId)) opt.selected = true;
+    sel.append(opt);
+  }
+}
+
+async function loadIngestFailed() {
+  const box = $("#ingest-failed-list");
+  if (!box) return;
+  box.innerHTML = "";
+  let rows = [];
+  try { rows = await api("/api/admin/ingest/failed"); } catch (e) { box.textContent = e.message; return; }
+  if (!rows.length) { box.textContent = "No quarantined files."; return; }
+  for (const f of rows) {
+    const row = document.createElement("div");
+    row.className = "admin-row";
+    const info = document.createElement("div");
+    info.className = "au-email";
+    const title = document.createElement("div");
+    title.className = "au-title";
+    title.textContent = `${f.rel_path || f.name} (${fmtBytes(f.size || 0)})`;
+    const sub = document.createElement("div");
+    sub.className = "result-sub";
+    sub.textContent = `${f.failed_at || ""} · ${f.error || "import failed"}`;
+    info.append(title, sub);
+    const acts = document.createElement("div");
+    acts.className = "au-actions";
+    const retryBtn = document.createElement("button");
+    retryBtn.type = "button"; retryBtn.className = "btn-ghost"; retryBtn.textContent = "Retry";
+    retryBtn.onclick = async () => {
+      try {
+        await api(`/api/admin/ingest/failed/${encodeURIComponent(f.name)}/retry`, { method: "POST" });
+        toast(`Re-queued ${f.name}`, "ok");
+        loadIngestFailed();
+      } catch (e) { adminFail(e); }
+    };
+    const delBtn = document.createElement("button");
+    delBtn.type = "button"; delBtn.className = "btn-danger"; delBtn.textContent = "Delete";
+    delBtn.onclick = async () => {
+      try {
+        await api(`/api/admin/ingest/failed/${encodeURIComponent(f.name)}`, { method: "DELETE" });
+        loadIngestFailed();
+      } catch (e) { adminFail(e); }
+    };
+    acts.append(retryBtn, delBtn);
+    row.append(info, acts);
+    box.append(row);
+  }
+}
+
+$("#ingest-scan-btn")?.addEventListener("click", async () => {
+  const btn = $("#ingest-scan-btn");
+  const out = $("#ingest-scan-result");
+  btn.disabled = true;
+  if (out) out.textContent = "Scanning…";
+  try {
+    const r = await api("/api/admin/ingest/scan", { method: "POST" });
+    if (out) out.textContent = `Imported ${r.imported}, duplicates ${r.duplicates}, failed ${r.failed}.`;
+    loadIngestFailed();
+  } catch (e) {
+    if (out) out.textContent = `Failed: ${e.message}`;
+  } finally {
+    btn.disabled = false;
+  }
+});
+
 let settingsLoaded = false;
 async function loadAdminSettings() {
   let s;
@@ -5942,11 +6155,10 @@ async function loadAdminSettings() {
   $("#set-oidc-admin-group").value = s["oidc.admin_group"] || "";
   $("#set-oidc-disable-local").checked = s["oidc.disable_local_login"] === "1";
   $("#set-ingest-enabled").checked = s["ingest.enabled"] === "1";
+  loadIngestUsers(s["ingest.user_id"] || "");
   $("#oidc-test-result").textContent = "";
   updateOidcCallbackUrl();
-  loadAdminAudit();
-  loadAdminBroadcasts();
-  loadAdminFonts();
+  setSettingsSection(adminSettingsSection);
   for (const [key, sel] of Object.entries(SECRET_FIELDS)) {
     const v = s[key];
     $(sel).placeholder = v?.set ? `saved (…${v.hint.slice(-4)}) — type to replace` : sel.includes("tts") ? "API key (optional if AI key set)"
@@ -5989,6 +6201,7 @@ $("#admin-settings-form").onsubmit = async (e) => {
     "oidc.admin_group": $("#set-oidc-admin-group").value.trim(),
     "oidc.disable_local_login": $("#set-oidc-disable-local").checked ? "1" : "0",
     "ingest.enabled": $("#set-ingest-enabled").checked ? "1" : "0",
+    "ingest.user_id": $("#set-ingest-user") ? $("#set-ingest-user").value : "",
     registration: $("#set-registration").value,
   };
   for (const [key, sel] of Object.entries(SECRET_FIELDS)) {
@@ -6469,33 +6682,117 @@ $("#trash-empty-btn")?.addEventListener("click", async () => {
   } catch (e) { toast(e.message, "error"); }
 });
 
+async function loadAdminDiagnostics() {
+  const box = $("#admin-diagnostics");
+  const sum = $("#admin-diag-summary");
+  if (!box) return;
+  try {
+    const d = await api("/api/admin/diagnostics");
+    if (sum) {
+      const w = d.workers || {};
+      sum.textContent = `Version ${d.version} · ${d.books_count} books · ${d.active_users} active users · total ${fmtBytes(d.total_bytes || 0)}` +
+        ` · Queue: ${w.download_queued || 0} download, ${w.broadcast_queued || 0} broadcast` +
+        ` · Z-Lib accounts: ${w.zlib_accounts_enabled || 0} · Watch: ${w.ingest_enabled ? "on" : "off"}`;
+    }
+    box.innerHTML = "";
+    const labels = {
+      books: "Books",
+      covers: "Covers",
+      linearized: "Linearized PDFs",
+      db: "Database",
+      tmp: "Temp (tmp/)",
+      ingest: "Watch Inbox",
+      ingest_failed: "Quarantined (_failed/)",
+    };
+    for (const [k, label] of Object.entries(labels)) {
+      const info = d.disk?.[k] || { bytes: 0, files: 0 };
+      const card = document.createElement("div");
+      card.className = "diag-card";
+      card.innerHTML = `<strong>${esc(fmtBytes(info.bytes || 0) || "0 B")}</strong><div class="result-sub">${esc(label)} · ${info.files || 0} file${info.files === 1 ? "" : "s"}</div>`;
+      box.append(card);
+    }
+  } catch (e) {
+    if (sum) sum.textContent = `Failed: ${e.message}`;
+  }
+}
+$("#admin-diag-refresh")?.addEventListener("click", () => loadAdminDiagnostics());
+
 async function runAdminGc(dryRun) {
   const outEl = $("#admin-gc-result");
+  const filesEl = $("#admin-gc-files");
   try {
     const r = await api(`/api/admin/gc?dry_run=${dryRun ? "true" : "false"}`, { method: "POST" });
+    const bd = r.breakdown || {};
+    const bdText = Object.entries(bd).filter(([, v]) => v > 0).map(([k, v]) => `${k}: ${v}`).join(", ");
     if (outEl) {
-      outEl.textContent = r.dry_run
-        ? `Scan: ${r.orphan_count} orphan file(s) (${fmtBytes(r.reclaimed_bytes) || "0 kB"}).`
-        : `Cleaned ${r.orphan_count} orphan file(s), freed ${fmtBytes(r.reclaimed_bytes) || "0 kB"}.`;
+      outEl.textContent = (r.dry_run
+        ? `Scan: ${r.orphan_count} orphan/stale file(s) (${fmtBytes(r.reclaimed_bytes) || "0 kB"})`
+        : `Cleaned ${r.orphan_count} orphan/stale file(s), freed ${fmtBytes(r.reclaimed_bytes) || "0 kB"}`)
+        + (bdText ? ` [${bdText}]` : "") + ".";
     }
-    if (!dryRun) loadAdminAudit();
+    if (filesEl) {
+      filesEl.innerHTML = "";
+      const files = Array.isArray(r.files) ? r.files : [];
+      filesEl.hidden = files.length === 0;
+      for (const f of files) {
+        const li = document.createElement("li");
+        li.textContent = f;
+        filesEl.append(li);
+      }
+    }
+    if (!dryRun) {
+      loadAdminAudit();
+      loadAdminDiagnostics();
+    }
   } catch (e) { adminFail(e); }
 }
 
 $("#admin-gc-scan")?.addEventListener("click", () => runAdminGc(true));
 $("#admin-gc-run")?.addEventListener("click", async () => {
-  if (!(await confirmDialog("Clean orphan files", "Delete unreferenced files from storage?", "Clean"))) return;
+  if (!(await confirmDialog("Clean orphan files", "Delete unreferenced storage files, stale tmp/ files, and aged _failed/ files?", "Clean"))) return;
   runAdminGc(false);
 });
 
+let auditOffset = 0;
+const AUDIT_PAGE_SIZE = 30;
 async function loadAdminAudit() {
   const box = $("#admin-audit-list");
   if (!box) return;
   box.textContent = "";
-  let rows = [];
-  try { rows = await api("/api/admin/audit?limit=30"); } catch { return; }
+  const q = ($("#audit-search")?.value || "").trim();
+  const action = ($("#audit-action-filter")?.value || "").trim();
+  const qs = new URLSearchParams({
+    limit: String(AUDIT_PAGE_SIZE),
+    offset: String(auditOffset),
+    include_meta: "1",
+  });
+  if (q) qs.set("q", q);
+  if (action) qs.set("action", action);
+  let res;
+  try { res = await api(`/api/admin/audit?${qs.toString()}`); } catch { return; }
+  const rows = Array.isArray(res) ? res : (res.items || []);
+  const total = Array.isArray(res) ? rows.length : (res.total || 0);
+  const actionSel = $("#audit-action-filter");
+  if (actionSel && Array.isArray(res.actions)) {
+    const prev = actionSel.value;
+    actionSel.innerHTML = '<option value="">All actions</option>';
+    for (const a of res.actions) {
+      const opt = document.createElement("option");
+      opt.value = a; opt.textContent = a;
+      if (a === prev) opt.selected = true;
+      actionSel.append(opt);
+    }
+  }
+  const pageEl = $("#audit-page");
+  if (pageEl) {
+    const pageNum = Math.floor(auditOffset / AUDIT_PAGE_SIZE) + 1;
+    const totalPages = Math.max(1, Math.ceil(total / AUDIT_PAGE_SIZE));
+    pageEl.textContent = `page ${pageNum} / ${totalPages} (${total})`;
+    if ($("#audit-prev")) $("#audit-prev").disabled = auditOffset <= 0;
+    if ($("#audit-next")) $("#audit-next").disabled = auditOffset + AUDIT_PAGE_SIZE >= total;
+  }
   if (!rows.length) {
-    box.textContent = "No audit events recorded yet.";
+    box.textContent = "No matching audit events.";
     return;
   }
   for (const r of rows) {
@@ -6514,6 +6811,11 @@ async function loadAdminAudit() {
     box.append(row);
   }
 }
+$("#audit-apply-btn")?.addEventListener("click", () => { auditOffset = 0; loadAdminAudit(); });
+$("#audit-action-filter")?.addEventListener("change", () => { auditOffset = 0; loadAdminAudit(); });
+$("#audit-search")?.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); auditOffset = 0; loadAdminAudit(); } });
+$("#audit-prev")?.addEventListener("click", () => { if (auditOffset >= AUDIT_PAGE_SIZE) { auditOffset -= AUDIT_PAGE_SIZE; loadAdminAudit(); } });
+$("#audit-next")?.addEventListener("click", () => { auditOffset += AUDIT_PAGE_SIZE; loadAdminAudit(); });
 
 async function loadAdminBroadcasts() {
   const box = $("#admin-broadcast-list");
@@ -6522,7 +6824,7 @@ async function loadAdminBroadcasts() {
   let rows = [];
   try { rows = await api("/api/admin/broadcasts?limit=20"); } catch { return; }
   if (!rows.length) {
-    box.textContent = "No email broadcasts yet.";
+    box.textContent = "No broadcasts yet.";
     return;
   }
   for (const r of rows) {
@@ -6540,10 +6842,25 @@ async function loadAdminBroadcasts() {
     const st = document.createElement("span");
     st.className = `badge ${r.status === "done" ? "badge-ok" : r.status === "failed" ? "badge-danger" : "badge-warn"}`;
     st.textContent = r.status;
+    const acts = document.createElement("div");
+    acts.className = "au-actions";
+    if (r.failed_count > 0 && r.status !== "queued" && r.status !== "sending") {
+      const retryBtn = document.createElement("button");
+      retryBtn.type = "button"; retryBtn.className = "btn-ghost"; retryBtn.textContent = "Retry";
+      retryBtn.onclick = async () => {
+        try {
+          await api(`/api/admin/broadcasts/${r.id}/retry`, { method: "POST" });
+          toast("Retrying failed recipients", "ok");
+          loadAdminBroadcasts();
+        } catch (e) { adminFail(e); }
+      };
+      acts.append(retryBtn);
+    }
     const btn = document.createElement("button");
     btn.type = "button"; btn.className = "btn-ghost"; btn.textContent = "Details";
     btn.onclick = () => openBroadcastReport(r.id);
-    row.append(main, st, btn);
+    acts.append(btn);
+    row.append(main, st, acts);
     box.append(row);
   }
 }

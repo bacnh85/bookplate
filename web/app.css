@@ -1,4 +1,4 @@
-/* Ebook Manager — reading-room design system (see DESIGN.md) */
+/* Bookplate — reading-room design system (see DESIGN.md) */
 :root {
   --scrim: rgba(38, 34, 28, 0.5);  /* dialog backdrop + drawer scrim (night overrides) */
   --paper: #F6F3EC;
@@ -1432,6 +1432,27 @@ body[data-theme="night"] {
 .mm-cand-val.is-diff { font-weight: 600; color: var(--ink); }
 #mm-isbn { flex: 0 0 155px; }
 #bulk-bar { flex-wrap: wrap; }
+.admin-subtabs { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 14px; }
+.bc-users-list {
+  max-height: 160px; overflow-y: auto; padding: 8px;
+  background: var(--paper); border: 1px solid var(--line); border-radius: var(--r-sm);
+}
+#bc-users-list { display: grid; gap: 4px; }
+.diag-grid {
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(155px, 1fr));
+  gap: 8px; margin: 10px 0 14px;
+}
+.diag-card {
+  padding: 10px 12px; background: var(--paper);
+  border: 1px solid var(--line); border-radius: var(--r-sm);
+}
+.diag-card strong { display: block; font-size: var(--fs-md); color: var(--ink); }
+.diag-card .result-sub { font-size: var(--fs-xs); }
+.gc-files-list {
+  max-height: 180px; overflow-y: auto; margin: 8px 0 0; padding: 8px 12px 8px 26px;
+  background: var(--paper); border: 1px solid var(--line); border-radius: var(--r-sm);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: var(--fs-xs);
+}
 
 
 

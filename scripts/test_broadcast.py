@@ -514,6 +514,112 @@ class BroadcastTests(unittest.TestCase):
         with self.assertRaises(kindle.KindleError):
             kindle.send(path, "C", "", "user@kindle.com")
 
+    def test_08_recipient_scoping_kindle_opt_out_trash_guard_and_retry(self):
+        _configure_smtp()
+        u1_row, u1_tok = _create_user("alice_b", "user", "active", "a@example.com")
+        u2_row, _ = _create_user("bob_b", "user", "active", "b@example.com")
+        u1, u2 = u1_row["id"], u2_row["id"]
+        u1_hdrs = {"Authorization": f"Bearer {u1_tok}"}
+        with db.conn() as con:
+            con.execute("INSERT INTO kindle_devices(user_id, label, email) VALUES(?,?,?)", (u1, "K1", "a@kindle.com"))
+            con.execute("INSERT INTO kindle_devices(user_id, label, email) VALUES(?,?,?)", (u2, "K2", "b@kindle.com"))
+
+        pdf = self._upload("Scoped.pdf", _make_pdf_bytes("Scoped"), "application/pdf")
+
+        # User u1 opts out of Kindle broadcasts via self-service preference
+        r_pref = self.client.put("/api/me/broadcast-preferences", headers=u1_hdrs, json={"kindle_opt_out": True})
+        self.assertEqual(r_pref.status_code, 200)
+        self.assertTrue(self.client.get("/api/me", headers=u1_hdrs).json()["broadcast_kindle_opt_out"])
+
+        # Preview for kindle skips u1 due to opt-out
+        prev_k = self.client.get(
+            f"/api/admin/books/{pdf['id']}/broadcast/preview?target=kindle",
+            headers=self.admin_headers,
+        )
+        self.assertEqual(prev_k.status_code, 200)
+        pk = prev_k.json()
+        self.assertEqual([r["email"] for r in pk["recipients"]], ["b@kindle.com"])
+        self.assertTrue(any(s["username"] == "alice_b" and s.get("reason") == "kindle_opt_out" for s in pk["skipped"]))
+
+        # Preview scoped to user_ids=[u1] with target=email selects only u1
+        prev_scoped = self.client.get(
+            f"/api/admin/books/{pdf['id']}/broadcast/preview?target=email&user_ids={u1}",
+            headers=self.admin_headers,
+        )
+        self.assertEqual(prev_scoped.status_code, 200)
+        self.assertEqual([r["email"] for r in prev_scoped.json()["recipients"]], ["a@example.com"])
+
+        # Start broadcast scoped to both u1 & u2 (email); fail u2, succeed u1, then retry failed
+        r_start = self.client.post(
+            f"/api/admin/books/{pdf['id']}/broadcast",
+            headers=self.admin_headers,
+            json={"target": "email", "user_ids": [u1, u2]},
+        )
+        self.assertEqual(r_start.status_code, 202)
+        bid = r_start.json()["id"]
+        self.assertEqual(r_start.json()["total_count"], 2)
+
+        class PartialSMTP:
+            def __init__(self, *a, **kw):
+                pass
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+            def starttls(self, context=None):
+                pass
+            def login(self, user, pw):
+                pass
+            def send_message(self, msg):
+                if msg["To"] == "b@example.com":
+                    raise smtplib.SMTPRecipientsRefused({"b@example.com": (550, b"temp fail")})
+
+        with mock.patch("smtplib.SMTP", side_effect=PartialSMTP):
+            self.assertTrue(broadcast.process_one_broadcast(bid))
+        d_partial = self.client.get(f"/api/admin/broadcasts/{bid}", headers=self.admin_headers).json()
+        self.assertEqual(d_partial["status"], "partial")
+        self.assertEqual(d_partial["failed_count"], 1)
+
+        # Retry failed recipients
+        r_retry = self.client.post(f"/api/admin/broadcasts/{bid}/retry", headers=self.admin_headers)
+        self.assertEqual(r_retry.status_code, 202)
+        self.assertEqual(r_retry.json()["status"], "queued")
+
+        resent = []
+        class RetryOKSMTP:
+            def __init__(self, *a, **kw):
+                pass
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+            def starttls(self, context=None):
+                pass
+            def login(self, user, pw):
+                pass
+            def send_message(self, msg):
+                resent.append(msg["To"])
+
+        with mock.patch("smtplib.SMTP", side_effect=RetryOKSMTP):
+            self.assertTrue(broadcast.process_one_broadcast(bid))
+        self.assertEqual(resent, ["b@example.com"])
+        d_done = self.client.get(f"/api/admin/broadcasts/{bid}", headers=self.admin_headers).json()
+        self.assertEqual(d_done["status"], "done")
+        self.assertEqual(d_done["sent_count"], 2)
+        self.assertEqual(d_done["failed_count"], 0)
+
+        # Trash guard: moving the sole owner's copy to Trash blocks preview & start
+        r_del = self.client.delete(f"/api/books/{pdf['id']}?trash=1", headers=self.admin_headers)
+        self.assertEqual(r_del.status_code, 200)
+        self.assertEqual(
+            self.client.get(f"/api/admin/books/{pdf['id']}/broadcast/preview?target=email", headers=self.admin_headers).status_code,
+            404,
+        )
+        self.assertEqual(
+            self.client.post(f"/api/admin/books/{pdf['id']}/broadcast", headers=self.admin_headers, json={"target": "email"}).status_code,
+            404,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
