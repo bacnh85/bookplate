@@ -606,23 +606,39 @@ class TestSearchFailoverAndMapping(BaseZlibTest):
         self.assertTrue(self.src.get_account(a["id"])["last_error"])
         self.assertTrue(self.src.get_account(b["id"])["last_error"])
 
-    def test_search_mirror_error_surfaces_immediately_without_failover(self):
+    def test_search_fails_over_on_source_unavailable_across_pool(self):
         a = self.src.create_account("A", "a@example.com", "pw", "https://m.test")
         b = self.src.create_account("B", "b@example.com", "pw", "https://m.test")
         self._seed_session(a["id"], "https://m.test")
         self._seed_session(b["id"], "https://m.test")
 
         async def on_run(account, *args, timeout=90):
-            return 1, "", "mirror connection reset"
+            if account.id == a["id"]:
+                return 1, "", "mirror connection reset"
+            return 0, json.dumps({"books": [{"id": "9:ok", "name": "Recovered"}], "page": 1, "total_pages": 1}), ""
+
+        self.transport.on_run(on_run)
+        res = run(self.src.search_page("q"))
+        self.assertEqual(res["results"][0]["id"], "9:ok")
+        self.assertEqual({acc.id for acc, _ in self.transport.run_calls}, {a["id"], b["id"]})
+        self.assertIn("mirror connection reset", self.src.get_account(a["id"])["last_error"])
+
+    def test_search_all_accounts_source_unavailable_raises(self):
+        a = self.src.create_account("A", "a@example.com", "pw", "https://m.test")
+        b = self.src.create_account("B", "b@example.com", "pw", "https://m.test")
+        self._seed_session(a["id"], "https://m.test")
+        self._seed_session(b["id"], "https://m.test")
+
+        async def on_run(account, *args, timeout=90):
+            return 1, "", "HTTP 403 Forbidden (Cloudflare challenge)"
 
         self.transport.on_run(on_run)
         with self.assertRaises(SourceUnavailable) as cm:
             run(self.src.search_page("q"))
-        self.assertIn("mirror connection reset", str(cm.exception))
-        # Second account must never be touched
-        self.assertEqual({acc.id for acc, _ in self.transport.run_calls}, {a["id"]})
+        self.assertIn("403", str(cm.exception))
+        self.assertEqual({acc.id for acc, _ in self.transport.run_calls}, {a["id"], b["id"]})
 
-    def test_search_junk_json_surfaces_immediately_without_failover(self):
+    def test_search_junk_json_fails_over_and_raises_if_all_fail(self):
         a = self.src.create_account("A", "a@example.com", "pw", "https://m.test")
         b = self.src.create_account("B", "b@example.com", "pw", "https://m.test")
         self._seed_session(a["id"], "https://m.test")
@@ -634,7 +650,7 @@ class TestSearchFailoverAndMapping(BaseZlibTest):
         self.transport.on_run(on_run)
         with self.assertRaises(SourceUnavailable):
             run(self.src.search_page("q"))
-        self.assertEqual({acc.id for acc, _ in self.transport.run_calls}, {a["id"]})
+        self.assertEqual({acc.id for acc, _ in self.transport.run_calls}, {a["id"], b["id"]})
 
     def test_search_fails_over_on_account_ban_and_auth_with_mirror_word(self):
         for err_msg in (
@@ -662,21 +678,21 @@ class TestSearchFailoverAndMapping(BaseZlibTest):
                 self.assertEqual(res["results"][0]["id"], "7:ok")
                 self.assertTrue(self.src.get_account(a["id"])["last_error"])
 
-    def test_search_cloudflare_403_surfaces_without_failover(self):
+    def test_search_fails_over_on_cloudflare_403_across_pool(self):
         a = self.src.create_account("A", "a@example.com", "pw", "https://m.test")
         b = self.src.create_account("B", "b@example.com", "pw", "https://m.test")
         self._seed_session(a["id"], "https://m.test")
         self._seed_session(b["id"], "https://m.test")
 
         async def on_run(account, *args, timeout=90):
-            return 1, "", "HTTP 403 Forbidden (Cloudflare challenge)"
+            if account.id == a["id"]:
+                return 1, "", "HTTP 403 Forbidden (Cloudflare challenge)"
+            return 0, json.dumps({"books": [{"id": "10:ok", "name": "Bypassed"}], "page": 1, "total_pages": 1}), ""
 
         self.transport.on_run(on_run)
-        with self.assertRaises(SourceUnavailable) as cm:
-            run(self.src.search_page("q"))
-        self.assertIn("403", str(cm.exception))
-        # Second account must never be touched on a mirror/Cloudflare 403
-        self.assertEqual({acc.id for acc, _ in self.transport.run_calls}, {a["id"]})
+        res = run(self.src.search_page("q"))
+        self.assertEqual(res["results"][0]["id"], "10:ok")
+        self.assertEqual({acc.id for acc, _ in self.transport.run_calls}, {a["id"], b["id"]})
 
     def test_search_clears_last_error_on_success_and_propagates_missing_cli(self):
         a = self.src.create_account("A", "a@example.com", "pw", "https://m.test")
@@ -1245,18 +1261,51 @@ class TestEapiProbing(BaseZlibTest):
         self.assertEqual(bl["items"][0]["id"], "7")
         self.assertEqual(bl["items"][0]["name"], "Sci-Fi")
 
-    def test_negative_probe_caches_without_reprobing(self):
-        a = self.src.create_account("A", "a@example.com", "pw", "https://m.test")
-        self._seed_session(a["id"], "https://m.test", {"remix_userid": "1"})
+    def test_negative_probe_caches_with_ttl_and_scopes_per_account_domain(self):
+        a = self.src.create_account("A", "a@example.com", "pw", "https://m1.test")
+        b = self.src.create_account("B", "b@example.com", "pw", "https://m2.test")
+        self._seed_session(a["id"], "https://m1.test", {"remix_userid": "1"})
+        self._seed_session(b["id"], "https://m2.test", {"remix_userid": "2"})
 
-        r1 = run(self.src.booklists())
+        r1 = run(self.src.booklists(account_id=a["id"]))
         self.assertEqual(r1, {"available": False})
         self.assertEqual(len(self.transport.http_calls), len(self.src.BOOKLIST_CANDIDATES))
 
+        # Immediate second call for SAME account hits negative cache
         self.transport.http_calls.clear()
-        r2 = run(self.src.booklists())
+        r2 = run(self.src.booklists(account_id=a["id"]))
         self.assertEqual(r2, {"available": False})
         self.assertEqual(self.transport.http_calls, [])
+
+        # Call for DIFFERENT account/domain probes independently
+        self.transport.http_calls.clear()
+        run(self.src.booklists(account_id=b["id"]))
+        self.assertEqual(len(self.transport.http_calls), len(self.src.BOOKLIST_CANDIDATES))
+
+        # After TTL expires, account A re-probes
+        self.fake_clock += self.src.EAPI_FAIL_TTL + 1
+        self.transport.http_calls.clear()
+        run(self.src.booklists(account_id=a["id"]))
+        self.assertEqual(len(self.transport.http_calls), len(self.src.BOOKLIST_CANDIDATES))
+
+    def test_hydrate_quotas_loads_latest_today_usage_rows(self):
+        a = self.src.create_account("A", "a@example.com", "pw", "https://m.test")
+        today_ts = self.fake_utc.strftime("%Y-%m-%d %H:%M:%S")
+        with _db.conn() as con:
+            con.execute(
+                "INSERT INTO zlib_usage(account_id, ts, event, daily_allowed, daily_remaining) "
+                "VALUES(?,?,?,?,?)",
+                (a["id"], today_ts, "snapshot", 10, 4),
+            )
+        # Fresh source instance has empty in-memory _quota until hydrate_quotas()
+        self.assertEqual(self.src.quota_summary()["total_allowed"], 0)
+        self.src.hydrate_quotas()
+        summary = self.src.quota_summary()
+        self.assertEqual(summary["total_allowed"], 10)
+        self.assertEqual(summary["total_remaining"], 4)
+        self.assertEqual(summary["accounts"][0]["daily_remaining"], 4)
+        # Hydrated entry should still be treated as stale for live polling (ttl=PROFILE_TTL)
+        self.assertIsNone(self.src.cached_quota(a["id"]))
 
     def test_missing_session_ensures_session_without_caching_failure(self):
         a = self.src.create_account("A", "a@example.com", "pw", "https://m.test")

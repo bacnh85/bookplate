@@ -30,7 +30,7 @@ export function nextSeriesNumber(books) {
     .map((b) => (b && b.series_index != null && b.series_index !== "" ? Number(b.series_index) : NaN))
     .filter((n) => Number.isFinite(n) && n > 0);
   if (!nums.length) return null;
-  const ints = new Set(nums.map((n) => Math.floor(n)).filter((n) => n >= 1));
+  const ints = new Set(nums.filter((n) => Number.isInteger(n) && n >= 1));
   if (!ints.size) return 1;
   const maxInt = Math.max(...ints);
   for (let i = 1; i <= maxInt; i++) {

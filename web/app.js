@@ -10,6 +10,8 @@ import {
   STORE_EXTS,
   STORE_MAX_EMPTY_SKIPS,
   STORE_SOURCES,
+  STORE_SORTS,
+  normalizeSourceKey,
   rowSource,
   createBookStore,
 } from "/js/book_store.js";
@@ -27,6 +29,12 @@ const offlineCache = createOfflineBookCache({
 const downloadQueue = createDownloadQueue({
   transport,
   canFetchQuota: () => Boolean(me_sources.zlib),
+  onJobDone: (job) => {
+    toast(`Downloaded "${job.title || job.zlib_id}"`, "ok");
+    if (currentView === "home" || currentView === "library") {
+      rerenderView();
+    }
+  },
 });
 
 const appStorage = {
@@ -656,17 +664,23 @@ async function loadSeriesGroups() {
       btn.textContent = `Find #${nextNum}`;
       btn.setAttribute("aria-label", `Find ${g.series} #${nextNum}`);
       btn.onclick = () => {
-        if (me_sources.zlib || me_sources.libgen) {
-          const q = `${g.series} ${nextNum}`.trim();
+        if (me_sources.zlib || me_sources.libgen || (Array.isArray(me_sources.items) && me_sources.items.some((i) => i.enabled))) {
+          const firstAuthor = g.books.find((b) => b.authors)?.authors?.split(",")[0]?.trim() || "";
+          const q = `${g.series} ${nextNum} ${firstAuthor}`.trim();
           show("store");
           $("#zlib-search").value = q;
           bookStore.search(q, 1);
         } else {
           const firstAuthor = g.books.find((b) => b.authors)?.authors || "";
+          $("#wl-edit-id").value = "";
           $("#wl-title").value = `${g.series} #${nextNum}`;
           $("#wl-authors").value = firstAuthor;
           $("#wl-isbn").value = "";
+          $("#wl-series").value = g.series;
+          $("#wl-series-index").value = String(nextNum);
           $("#wl-notes").value = `Missing from ${g.series}`;
+          $("#wl-submit").textContent = "Add to wishlist";
+          $("#wl-cancel-edit").hidden = true;
           show("wishlist");
           $("#wl-title").focus();
         }
@@ -2847,12 +2861,49 @@ $("#sd-share-add").onclick = () => { if (sdBook) shareBook(sdBook); };
 /* rows carry `source` from the pluggable registry ("zlibrary" | "libgen").
    Quota lines are z-lib only — LibGen has no account or daily quota. */
 const SOURCES = STORE_SOURCES;
+function storeSourceItems() {
+  if (Array.isArray(me_sources.items) && me_sources.items.length) return me_sources.items;
+  return [
+    { id: "zlibrary", label: "Z-Library", badge: "z-lib", enabled: !!me_sources.zlib, has_quota: true, status: me_sources.zlib ? `Connected${me_sources.zlib_domain ? ` · ${me_sources.zlib_domain}` : ""}` : "Not configured" },
+    { id: "libgen", label: "LibGen", badge: "LibGen", enabled: !!me_sources.libgen, has_quota: false, status: me_sources.libgen ? "Ready" : "Disabled" },
+  ];
+}
+function storeSourceTabId(key) {
+  return key === "all" ? "src-all" : key === "zlib" ? "src-zlib" : key === "libgen" ? "src-libgen" : `src-${key}`;
+}
+function renderSourceTabs() {
+  const wrap = $("#source-toggle");
+  if (!wrap) return;
+  const items = storeSourceItems().filter((it) => it.enabled);
+  const current = bookStore.getSnapshot().source;
+  wrap.innerHTML = "";
+  const addTab = (key, label) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.id = storeSourceTabId(key);
+    btn.className = "btn-ghost";
+    btn.dataset.source = key;
+    btn.textContent = label;
+    btn.classList.toggle("active", current === key);
+    btn.onclick = () => setSource(key);
+    wrap.append(btn);
+  };
+  if (items.length > 1) addTab("all", "All");
+  for (const it of items) {
+    addTab(normalizeSourceKey(it.id), it.label || it.id);
+  }
+}
 function applySourceUI(s) {
-  $("#src-all").classList.toggle("active", s === "all");
-  $("#src-zlib").classList.toggle("active", s === "zlib");
-  $("#src-libgen").classList.toggle("active", s === "libgen");
-  $("#zlib-search").placeholder = s === "libgen" ? "Search LibGen…"
-    : s === "zlib" ? "Search Z-Library…" : "Search all book sources…";
+  const wrap = $("#source-toggle");
+  if (wrap) {
+    wrap.querySelectorAll("button[data-source]").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.source === s);
+    });
+  }
+  const match = storeSourceItems().find((it) => normalizeSourceKey(it.id) === s);
+  $("#zlib-search").placeholder = s === "all"
+    ? "Search all book sources…"
+    : `Search ${match?.label || s}…`;
 }
 function setSource(s, { search = true, persist = true } = {}) {
   const changed = bookStore.setSource(s, { search: false, persist });
@@ -2864,9 +2915,7 @@ function setSource(s, { search = true, persist = true } = {}) {
     if ($("#zlib-search").value.trim()) bookStore.search($("#zlib-search").value, 1);
   }
 }
-$("#src-all").onclick = () => setSource("all");
-$("#src-zlib").onclick = () => setSource("zlib");
-$("#src-libgen").onclick = () => setSource("libgen");
+renderSourceTabs();
 applySourceUI(bookStore.getSnapshot().source);
 
 /* ---------- book store ---------- */
@@ -2923,47 +2972,48 @@ function sourceCard(name, status, extra = "") {
 }
 
 function renderSourceCards() {
-  const s = me_sources, admin = me_role === "admin";
-  const mirrors = Array.isArray(s.libgen_mirrors) ? s.libgen_mirrors : [];
-  let primaryHost = "";
-  if (mirrors.length) {
-    try { primaryHost = new URL(mirrors[0]).host; } catch { primaryHost = mirrors[0]; }
-  }
-  const libgenExtra = mirrors.length > 1
-    ? `${primaryHost} (+${mirrors.length - 1} fallback)`
-    : primaryHost;
-  $("#source-cards").innerHTML =
-    (s.zlib
-      ? sourceCard("Z-Library", `Connected${s.zlib_domain ? ` · ${s.zlib_domain}` : ""}`,
-          `<p class="result-sub" id="store-zlib-quota">Checking daily quota…</p>`)
-      : sourceCard("Z-Library", "Not configured",
-          `<p class="result-sub">${admin
-            ? "Add the shared account under Settings → App settings → Z-Library account."
-            : "Ask the admin to add the shared Z-Library account."}</p>`))
-    + (s.libgen
-      ? sourceCard("LibGen", `Ready${libgenExtra ? ` · ${libgenExtra}` : ""}`,
-          `<p class="result-sub">No account or daily quota required. Automatic mirror failover enabled.</p>`)
-      : sourceCard("LibGen", "Disabled",
-          `<p class="result-sub">${admin
-            ? "Enable LibGen under Settings → App settings → LibGen."
-            : "Ask the admin to enable LibGen."}</p>`));
-  const bothEnabled = !!(s.zlib && s.libgen);
-  $("#src-all").hidden = !bothEnabled;
-  $("#src-zlib").hidden = !s.zlib;
-  $("#src-libgen").hidden = !s.libgen;
-  $("#store-toolbar").hidden = !s.zlib && !s.libgen;
+  const admin = me_role === "admin";
+  const items = storeSourceItems();
+  const enabledItems = items.filter((it) => it.enabled);
+  bookStore.setSources(items);
+  $("#source-cards").innerHTML = items.map((it) => {
+    const key = normalizeSourceKey(it.id);
+    if (key === "zlib") {
+      return it.enabled
+        ? sourceCard(it.label || "Z-Library", it.status || "Connected",
+            `<p class="result-sub" id="store-zlib-quota">Checking daily quota…</p>`)
+        : sourceCard(it.label || "Z-Library", it.status || "Not configured",
+            `<p class="result-sub">${admin
+              ? "Add an account under Settings → Z-Library."
+              : "Ask the admin to add a Z-Library account."}</p>`);
+    }
+    if (key === "libgen") {
+      return it.enabled
+        ? sourceCard(it.label || "LibGen", it.status || "Ready",
+            `<p class="result-sub">No account or daily quota required. Automatic mirror failover enabled.</p>`)
+        : sourceCard(it.label || "LibGen", it.status || "Disabled",
+            `<p class="result-sub">${admin
+              ? "Enable LibGen under Settings → App settings → LibGen."
+              : "Ask the admin to enable LibGen."}</p>`);
+    }
+    return sourceCard(it.label || it.id, it.status || (it.enabled ? "Enabled" : "Disabled"));
+  }).join("");
+  renderSourceTabs();
+  const anyEnabled = enabledItems.length > 0;
+  $("#store-toolbar").hidden = !anyEnabled;
   const stickyBar = $("#store-sticky-bar");
-  if (stickyBar) stickyBar.hidden = !s.zlib && !s.libgen;
-  if (!s.zlib && !s.libgen) {
+  if (stickyBar) stickyBar.hidden = !anyEnabled;
+  if (!anyEnabled) {
     bookStore.reset({ clearQuery: true });
     return;
   }
   const hasSearch = !!$("#zlib-search").value.trim();
   const currentSource = bookStore.getSnapshot().source;
-  if (currentSource === "all" && !bothEnabled) {
-    setSource(s.zlib ? "zlib" : "libgen", { search: hasSearch, persist: false });
-  } else if (currentSource !== "all" && !s[currentSource]) {
-    setSource(bothEnabled ? "all" : (s.zlib ? "zlib" : "libgen"), { search: hasSearch, persist: false });
+  const enabledKeys = new Set(enabledItems.map((it) => normalizeSourceKey(it.id)));
+  if (currentSource === "all" && enabledItems.length < 2) {
+    setSource(normalizeSourceKey(enabledItems[0].id), { search: hasSearch, persist: false });
+  } else if (currentSource !== "all" && !enabledKeys.has(currentSource)) {
+    setSource(enabledItems.length > 1 ? "all" : normalizeSourceKey(enabledItems[0].id), { search: hasSearch, persist: false });
   }
 }
 
@@ -2994,6 +3044,16 @@ if (storeLangSel) {
   }
   storeLangSel.onchange = () => {
     bookStore.setLang(storeLangSel.value, { search: true, query: $("#zlib-search").value });
+  };
+}
+const storeSortSel = $("#store-sort");
+if (storeSortSel) {
+  storeSortSel.innerHTML = STORE_SORTS.map(
+    (s) => `<option value="${esc(s.key)}">${esc(s.label)}</option>`,
+  ).join("");
+  storeSortSel.value = bookStore.getSnapshot().sort || "";
+  storeSortSel.onchange = () => {
+    bookStore.setSort(storeSortSel.value);
   };
 }
 function renderStoreChips() {
@@ -3141,7 +3201,7 @@ function renderStoreFooter(snap) {
 }
 
 function renderRelated(rel) {
-  const key = `${rel.bookId}|${rel.author}|${rel.loading}|${rel.hidden}|${rel.items.map((x) => x.id).join(",")}`;
+  const key = `${rel.bookId}|${rel.author}|${rel.loading}|${rel.hidden}|${rel.items.map((x) => `${x.id}:${x.in_library ? 1 : 0}`).join(",")}`;
   if (key === renderedRelatedKey) return;
   const section = $("#detail-related");
   if (!section) return;
@@ -3165,9 +3225,12 @@ function renderRelated(rel) {
     item.className = "related-item";
     item.title = b.name;
     const coverSrc = storeCoverSrc(b.cover, rowSource(b));
+    const job = downloadQueue.getJob(b.id, rowSource(b));
+    const onShelf = !!(b.in_library || job?.in_library);
     item.innerHTML = `
       ${coverSrc ? `<img loading="lazy" referrerpolicy="no-referrer" src="${esc(coverSrc)}" alt="">` : ""}
-      <span class="related-name">${esc(b.name)}</span>`;
+      <span class="related-name">${esc(b.name)}</span>
+      ${onShelf ? `<span class="badge on-shelf">On shelf ✓</span>` : ""}`;
     item.querySelector("img")?.addEventListener("error", (e) => e.currentTarget.remove());
     item.onclick = () => openDetail(b);
     strip.append(item);
@@ -3180,6 +3243,9 @@ function renderStoreSnapshot(snap) {
   renderStoreChips();
   if (storeLangSel && storeLangSel.value !== snap.lang) {
     storeLangSel.value = snap.lang;
+  }
+  if (storeSortSel && storeSortSel.value !== (snap.sort || "")) {
+    storeSortSel.value = snap.sort || "";
   }
   const errEl = $("#zlib-error");
   if (errEl) {
@@ -3299,12 +3365,45 @@ function ratingLine(r) {
   return `★ ${r.rating || "?"}${r.quality ? ` / ${r.quality}` : ""}`;
 }
 
-const storeCoverSrc = (url, src) => {
+const storeCoverSrc = (url, src, preferFull = false) => {
   const safe = safeHttpUrl(url);
   if (!safe) return "";
-  if (src === "libgen") return `/api/sources/libgen/cover?url=${encodeURIComponent(safe)}`;
+  if (src === "libgen") return `/api/sources/libgen/cover?url=${encodeURIComponent(safe)}${preferFull ? "&full=1" : ""}`;
   return safe;
 };
+
+async function openShelfBookById(bookId) {
+  if (!bookId) return;
+  try {
+    const b = await api(`/api/books/${encodeURIComponent(bookId)}`);
+    if ($("#detail-dialog").open) $("#detail-dialog").close();
+    if ($("#downloads-dialog").open) $("#downloads-dialog").close();
+    openShelfDetail(b);
+  } catch (err) {
+    toast(err.message || "Could not open book", "error");
+  }
+}
+
+async function addStoreItemToWishlist(item, btn) {
+  if (btn) btn.disabled = true;
+  try {
+    await api("/api/wishlist", {
+      method: "POST",
+      json: {
+        title: item.name || item.title || "",
+        authors: item.authors || "",
+        isbn: String(item.isbn || "").split(",")[0].trim(),
+        cover_url: safeHttpUrl(item.cover || ""),
+        source: "store",
+      },
+    });
+    if (btn) btn.textContent = "Wishlisted ✓";
+    toast("Added to wishlist", "ok");
+  } catch (err) {
+    if (btn) btn.disabled = false;
+    toast(err.message || "Failed to add to wishlist", "error");
+  }
+}
 
 function resultRow(r, rank) {
   const row = document.createElement("div");
@@ -3314,6 +3413,7 @@ function resultRow(r, rank) {
   row.dataset.zlibId = String(r.id);
   row.dataset.source = rowSource(r);
   if (r.in_library) row.dataset.inLibrary = "1";
+  if (r.book_id != null) row.dataset.bookId = String(r.book_id);
   const coverSrc = storeCoverSrc(r.cover, rowSource(r));
   const badgeLabel = SOURCES[rowSource(r)]?.badge || r.source || "z-lib";
   row.innerHTML = `
@@ -3335,12 +3435,20 @@ function resultRow(r, rank) {
   row.querySelector("img")?.addEventListener("error", (e) => e.currentTarget.removeAttribute("src"));
   row.onclick = open;
   row.onkeydown = (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); open(); } };
+  const metaEl = row.querySelector(".result-meta");
   const later = document.createElement("button");
   later.className = "btn-ghost queue-add";
   later.type = "button";
   later.title = "Add to download queue";
   later.onclick = async (e) => {
     e.stopPropagation();
+    const job = downloadQueue.getJob(r.id, rowSource(r));
+    const bookId = r.book_id || row.dataset.bookId || job?.book_id;
+    const onShelf = !!(r.in_library || row.dataset.inLibrary === "1" || job?.in_library);
+    if (onShelf && bookId) {
+      openShelfBookById(bookId);
+      return;
+    }
     try {
       const j = await bookStore.enqueueBook(r);
       if (j?.status === "failed") {
@@ -3357,30 +3465,72 @@ function resultRow(r, rank) {
       $("#zlib-error").textContent = err.message;
     }
   };
-  row.querySelector(".result-meta").append(later);
+  metaEl.append(later);
+  const alt = Array.isArray(r.alternatives) ? r.alternatives.find((a) => !a.has_quota) : null;
+  if (alt && !r.in_library) {
+    const altBtn = document.createElement("button");
+    altBtn.className = "btn-ghost queue-alt-add";
+    altBtn.type = "button";
+    altBtn.textContent = `No-quota: ${alt.badge || alt.label || alt.source}`;
+    altBtn.title = `Download from ${alt.label || alt.source} (no daily quota)`;
+    altBtn.onclick = async (e) => {
+      e.stopPropagation();
+      altBtn.disabled = true;
+      try {
+        await bookStore.enqueueBook(alt);
+        altBtn.textContent = `Queued (${alt.badge || alt.source}) ✓`;
+      } catch (err) {
+        altBtn.disabled = false;
+        $("#zlib-error").textContent = err.message;
+      }
+    };
+    metaEl.append(altBtn);
+  }
+  if (!r.in_library) {
+    const wlBtn = document.createElement("button");
+    wlBtn.className = "btn-ghost row-wl-add";
+    wlBtn.type = "button";
+    wlBtn.textContent = "Wishlist";
+    wlBtn.title = "Add to Wishlist";
+    wlBtn.onclick = (e) => {
+      e.stopPropagation();
+      addStoreItemToWishlist(r, wlBtn);
+    };
+    metaEl.append(wlBtn);
+  }
   paintStoreRow(row, r);
   return row;
 }
 
 /* shelf/download state on result rows — the queue button doubles as the state
-   marker (accent when on shelf), patched in place by Download Queue snapshots */
+   marker (accent when on shelf; clickable when book_id is known) */
 function paintStoreRow(row, r) {
-  const job = downloadQueue.getJob(r.id);
+  const src = rowSource(r);
+  const job = downloadQueue.getJob(r.id, src);
   const onShelf = !!(r.in_library || row.dataset.inLibrary === "1" || job?.in_library);
+  const bookId = r.book_id || row.dataset.bookId || job?.book_id;
+  if (bookId != null) row.dataset.bookId = String(bookId);
   const status = onShelf ? "On shelf ✓" : storeStatus(job);
   const later = row.querySelector(".queue-add");
   if (later) {
-    if (status) {
+    if (onShelf) {
+      later.textContent = "On shelf ✓";
+      later.disabled = !bookId;
+      later.title = bookId ? "Open on your Shelf" : "Already on your Shelf";
+    } else if (status) {
       later.textContent = status;
       later.disabled = true;
     } else if (job?.status === "failed") {
       later.textContent = "Failed — retry";
       later.disabled = false;
+    } else if (job?.status === "canceled") {
+      later.textContent = "Canceled — retry";
+      later.disabled = false;
     } else {
       later.textContent = "Get later";
       later.disabled = false;
     }
-    later.classList.toggle("on-shelf", !!status && (onShelf || job?.status === "done"));
+    later.classList.toggle("on-shelf", onShelf);
   }
 }
 
@@ -3391,6 +3541,7 @@ function updateStoreRowStates() {
       id: row.dataset.zlibId,
       source: row.dataset.source,
       in_library: row.dataset.inLibrary === "1",
+      book_id: row.dataset.bookId ? Number(row.dataset.bookId) : null,
     });
   });
 }
@@ -3404,16 +3555,44 @@ function openDetail(r) {
   $("#detail-quota").textContent = "";
   const img = $("#detail-cover");
   img.removeAttribute("src");
-  const coverSrc = storeCoverSrc(r.cover, rowSource(r));
+  const coverSrc = storeCoverSrc(r.cover, rowSource(r), true);
   img.hidden = !coverSrc;
   if (coverSrc) { img.referrerPolicy = "no-referrer"; img.src = coverSrc; }
   img.onerror = () => { img.hidden = true; };
   $("#detail-title").textContent = r.name;
   $("#detail-authors").textContent = r.authors || "—";
   const dl = $("#detail-download");
-  const initOnShelf = !!(r.in_library || downloadQueue.getJob(r.id)?.in_library);
-  dl.disabled = initOnShelf;
+  const initJob = downloadQueue.getJob(r.id, rowSource(r));
+  const initOnShelf = !!(r.in_library || initJob?.in_library);
+  const initBookId = r.book_id || initJob?.book_id;
+  dl.disabled = initOnShelf && !initBookId;
   dl.textContent = initOnShelf ? "On shelf ✓" : "Get later";
+  const altBtn = $("#detail-alt-download");
+  const alt = Array.isArray(r.alternatives) ? r.alternatives.find((a) => !a.has_quota) : null;
+  if (altBtn) {
+    altBtn.hidden = !alt || initOnShelf;
+    if (alt) {
+      altBtn.disabled = false;
+      altBtn.textContent = `Get from ${alt.label || alt.source} (no quota)`;
+      altBtn.onclick = async () => {
+        altBtn.disabled = true;
+        try {
+          await bookStore.enqueueBook(alt);
+          altBtn.textContent = `Queued (${alt.badge || alt.source}) ✓`;
+        } catch (err) {
+          altBtn.disabled = false;
+          $("#detail-error").textContent = err.message;
+        }
+      };
+    }
+  }
+  const wlBtn = $("#detail-wishlist");
+  if (wlBtn) {
+    wlBtn.hidden = initOnShelf;
+    wlBtn.disabled = false;
+    wlBtn.textContent = "Add to wishlist";
+    wlBtn.onclick = () => addStoreItemToWishlist(r, wlBtn);
+  }
   const link = $("#detail-zlib");
   link.hidden = true;  // third-party data: only http(s) becomes clickable
   if (r.url && /^https?:\/\//i.test(r.url)) {
@@ -3450,6 +3629,12 @@ function openDetail(r) {
 
 $("#detail-download").onclick = async () => {
   if (!detailBook) return;
+  const job = downloadQueue.getJob(detailBook.id, rowSource(detailBook));
+  const bookId = detailBook.book_id || job?.book_id;
+  if ((detailBook.in_library || job?.in_library) && bookId) {
+    openShelfBookById(bookId);
+    return;
+  }
   const btn = $("#detail-download");
   btn.disabled = true;
   $("#detail-error").textContent = "";
@@ -3486,14 +3671,19 @@ function barWidth(j) {
 
 function jobStatusLine(j) {
   const bytes = j.bytes_done != null ? ` · ${fmtBytes(j.bytes_done)}${j.bytes_total ? ` / ${fmtBytes(j.bytes_total)}` : ""}` : "";
+  const retryMeta = [];
+  if (j.attempts > 0) retryMeta.push(`attempt ${j.attempts}`);
+  if (j.next_attempt_at) retryMeta.push(`next try ${String(j.next_attempt_at).slice(5, 16)} UTC`);
+  const retrySuffix = retryMeta.length ? ` · ${retryMeta.join(", ")}` : "";
   switch (j.status) {
-    case "queued": return `Queued${j.error ? ` · last error: ${j.error}` : ""}`;
+    case "queued": return `Queued${retrySuffix}${j.error ? ` · last error: ${j.error}` : ""}`;
     case "waiting_quota":
-      return j.error || "Waiting for daily quota — retries automatically";
+      return `${j.error || "Waiting for daily quota — retries automatically"}${retrySuffix}`;
     case "downloading": return `Downloading${j.bytes_total ? ` ${Math.round((j.bytes_done / j.bytes_total) * 100)}%` : ""}${bytes}`;
     case "processing": return "Processing…";
-    case "done": return "On shelf ✓";
-    case "failed": return j.error || "Failed";
+    case "done": return j.in_library === 0 ? "Completed · removed from shelf" : "On shelf ✓";
+    case "canceled": return "Canceled";
+    case "failed": return `${j.error || "Failed"}${retrySuffix}`;
     default: return j.status;
   }
 }
@@ -3502,6 +3692,14 @@ function renderQueue(jobs, activeCount = 0) {
   const list = $("#downloads-list");
   list.innerHTML = "";
   $("#downloads-empty").hidden = jobs.length > 0;
+  const doneCount = jobs.filter((j) => j.status === "done").length;
+  const failedCount = jobs.filter((j) => j.status === "failed").length;
+  const retryBtn = $("#dl-retry-failed");
+  const clearDoneBtn = $("#dl-clear-done");
+  const clearFailedBtn = $("#dl-clear-failed");
+  if (retryBtn) retryBtn.disabled = failedCount === 0;
+  if (clearDoneBtn) clearDoneBtn.disabled = doneCount === 0;
+  if (clearFailedBtn) clearFailedBtn.disabled = failedCount === 0;
   for (const j of jobs) {
     const el = document.createElement("div");
     el.className = "queue-row";
@@ -3520,11 +3718,23 @@ function renderQueue(jobs, activeCount = 0) {
       <div class="queue-actions"></div>`;
     const actions = el.querySelector(".queue-actions");
     el.querySelector("img.queue-cover")?.addEventListener("error", (e) => e.currentTarget.remove());
-    if (j.status === "failed" && j.source !== "annas") {
+    if (j.status === "done" && j.in_library && j.book_id) {
+      const openBtn = document.createElement("button");
+      openBtn.className = "btn-primary"; openBtn.type = "button"; openBtn.textContent = "Open";
+      openBtn.onclick = () => openShelfBookById(j.book_id);
+      actions.append(openBtn);
+    }
+    if ((j.status === "failed" || j.status === "canceled") && j.source !== "annas") {
       const retry = document.createElement("button");
       retry.className = "btn-ghost"; retry.type = "button"; retry.textContent = "Retry";
       retry.onclick = () => downloadQueue.retryJob(j.id).catch(() => {});
       actions.append(retry);
+    }
+    if (["queued", "waiting_quota", "downloading", "processing"].includes(j.status)) {
+      const cancelBtn = document.createElement("button");
+      cancelBtn.className = "btn-ghost"; cancelBtn.type = "button"; cancelBtn.textContent = "Cancel";
+      cancelBtn.onclick = () => downloadQueue.cancelJob(j.id).catch(() => {});
+      actions.append(cancelBtn);
     }
     if (!["downloading", "processing"].includes(j.status)) {
       const rm = document.createElement("button");
@@ -3539,6 +3749,16 @@ function renderQueue(jobs, activeCount = 0) {
   $("#downloads-badge").textContent = activeCount;
 }
 
+$("#dl-retry-failed")?.addEventListener("click", () => {
+  downloadQueue.retryAllFailed().catch((e) => toast(e.message, "error"));
+});
+$("#dl-clear-done")?.addEventListener("click", () => {
+  downloadQueue.clearJobs("completed").catch((e) => toast(e.message, "error"));
+});
+$("#dl-clear-failed")?.addEventListener("click", () => {
+  downloadQueue.clearJobs("failed").catch((e) => toast(e.message, "error"));
+});
+
 function renderQuota(q, quotaLoading = false) {
   if (quotaLoading && !q) return;
   const t = $("#store-zlib-quota"); if (t) t.textContent = q;
@@ -3549,16 +3769,18 @@ function renderQuota(q, quotaLoading = false) {
 function mirrorDetail() {
   if (!detailBook || !$("#detail-dialog").open) return;
   const btn = $("#detail-download");
-  const j = downloadQueue.getJob(detailBook.id);
+  const j = downloadQueue.getJob(detailBook.id, rowSource(detailBook));
+  const bookId = detailBook.book_id || j?.book_id;
   if (detailBook.in_library || j?.in_library) {
     btn.textContent = "On shelf ✓";
-    btn.disabled = true;
+    btn.disabled = !bookId;
     return;
   }
   if (!j) { btn.textContent = "Get later"; btn.disabled = false; return; }
   btn.textContent = {
     queued: "Queued", waiting_quota: "Waiting for quota", downloading: "Downloading…",
     processing: "Processing…", done: "On shelf ✓", failed: "Failed — click to retry",
+    canceled: "Canceled — click to retry",
   }[j.status] || "Get later";
   btn.disabled = !["failed", "canceled"].includes(j.status);  // failed/canceled: click re-enqueues (retry)
 }
@@ -3922,6 +4144,14 @@ $("#home-review-btn")?.addEventListener("click", () => {
 boot();
 
 /* ---------- wishlist ---------- */
+function resetWishlistForm() {
+  $("#wl-form").reset();
+  $("#wl-edit-id").value = "";
+  $("#wl-submit").textContent = "Add to wishlist";
+  $("#wl-cancel-edit").hidden = true;
+}
+$("#wl-cancel-edit")?.addEventListener("click", resetWishlistForm);
+
 async function loadWishlist() {
   $("#wl-error").textContent = "";
   let items = [];
@@ -3962,6 +4192,22 @@ async function loadWishlist() {
       show("store");
       if (q && (me_sources.zlib || me_sources.libgen)) bookStore.search(q, 1);
     };
+    const editBtn = document.createElement("button");
+    editBtn.type = "button";
+    editBtn.className = "btn-ghost";
+    editBtn.textContent = "Edit";
+    editBtn.onclick = () => {
+      $("#wl-edit-id").value = String(it.id);
+      $("#wl-title").value = it.title || "";
+      $("#wl-authors").value = it.authors || "";
+      $("#wl-isbn").value = it.isbn || "";
+      $("#wl-series").value = it.series || "";
+      $("#wl-series-index").value = it.series_index != null ? String(it.series_index) : "";
+      $("#wl-notes").value = it.notes || "";
+      $("#wl-submit").textContent = "Save changes";
+      $("#wl-cancel-edit").hidden = false;
+      $("#wl-title").focus();
+    };
     const rmBtn = document.createElement("button");
     rmBtn.type = "button";
     rmBtn.className = "btn-ghost";
@@ -3972,7 +4218,7 @@ async function loadWishlist() {
         loadWishlist();
       } catch (err) { $("#wl-error").textContent = err.message; }
     };
-    acts.append(findBtn, rmBtn);
+    acts.append(findBtn, editBtn, rmBtn);
     card.append(info, acts);
     box.append(card);
   }
@@ -3983,19 +4229,26 @@ $("#wl-form").onsubmit = async (e) => {
   $("#wl-error").textContent = "";
   const title = $("#wl-title").value.trim();
   if (!title) return;
+  const idxRaw = $("#wl-series-index").value.trim();
+  const payload = {
+    title,
+    authors: $("#wl-authors").value.trim(),
+    isbn: $("#wl-isbn").value.trim(),
+    series: $("#wl-series").value.trim(),
+    series_index: idxRaw === "" ? null : Number(idxRaw),
+    notes: $("#wl-notes").value.trim(),
+  };
+  const editId = $("#wl-edit-id").value.trim();
   try {
-    await api("/api/wishlist", {
-      method: "POST",
-      json: {
-        title,
-        authors: $("#wl-authors").value.trim(),
-        isbn: $("#wl-isbn").value.trim(),
-        notes: $("#wl-notes").value.trim(),
-      },
-    });
-    $("#wl-form").reset();
+    if (editId) {
+      await api(`/api/wishlist/${editId}`, { method: "PATCH", json: payload });
+      toast("Wishlist item updated", "ok");
+    } else {
+      await api("/api/wishlist", { method: "POST", json: payload });
+      toast("Added to wishlist", "ok");
+    }
+    resetWishlistForm();
     loadWishlist();
-    toast("Added to wishlist", "ok");
   } catch (err) { $("#wl-error").textContent = err.message; }
 };
 
@@ -4713,28 +4966,68 @@ $("#admin-font-upload-btn")?.addEventListener("click", async () => {
 });
 
 /* ----- z-library tab ----- */
+let selectedZlibAccountId = 0;
+
+function resetZlibAccountForm() {
+  $("#za-edit-id").value = "";
+  $("#za-label").value = "";
+  $("#za-email").value = "";
+  $("#za-pass").value = "";
+  $("#za-pass").required = true;
+  $("#za-pass").placeholder = "password";
+  $("#za-domain").value = "";
+  $("#za-submit").textContent = "Add & verify";
+  $("#za-cancel").hidden = true;
+}
+$("#za-cancel")?.addEventListener("click", resetZlibAccountForm);
+
 async function loadAdminZlib() {
-  loadZlibAccounts();
+  await loadZlibAccounts();
   loadZlibUsage();
-  api("/api/admin/zlib/limits").then((l) => {
+  api("/api/zlib/limits").then((l) => {
     $("#zlib-admin-quota").textContent = formatQuota(l);
   }).catch((e) => { $("#zlib-admin-quota").textContent = e.message; });
   await loadZlibHistory();
   loadZlibLibrary();
-  loadZlibBooklists();
+}
+
+function zlibAccountQuery(prefix = "?") {
+  return selectedZlibAccountId ? `${prefix}account_id=${encodeURIComponent(selectedZlibAccountId)}` : "";
 }
 
 async function loadZlibAccounts() {
   const box = $("#zlib-accounts");
+  const picker = $("#zlib-account-picker");
   box.innerHTML = "";
   let accs;
   try { accs = await api("/api/admin/zlib/accounts"); } catch (e) { box.textContent = e.message; return; }
+  if (picker) {
+    picker.innerHTML = "";
+    const optDefault = document.createElement("option");
+    optDefault.value = "0";
+    optDefault.textContent = "Pool default (first active)";
+    picker.append(optDefault);
+    for (const a of accs) {
+      const opt = document.createElement("option");
+      opt.value = String(a.id);
+      opt.textContent = `${a.label || a.email_masked}${a.enabled ? "" : " (paused)"}`;
+      picker.append(opt);
+    }
+    if (!accs.some((a) => a.id === selectedZlibAccountId)) selectedZlibAccountId = 0;
+    picker.value = String(selectedZlibAccountId);
+    picker.onchange = () => {
+      selectedZlibAccountId = Number(picker.value) || 0;
+      zhPage = 1;
+      loadZlibHistory();
+      loadZlibLibrary();
+    };
+  }
   if (!accs.length) { box.textContent = "No accounts yet — add one below."; return; }
   const head = document.createElement("div");
   head.className = "admin-grid admin-grid-head";
   head.innerHTML = `<div>Account</div><div>Status</div><div class="g-size">Daily quota</div><div></div>`;
   box.appendChild(head);
-  for (const a of accs) {
+  accs.forEach((a, idx) => {
     const row = document.createElement("div");
     row.className = "admin-grid";
     const quota = a.daily_remaining == null ? "quota unknown — Verify to probe"
@@ -4745,12 +5038,44 @@ async function loadZlibAccounts() {
       <span class="result-sub g-size">${esc(quota)}${a.last_error ? ` · ⚠ ${esc(a.last_error.slice(0, 80))}` : ""}</span>
       <span class="au-actions"></span>`;
     const actions = row.querySelector(".au-actions");
-    const btn = (label, fn, cls = "btn-ghost") => {
+    const btn = (label, fn, cls = "btn-ghost", title = "") => {
       const b = document.createElement("button");
       b.type = "button"; b.className = cls; b.textContent = label;
+      if (title) b.title = title;
       b.onclick = async () => { b.disabled = true; try { await fn(); } catch (e) { adminFail(e); } loadZlibAccounts(); };
       actions.appendChild(b);
+      return b;
     };
+    const up = btn("↑", async () => {
+      const prev = accs[idx - 1];
+      if (!prev) return;
+      const curOrd = a.ord ?? idx;
+      const prevOrd = prev.ord ?? (idx - 1);
+      await api(`/api/admin/zlib/accounts/${a.id}`, { method: "PATCH", json: { ord: prevOrd === curOrd ? idx - 1 : prevOrd } });
+      await api(`/api/admin/zlib/accounts/${prev.id}`, { method: "PATCH", json: { ord: prevOrd === curOrd ? idx : curOrd } });
+    }, "btn-ghost", "Move up");
+    up.disabled = idx === 0;
+    const down = btn("↓", async () => {
+      const nxt = accs[idx + 1];
+      if (!nxt) return;
+      const curOrd = a.ord ?? idx;
+      const nxtOrd = nxt.ord ?? (idx + 1);
+      await api(`/api/admin/zlib/accounts/${a.id}`, { method: "PATCH", json: { ord: nxtOrd === curOrd ? idx + 1 : nxtOrd } });
+      await api(`/api/admin/zlib/accounts/${nxt.id}`, { method: "PATCH", json: { ord: nxtOrd === curOrd ? idx : curOrd } });
+    }, "btn-ghost", "Move down");
+    down.disabled = idx === accs.length - 1;
+    btn("Edit", async () => {
+      $("#za-edit-id").value = String(a.id);
+      $("#za-label").value = a.label || "";
+      $("#za-email").value = a.email || "";
+      $("#za-pass").value = "";
+      $("#za-pass").required = false;
+      $("#za-pass").placeholder = "new password (leave blank to keep)";
+      $("#za-domain").value = a.domain || "";
+      $("#za-submit").textContent = "Save account";
+      $("#za-cancel").hidden = false;
+      $("#za-label").focus();
+    });
     btn("Verify", () => api(`/api/admin/zlib/accounts/${a.id}/verify`, { method: "POST" }));
     btn(a.enabled ? "Pause" : "Resume", () =>
       api(`/api/admin/zlib/accounts/${a.id}`, { method: "PATCH", json: { enabled: !a.enabled } }));
@@ -4759,18 +5084,32 @@ async function loadZlibAccounts() {
       await api(`/api/admin/zlib/accounts/${a.id}`, { method: "DELETE" });
     });
     box.appendChild(row);
-  }
+  });
 }
 
 $("#zlib-account-form").onsubmit = async (e) => {
   e.preventDefault();
+  const editId = $("#za-edit-id").value.trim();
   try {
-    await api("/api/admin/zlib/accounts", { method: "POST", json: {
-      label: $("#za-label").value.trim(), email: $("#za-email").value.trim(),
-      password: $("#za-pass").value, domain: $("#za-domain").value.trim() } });
-    $("#za-pass").value = "";
+    if (editId) {
+      const payload = {
+        label: $("#za-label").value.trim(),
+        email: $("#za-email").value.trim(),
+        domain: $("#za-domain").value.trim(),
+      };
+      if ($("#za-pass").value) payload.password = $("#za-pass").value;
+      await api(`/api/admin/zlib/accounts/${editId}`, { method: "PATCH", json: payload });
+      toast("Account updated", "ok");
+    } else {
+      await api("/api/admin/zlib/accounts", { method: "POST", json: {
+        label: $("#za-label").value.trim(), email: $("#za-email").value.trim(),
+        password: $("#za-pass").value, domain: $("#za-domain").value.trim() } });
+      toast("Account added", "ok");
+    }
+    resetZlibAccountForm();
     adminError("");
     loadZlibAccounts(); loadZlibUsage();
+    api("/api/zlib/limits").then((l) => { $("#zlib-admin-quota").textContent = formatQuota(l); }).catch(() => {});
   } catch (err) { adminFail(err); }
 };
 
@@ -4822,7 +5161,7 @@ async function loadZlibHistory() {
   const box = $("#zlib-history");
   box.innerHTML = "";
   let h;
-  try { h = await api(`/api/admin/zlib/history?page=${zhPage}`); } catch (e) {
+  try { h = await api(`/api/admin/zlib/history?page=${zhPage}${zlibAccountQuery("&")}`); } catch (e) {
     box.textContent = e.message; return;
   }
   zhPage = h.page; zhTotal = h.total_pages || 1;
@@ -4835,19 +5174,10 @@ async function loadZlibLibrary() {
   const box = $("#zlib-library");
   box.innerHTML = "";
   let lib;
-  try { lib = await api("/api/admin/zlib/library"); } catch (e) { box.textContent = e.message; return; }
+  try { lib = await api(`/api/admin/zlib/library${zlibAccountQuery("?")}`); } catch (e) { box.textContent = e.message; return; }
   if (!lib.available) { box.textContent = "Not available via API — tracked upstream (heartleo/zlib)."; return; }
   for (const b of lib.items) box.appendChild(bookRow(b, "Download"));
   if (!lib.items.length) box.textContent = "No saved books in the z-lib account.";
-}
-
-async function loadZlibBooklists() {
-  const box = $("#zlib-booklists");
-  box.innerHTML = "";
-  let bl;
-  try { bl = await api("/api/admin/zlib/booklists"); } catch (e) { box.textContent = e.message; return; }
-  if (!bl.available) { box.textContent = "Not available via API — tracked upstream (heartleo/zlib)."; return; }
-  for (const b of bl.items) box.appendChild(bookRow(b, ""));
 }
 
 /* ---------- Phase 4: Reading goals, Trash, Admin Maintenance & Audit ---------- */

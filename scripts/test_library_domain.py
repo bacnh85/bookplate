@@ -341,9 +341,56 @@ class LibraryShelfTests(unittest.TestCase):
         self.assertEqual(len(library.list_wishlist(alice["id"])), 1)
         self.assertEqual(library.list_wishlist(bob["id"]), [])
 
+        # Update wishlist item (partial fields + validation + isolation)
+        updated = library.update_wishlist_item(
+            alice["id"],
+            item["id"],
+            title="  Hyperion (Revised) ",
+            series_index=1.5,
+            notes="Top priority",
+        )
+        self.assertEqual(updated["title"], "Hyperion (Revised)")
+        self.assertEqual(updated["series_index"], 1.5)
+        self.assertEqual(updated["notes"], "Top priority")
+        self.assertEqual(updated["authors"], "Dan Simmons")
         with self.assertRaises(errors.NotFoundError):
-            library.delete_wishlist_item(bob["id"], item["id"])
-        self.assertEqual(library.delete_wishlist_item(alice["id"], item["id"]), {"ok": True})
+            library.update_wishlist_item(bob["id"], item["id"], notes="hijack")
+        with self.assertRaises(errors.ValidationError):
+            library.update_wishlist_item(alice["id"], item["id"], title="   ")
+
+        # Auto-fulfill removes matching items for this user only (via ingestion.ingest_path)
+        import asyncio
+        from app import ingestion
+
+        bob_item = library.create_wishlist_item(
+            bob["id"],
+            title="Hyperion",
+            authors="Dan Simmons",
+            isbn="9780553283686",
+            source="store",
+        )
+        self.assertEqual(bob_item["source"], "store")
+        pdf_bytes = b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\ntrailer\n<<>>\n%%EOF\n"
+
+        async def _fake_meta(_path, _orig):
+            return {
+                "title": "Hyperion", "authors": "Simmons, Dan", "isbn": "0553283685",
+                "language": "en", "categories": "", "description": "", "year": 1989,
+                "series": "Hyperion Cantos", "series_index": 1.0, "cover": None, "cover_ext": None,
+            }
+
+        asyncio.run(ingestion.ingest_bytes(pdf_bytes, "hyperion.pdf", "upload", alice["id"], metadata_builder=_fake_meta))
+        self.assertEqual(library.list_wishlist(alice["id"]), [])
+        # Bob's wishlist entry is untouched until Bob acquires the book
+        self.assertEqual(len(library.list_wishlist(bob["id"])), 1)
+        # Dedup branch also auto-fulfills for Bob
+        asyncio.run(ingestion.ingest_bytes(pdf_bytes, "hyperion.pdf", "upload", bob["id"], metadata_builder=_fake_meta))
+        self.assertEqual(library.list_wishlist(bob["id"]), [])
+
+        item2 = library.create_wishlist_item(alice["id"], title="Fallback Delete", authors="Someone")
+        with self.assertRaises(errors.NotFoundError):
+            library.delete_wishlist_item(bob["id"], item2["id"])
+        self.assertEqual(library.delete_wishlist_item(alice["id"], item2["id"]), {"ok": True})
         self.assertEqual(library.list_wishlist(alice["id"]), [])
 
     def test_prepare_book_download_and_filename_sanitization(self):

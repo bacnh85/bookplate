@@ -18,7 +18,7 @@ from fastapi import BackgroundTasks, Body, FastAPI, File, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 
-from . import ai, broadcast, collections, db, download_queue, errors, ingest_watch, ingestion, kindle, library, metadata, notebook, oidc, reading_activity, services, settings, sharing
+from . import ai, broadcast, collections, db, download_queue, errors, ingest_watch, ingestion, kindle, library, metadata, notebook, oidc, reading_activity, services, settings, sharing, shelf_matcher
 from .assets import AssetDelivery
 from .sources import SourceConfigError, SourceError, SourceQuotaExhausted, SourceUnavailable, libgen_source, parse_size, registry, zlib_source
 from .sources.libgen import DEFAULT_MIRRORS as LIBGEN_DEFAULT_MIRRORS, validate_mirror_urls
@@ -72,7 +72,11 @@ async def lifespan(_app: FastAPI):
         con.execute("UPDATE download_jobs SET status='queued', next_attempt_at=NULL "
                     "WHERE status IN ('downloading','processing')")
     broadcast.recover_interrupted_broadcasts()
-    worker = asyncio.create_task(download_worker())
+    zlib_source.hydrate_quotas()
+    workers = [
+        asyncio.create_task(download_worker(src.id, round_robin=src.has_quota))
+        for src in registry.all()
+    ]
     poller = asyncio.create_task(zlib_source.run_quota_poller())
     watcher = asyncio.create_task(ingest_watch.ingest_watcher())
     bc_worker = asyncio.create_task(broadcast.broadcast_worker())
@@ -83,15 +87,17 @@ async def lifespan(_app: FastAPI):
     bc_worker.cancel()
     watcher.cancel()
     poller.cancel()
-    worker.cancel()
+    for w in workers:
+        w.cancel()
     with suppress(asyncio.CancelledError):
         await bc_worker
     with suppress(asyncio.CancelledError):
         await watcher
     with suppress(asyncio.CancelledError):
         await poller
-    with suppress(asyncio.CancelledError):
-        await worker
+    for w in workers:
+        with suppress(asyncio.CancelledError):
+            await w
 
 
 app = FastAPI(title="Ebook Manager", lifespan=lifespan)
@@ -1073,46 +1079,49 @@ def send_to_kindle(book_id: int, req: KindleSendReq, user=UserDep):
 # ---------- book store sources (Z-Library, LibGen, pluggable registry) ----------
 
 def _mark_shelf_rows(user_id: int, results: list[dict]) -> list[dict]:
-    """Cross-check visible library books by zlib_id OR lowercase md5 so results
-    already on the user's shelf from any source show 'On shelf ✓'."""
+    """Cross-check visible library books by zlib_id, lowercase md5, or
+    shelf_matcher (ISBN / title+author) so uploads and cross-source editions
+    show 'On shelf ✓' with their shelf book_id."""
     if not results:
         return results
-    raw_ids = list({str(r.get("id") or "").strip() for r in results if str(r.get("id") or "").strip()})
-    if not raw_ids:
-        return results
-    lower_md5s = [i.lower() for i in raw_ids if re.fullmatch(r"[a-fA-F0-9]{32}", i)]
-    params: dict = {"uid": user_id}
-    clauses = []
-    id_ph = []
-    for idx, rid in enumerate(raw_ids):
-        k = f"id_{idx}"
-        params[k] = rid
-        id_ph.append(f":{k}")
-    clauses.append(f"b.zlib_id IN ({', '.join(id_ph)})")
-    if lower_md5s:
-        m_ph = []
-        for idx, m in enumerate(lower_md5s):
-            k = f"m_{idx}"
-            params[k] = m
-            m_ph.append(f":{k}")
-        clauses.append(f"(b.md5 IS NOT NULL AND b.md5 != '' AND b.md5 IN ({', '.join(m_ph)}))")
-    by_zid: dict[str, int] = {}
-    by_md5: dict[str, int] = {}
     with db.conn() as con:
         rows = con.execute(
-            f"""SELECT b.id, b.zlib_id, b.md5 FROM books b
-               WHERE b.id IN ({services.visible_book_ids_sql(':uid')})
-                 AND ({' OR '.join(clauses)})""",
-            params,
+            f"""SELECT b.id, b.title, b.norm_title, b.authors, b.isbn,
+                       b.zlib_id, b.md5
+                FROM books b
+                WHERE b.id IN ({services.visible_book_ids_sql('?')})
+                ORDER BY b.id ASC""",
+            (user_id, user_id, user_id),
         ).fetchall()
+    if not rows:
+        return results
+    by_zid: dict[str, int] = {}
+    by_md5: dict[str, int] = {}
+    shelf_dicts: list[dict] = []
     for row in rows:
-        if row["zlib_id"]:
-            by_zid.setdefault(str(row["zlib_id"]), row["id"])
-        if row["md5"]:
-            by_md5.setdefault(str(row["md5"]).lower(), row["id"])
+        d = dict(row)
+        shelf_dicts.append(d)
+        if d.get("zlib_id"):
+            by_zid.setdefault(str(d["zlib_id"]), d["id"])
+        if d.get("md5"):
+            by_md5.setdefault(str(d["md5"]).lower(), d["id"])
+    index = shelf_matcher.build_shelf_index(shelf_dicts)
     for r in results:
         rid = str(r.get("id") or "").strip()
         bid = by_zid.get(rid) or by_md5.get(rid.lower())
+        if bid is None:
+            raw_isbn = r.get("isbn")
+            isbns = [raw_isbn] if isinstance(raw_isbn, str) else (raw_isbn or ())
+            if isinstance(raw_isbn, str) and "," in raw_isbn:
+                isbns = [p.strip() for p in raw_isbn.split(",") if p.strip()]
+            matched = shelf_matcher.match_book(
+                index,
+                isbns=isbns,
+                title=str(r.get("name") or r.get("title") or ""),
+                authors=str(r.get("authors") or ""),
+            )
+            if matched is not None:
+                bid = matched["id"]
         if bid is not None:
             r["in_library"] = True
             r["book_id"] = bid
@@ -1149,9 +1158,28 @@ def sources_queue_list(user=UserDep):
     return {"jobs": download_queue.list_queue(user["id"])}
 
 
+@app.delete("/api/sources/queue")
+def sources_queue_clear(status: str = "done", user=UserDep):
+    return download_queue.clear_queue_jobs(user["id"], status)
+
+
+@app.post("/api/sources/queue/retry-failed")
+def sources_queue_retry_failed(user=UserDep):
+    return download_queue.retry_all_failed(user["id"])
+
+
 @app.delete("/api/sources/queue/{job_id}")
 def sources_queue_remove(job_id: int, user=UserDep):
     return download_queue.remove_queue_job(user["id"], job_id)
+
+
+@app.post("/api/sources/queue/{job_id}/cancel")
+def sources_queue_cancel(job_id: int, user=UserDep):
+    res = download_queue.cancel_queue_job(user["id"], job_id)
+    task = _ACTIVE_JOB_TASKS.get(job_id)
+    if task is not None and not task.done():
+        task.cancel()
+    return res
 
 
 @app.post("/api/sources/queue/{job_id}/retry")
@@ -1160,11 +1188,11 @@ def sources_queue_retry(job_id: int, user=UserDep):
 
 
 @app.get("/api/sources/libgen/cover")
-async def libgen_cover_proxy(url: str, user=UserDep):
+async def libgen_cover_proxy(url: str, full: int = 0, user=UserDep):
     """Proxy LibGen cover images with the required Referer header (LibGen serves
     HTTP 200 Content-Length: 0 to hotlinked browser requests). Host-restricted to
     configured/default LibGen mirrors."""
-    fetched = await libgen_source.fetch_cover(url)
+    fetched = await libgen_source.fetch_cover(url, prefer_full=bool(full))
     if not fetched:
         raise HTTPException(404, "cover not available")
     data, ext = fetched
@@ -1260,9 +1288,28 @@ def zlib_queue(user=UserDep):
     return {"jobs": download_queue.list_queue(user["id"])}
 
 
+@app.delete("/api/zlib/queue")
+def zlib_queue_clear(status: str = "done", user=UserDep):
+    return download_queue.clear_queue_jobs(user["id"], status)
+
+
+@app.post("/api/zlib/queue/retry-failed")
+def zlib_queue_retry_failed(user=UserDep):
+    return download_queue.retry_all_failed(user["id"])
+
+
 @app.delete("/api/zlib/queue/{job_id}")
 def zlib_queue_remove(job_id: int, user=UserDep):
     return download_queue.remove_queue_job(user["id"], job_id)
+
+
+@app.post("/api/zlib/queue/{job_id}/cancel")
+def zlib_queue_cancel(job_id: int, user=UserDep):
+    res = download_queue.cancel_queue_job(user["id"], job_id)
+    task = _ACTIVE_JOB_TASKS.get(job_id)
+    if task is not None and not task.done():
+        task.cancel()
+    return res
 
 
 @app.post("/api/zlib/queue/{job_id}/retry")
@@ -1741,6 +1788,7 @@ class ZlibAccountPatch(BaseModel):
     password: str | None = None  # empty string = no-op; None = untouched
     domain: str | None = None
     enabled: bool | None = None
+    ord: int | None = None
 
 
 @app.post("/api/admin/zlib/accounts")
@@ -1832,13 +1880,12 @@ async def admin_zlib_booklists(account_id: int = 0, admin=AdminDep):
         raise HTTPException(503, str(e))
 
 
-# ---------- download queue worker ----------
+# ---------- per-source download queue workers (ADR 0003) ----------
 
-# ponytail: sequential worker is deliberate — one shared z-lib account; parallel
-# downloads would burn quota and stress mirrors. Revisit only with per-account keys.
 QUOTA_RECHECK_MIN = 30  # re-poll daily_remaining this often while quota is exhausted
 MAX_ATTEMPTS = 3
 BACKOFF_MIN = (5, 30)   # retry delay after attempt 1, 2
+_ACTIVE_JOB_TASKS: dict[int, asyncio.Task] = {}
 
 
 def _job_update(job_id: int, **fields) -> None:
@@ -1846,25 +1893,6 @@ def _job_update(job_id: int, **fields) -> None:
     with db.conn() as con:
         con.execute(f"UPDATE download_jobs SET {cols}, updated_at=? WHERE id=?",
                     (*fields.values(), download_queue.now_str(), job_id))
-
-
-def _claim_next_job() -> dict | None:
-    """Atomically mark the oldest due job as downloading; None when idle.
-    Also reclaims 'downloading' rows gone stale (15 min without an updated_at
-    touch — active downloads bump it every second), so a job whose requeue
-    update was lost to a DB hiccup self-heals instead of stranding."""
-    with db.conn() as con:
-        row = con.execute(
-            """SELECT * FROM download_jobs
-               WHERE (status IN ('queued','waiting_quota')
-                      AND (next_attempt_at IS NULL OR next_attempt_at <= ?))
-                  OR (status IN ('downloading','processing') AND updated_at < ?)
-               ORDER BY id LIMIT 1""", (download_queue.now_str(), download_queue.now_str(-15))).fetchone()
-        if not row:
-            return None
-        con.execute("UPDATE download_jobs SET status='downloading', updated_at=? WHERE id=?",
-                    (download_queue.now_str(), row["id"]))
-        return dict(row)
 
 
 def _job_backoff(jid: int, job: dict, e: Exception) -> None:
@@ -1923,7 +1951,11 @@ async def _run_job(job: dict) -> None:
                     error=str(e)[:300], bytes_done=None, bytes_total=None)
         return
     except SourceUnavailable as e:
+        if download_queue.is_job_canceled(jid):
+            return
         _job_backoff(jid, job, e)
+        return
+    if download_queue.is_job_canceled(jid):
         return
     _job_update(jid, status="processing", bytes_done=None, bytes_total=None)
     ext = Path(meta["_filename"]).suffix.lower().lstrip(".") or job["ext"]
@@ -1981,24 +2013,37 @@ async def _run_job(job: dict) -> None:
     except errors.ValidationError as e:
         _job_update(jid, status="failed", error=str(e), next_attempt_at=None)
         return
+    if download_queue.is_job_canceled(jid):
+        return
     _job_update(jid, status="done", error="")
 
 
-async def download_worker():
+async def download_worker(source_id: str | None = None, *, round_robin: bool = False):
     while True:
         job = None
         try:
-            job = _claim_next_job()
+            job = download_queue.claim_next_job(source_id, round_robin=round_robin)
             if job:
+                jid = job["id"]
+                task = asyncio.create_task(_run_job(job))
+                _ACTIVE_JOB_TASKS[jid] = task
                 try:  # a poisoned job must fail alone, never kill the queue task
-                    await _run_job(job)
+                    await task
+                except asyncio.CancelledError:
+                    if not download_queue.is_job_canceled(jid):
+                        raise
                 except Exception as e:  # noqa: BLE001
-                    _job_update(job["id"], status="failed", error=str(e)[:300], next_attempt_at=None)
+                    if not download_queue.is_job_canceled(jid):
+                        _job_update(jid, status="failed", error=str(e)[:300], next_attempt_at=None)
+                finally:
+                    _ACTIVE_JOB_TASKS.pop(jid, None)
             else:
                 await asyncio.sleep(5)
+        except asyncio.CancelledError:
+            raise
         except Exception as e:  # noqa: BLE001 — DB hiccup etc: never let the queue task die
-            print(f"download_worker: {e!r}", flush=True)
-            if job:  # claim happened before the failure — put it back for a later pass
+            print(f"download_worker({source_id or 'all'}): {e!r}", flush=True)
+            if job and not download_queue.is_job_canceled(job["id"]):
                 try:
                     _job_update(job["id"], status="queued", next_attempt_at=download_queue.now_str(1))
                 except Exception:

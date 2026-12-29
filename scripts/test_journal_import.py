@@ -304,6 +304,18 @@ class JournalAndImportTests(unittest.TestCase):
 
         self.assertEqual(len(self.client.get("/api/wishlist", headers=self.h1).json()), 1)
         self.assertEqual(len(self.client.get("/api/wishlist", headers=self.h2).json()), 0)
+        # PATCH /api/wishlist/{id}
+        p_other = self.client.patch(f"/api/wishlist/{wid}", headers=self.h2, json={"notes": "nope"})
+        self.assertEqual(p_other.status_code, 404)
+        p_ok = self.client.patch(
+            f"/api/wishlist/{wid}",
+            headers=self.h1,
+            json={"series": "Hainish Cycle", "series_index": 4, "notes": "Updated note"},
+        )
+        self.assertEqual(p_ok.status_code, 200)
+        self.assertEqual(p_ok.json()["series"], "Hainish Cycle")
+        self.assertEqual(p_ok.json()["series_index"], 4.0)
+        self.assertEqual(p_ok.json()["notes"], "Updated note")
         self.assertEqual(self.client.delete(f"/api/wishlist/{wid}", headers=self.h2).status_code, 404)
         self.assertEqual(self.client.delete(f"/api/wishlist/{wid}", headers=self.h1).status_code, 200)
         self.assertEqual(len(self.client.get("/api/wishlist", headers=self.h1).json()), 0)

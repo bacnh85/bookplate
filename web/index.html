@@ -179,7 +179,7 @@ addEventListener("load", () => setTimeout(() => {
           <div class="source-cards" id="source-cards"></div>
           <div class="store-sticky-bar" id="store-sticky-bar">
             <div class="toolbar" id="store-toolbar">
-              <div class="source-toggle" role="group" aria-label="Search source">
+              <div class="source-toggle" id="source-toggle" role="group" aria-label="Search source">
                 <button type="button" id="src-all" class="btn-ghost active">All</button>
                 <button type="button" id="src-zlib" class="btn-ghost">Z-Library</button>
                 <button type="button" id="src-libgen" class="btn-ghost">LibGen</button>
@@ -192,12 +192,17 @@ addEventListener("load", () => setTimeout(() => {
                 <option value="fr">French</option>
                 <option value="de">German</option>
                 <option value="es">Spanish</option>
+                <option value="ru">Russian</option>
                 <option value="zh">Chinese</option>
                 <option value="ja">Japanese</option>
-                <option value="ru">Russian</option>
+                <option value="ko">Korean</option>
                 <option value="it">Italian</option>
                 <option value="pt">Portuguese</option>
+                <option value="nl">Dutch</option>
+                <option value="pl">Polish</option>
+                <option value="ar">Arabic</option>
               </select>
+              <select id="store-sort" aria-label="Sort results"></select>
             </div>
             <div class="store-subbar">
               <div class="chips" id="store-chips" role="group" aria-label="Format filter"></div>
@@ -271,11 +276,15 @@ addEventListener("load", () => setTimeout(() => {
             <span class="result-sub" id="wishlist-count"></span>
           </div>
           <form id="wl-form" class="wl-form">
+            <input type="hidden" id="wl-edit-id" value="">
             <input type="text" id="wl-title" placeholder="Title" maxlength="500" required>
             <input type="text" id="wl-authors" placeholder="Authors (optional)" maxlength="500">
             <input type="text" id="wl-isbn" placeholder="ISBN (optional)" maxlength="64">
+            <input type="text" id="wl-series" placeholder="Series (optional)" maxlength="300">
+            <input type="number" id="wl-series-index" placeholder="#" step="any" min="0" aria-label="Series number">
             <input type="text" id="wl-notes" placeholder="Notes (optional)" maxlength="4000">
-            <button class="btn-primary" type="submit">Add to wishlist</button>
+            <button class="btn-primary" id="wl-submit" type="submit">Add to wishlist</button>
+            <button class="btn-ghost" id="wl-cancel-edit" type="button" hidden>Cancel</button>
           </form>
           <div class="error-line" id="wl-error" role="alert"></div>
           <div id="wishlist-list" class="wl-list"></div>
@@ -580,12 +589,18 @@ addEventListener("load", () => setTimeout(() => {
             <p class="result-sub">The pool rotates accounts that still have daily quota. Each login is one-time: the session persists until it expires. Every snapshot, reset and download is recorded in the usage ledger below.</p>
             <div id="zlib-accounts" class="admin-table"></div>
             <form id="zlib-account-form" class="admin-row">
+              <input type="hidden" id="za-edit-id" value="">
               <input type="text" id="za-label" placeholder="label (optional)">
               <input type="email" id="za-email" placeholder="z-lib account email" required>
               <input type="password" id="za-pass" placeholder="password" autocomplete="new-password" required>
               <input type="url" id="za-domain" placeholder="mirror, e.g. https://z-lib.gd">
-              <button class="btn-primary" type="submit">Add &amp; verify</button>
+              <button class="btn-primary" id="za-submit" type="submit">Add &amp; verify</button>
+              <button class="btn-ghost" id="za-cancel" type="button" hidden>Cancel</button>
             </form>
+            <div class="admin-row" style="align-items:center;margin-top:12px">
+              <label for="zlib-account-picker" class="result-sub">Inspect account:</label>
+              <select id="zlib-account-picker" aria-label="Account for history and library"></select>
+            </div>
             <h3>Download history</h3>
             <div class="admin-pager"><button class="btn-ghost" id="zh-prev" type="button">←</button>
               <span id="zh-page" class="result-sub"></span>
@@ -593,8 +608,6 @@ addEventListener("load", () => setTimeout(() => {
             <div id="zlib-history" class="admin-table"></div>
             <h3>My library</h3>
             <div id="zlib-library" class="admin-table"></div>
-            <h3>Booklists</h3>
-            <div id="zlib-booklists" class="admin-table"></div>
             <h3>Usage ledger</h3>
             <div id="zlib-usage" class="admin-table"></div>
           </section>
@@ -806,6 +819,8 @@ addEventListener("load", () => setTimeout(() => {
       <div id="detail-authors" class="detail-authors"></div>
       <div class="detail-actions">
         <button class="btn-primary" id="detail-download" type="button">Download</button>
+        <button class="btn-ghost" id="detail-alt-download" type="button" hidden></button>
+        <button class="btn-ghost" id="detail-wishlist" type="button">Add to wishlist</button>
         <a class="btn-ghost" id="detail-zlib" target="_blank" rel="noopener" hidden>Open on Z-Library</a>
       </div>
       <div id="detail-quota" class="result-sub"></div>
@@ -824,6 +839,11 @@ addEventListener("load", () => setTimeout(() => {
   <button class="btn-ghost detail-close" id="downloads-close" type="button" aria-label="Close">✕</button>
   <h2>Downloads</h2>
   <div id="downloads-quota" class="result-sub"></div>
+  <div class="au-actions" id="downloads-bulk" style="margin:8px 0">
+    <button type="button" class="btn-ghost" id="dl-retry-failed">Retry all failed</button>
+    <button type="button" class="btn-ghost" id="dl-clear-done">Clear completed</button>
+    <button type="button" class="btn-ghost" id="dl-clear-failed">Clear failed</button>
+  </div>
   <div id="downloads-list"></div>
   <div class="empty" id="downloads-empty" hidden>Nothing queued.<small>Use the Book Store, then "Get later" on a result.</small></div>
 </dialog>

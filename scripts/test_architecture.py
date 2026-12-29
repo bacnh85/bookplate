@@ -60,7 +60,6 @@ ALLOWED_TEST_PRIVATE_ACCESS = {
     ("scripts/test_oidc.py", "auth._user_from_basic"),
     ("scripts/test_oidc.py", "oidc._discovery_cache"),
     ("scripts/test_oidc.py", "oidc._states"),
-    ("scripts/test_phase2.py", "main._claim_next_job"),
     ("scripts/test_phase2.py", "storage._LIN_LOCKS"),
     ("scripts/test_phase2.py", "storage._MAX_LIN_LOCKS"),
     ("scripts/test_phase2.py", "storage._get_lin_lock"),

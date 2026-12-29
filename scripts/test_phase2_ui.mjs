@@ -46,6 +46,8 @@ assert.equal(nextSeriesNumber([{ series_index: 1 }, { series_index: 2 }]), 3);
 assert.equal(nextSeriesNumber([{ series_index: 1 }, { series_index: 3 }]), 2);
 assert.equal(nextSeriesNumber([{ series_index: 2 }, { series_index: 3 }]), 1);
 assert.equal(nextSeriesNumber([{ series_index: 1 }, { series_index: 1.5 }, { series_index: 2 }]), 3);
+assert.equal(nextSeriesNumber([{ series_index: 1.5 }]), 1);
+assert.equal(nextSeriesNumber([{ series_index: 1.5 }, { series_index: 2 }]), 1);
 assert.equal(nextSeriesNumber([{ series_index: 0.5 }]), 1);
 assert.equal(nextSeriesNumber([{ series_index: -2 }, { series_index: 0 }, { series_index: "abc" }, { series_index: Infinity }]), null);
 assert.equal(nextSeriesNumber([{ series_index: 1e9 }]), 1);

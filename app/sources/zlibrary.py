@@ -254,6 +254,7 @@ class ZLibrarySource(BookSource):
     PROFILE_TTL = 600.0
     DEFAULT_DOMAIN = "https://z-lib.gd"
     QUOTA_ERR = re.compile(r"limit|quota|exceeded|daily|no file link", re.I)
+    EAPI_FAIL_TTL = 600.0
     LIBRARY_CANDIDATES = [
         "/eapi/user/book/bookmarks",
         "/eapi/user/book/saved",
@@ -280,7 +281,7 @@ class ZLibrarySource(BookSource):
         self._utc_now = utc_now_fn or (lambda: datetime.now(timezone.utc))
         self._lock = asyncio.Lock()
         self._quota: dict[int, dict] = {}
-        self._eapi_winners: dict[str, str | None] = {}
+        self._eapi_winners: dict[tuple[int, str, str], tuple[str | None, float | None]] = {}
         self._rr_next = 0
 
     def set_transport(self, transport: ZlibTransport) -> ZlibTransport:
@@ -539,6 +540,41 @@ class ZLibrarySource(BookSource):
             return q
         return None
 
+    def hydrate_quotas(self) -> int:
+        """Warm in-memory ``_quota`` from today's latest ``zlib_usage`` rows so
+        restarts never display '0 of 0' before the first live CLI poll completes.
+        Entries are marked stale for ``PROFILE_TTL`` so the poller still refreshes them."""
+        today = self._utc_now().strftime("%Y-%m-%d")
+        hydrated = 0
+        accs = self.enabled_accounts()
+        if not accs:
+            return 0
+        with db.conn() as con:
+            for a in accs:
+                aid = int(a["id"])
+                if aid in self._quota:
+                    continue
+                row = con.execute(
+                    """SELECT ts, daily_allowed, daily_remaining, daily_amount
+                       FROM zlib_usage
+                       WHERE account_id=? AND daily_allowed IS NOT NULL AND daily_remaining IS NOT NULL
+                         AND substr(ts, 1, 10) = ?
+                       ORDER BY id DESC LIMIT 1""",
+                    (aid, today),
+                ).fetchone()
+                if not row:
+                    continue
+                entry = self._build_quota_entry(
+                    int(row["daily_allowed"]),
+                    int(row["daily_remaining"]),
+                    amount=row["daily_amount"],
+                    now=self._utc_now(),
+                )
+                entry["checked_at"] = self._now() - self.PROFILE_TTL - 1.0
+                self._quota[aid] = entry
+                hydrated += 1
+        return hydrated
+
     def pool_exhausted(self) -> str | None:
         accs = self.enabled_accounts()
         if not accs:
@@ -614,7 +650,7 @@ class ZLibrarySource(BookSource):
         if not self._transport.is_available():
             raise SourceConfigError(
                 "zlib CLI not installed — brew install heartleo/tap/zlib, then "
-                "configure an account in Admin → Z-Library Accounts"
+                "configure an account in Settings → Z-Library"
             )
 
     def _has_creds(self, ctx: AccountContext) -> bool:
@@ -684,7 +720,7 @@ class ZLibrarySource(BookSource):
                 + (
                     " — all doctor-reported healthy mirrors failed too"
                     if alt
-                    else " — run `zlib doctor --eapi` and set a healthy mirror in Admin → Settings"
+                    else " — run `zlib doctor --eapi` and set a healthy mirror in Settings → Z-Library"
                 )
             )
             if _classify_auth_error(raw_err):
@@ -1032,11 +1068,15 @@ class ZLibrarySource(BookSource):
     ) -> dict:
         row = self._resolve_account(account_id)
         ctx = self.account_context(row)
-        if kind in self._eapi_winners:
-            winner = self._eapi_winners[kind]
-            if winner:
-                return await self._eapi_call(ctx, winner, page)
-            return {"available": False}
+        cache_key = (ctx.id, self._effective_domain(ctx).rstrip("/"), kind)
+        cached = self._eapi_winners.get(cache_key)
+        if cached is not None:
+            winner, expires_at = cached
+            if expires_at is None or self._now() < expires_at:
+                if winner:
+                    return await self._eapi_call(ctx, winner, page)
+                return {"available": False}
+            self._eapi_winners.pop(cache_key, None)
         s = await self._ensure_eapi_session(ctx)
         if not s:
             return {"available": False}
@@ -1064,7 +1104,7 @@ class ZLibrarySource(BookSource):
                 elif self._looks_auth_error(text, status):
                     auth_err = True
             if winner:
-                self._eapi_winners[kind] = winner
+                self._eapi_winners[cache_key] = (winner, None)
                 return await self._eapi_call(ctx, winner, page)
             if auth_err and attempt == 1:
                 try:
@@ -1075,7 +1115,7 @@ class ZLibrarySource(BookSource):
                     return {"available": False}
                 continue
             break
-        self._eapi_winners[kind] = None
+        self._eapi_winners[cache_key] = (None, self._now() + self.EAPI_FAIL_TTL)
         return {"available": False}
 
     async def library(self, page: int = 1, account_id: int | None = None) -> dict:
@@ -1132,15 +1172,12 @@ class ZLibrarySource(BookSource):
                     )
                 self.clear_error(fresh["id"])
                 break
-            except (_AccountAuthError, SourceConfigError) as e:
+            except (_AccountAuthError, SourceConfigError, SourceUnavailable) as e:
                 if isinstance(e, SourceConfigError) and not self._transport.is_available():
                     raise
                 last_err = e
                 self.note_failure(acc["id"], str(e))
                 continue
-            except SourceUnavailable as e:
-                self.note_failure(acc["id"], str(e))
-                raise
         if res is None:
             raise SourceUnavailable(
                 f"All Z-Library accounts failed search: {last_err}"

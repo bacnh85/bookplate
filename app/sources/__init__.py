@@ -283,7 +283,29 @@ class SourceRegistry:
             raise SourceUnavailable(detail or "All book sources failed")
 
         # Interleave round-robin across sources so neither buries the other,
-        # and deduplicate keeping the richer metadata row.
+        # and deduplicate keeping the richer metadata row while preserving
+        # cross-source alternatives (e.g. zero-quota LibGen copies).
+        def _alt_entry(r: dict) -> dict:
+            src_obj = self._sources.get(str(r.get("source") or ""))
+            return {
+                "source": r.get("source") or "",
+                "label": src_obj.label if src_obj else str(r.get("source") or ""),
+                "badge": src_obj.badge if src_obj else str(r.get("source") or ""),
+                "has_quota": bool(src_obj.has_quota) if src_obj else False,
+                "id": r.get("id") or "",
+                "name": r.get("name") or "",
+                "authors": r.get("authors") or "",
+                "cover": r.get("cover") or "",
+                "extension": r.get("extension") or "",
+                "size": r.get("size") or "",
+                "isbn": r.get("isbn") or "",
+                "year": r.get("year") or "",
+                "language": r.get("language") or "",
+                "publisher": r.get("publisher") or "",
+                "description": r.get("description") or "",
+                "url": r.get("url") or "",
+            }
+
         merged: list[dict] = []
         seen: dict[str, int] = {}
         max_len = max((len(b) for b in buckets), default=0)
@@ -295,8 +317,20 @@ class SourceRegistry:
                 keys = _dedup_keys(row)
                 hit = next((seen[k] for k in keys if k in seen), None)
                 if hit is not None:
-                    if _row_richness(row) > _row_richness(merged[hit]):
-                        merged[hit] = row
+                    prev = merged[hit]
+                    prev_alts = list(prev.get("alternatives") or [])
+                    if _row_richness(row) > _row_richness(prev):
+                        loser = prev
+                        winner = dict(row)
+                    else:
+                        loser = row
+                        winner = prev
+                    if loser.get("source") and loser.get("source") != winner.get("source"):
+                        if not any(a.get("source") == loser.get("source") for a in prev_alts):
+                            prev_alts.append(_alt_entry(loser))
+                    if prev_alts:
+                        winner["alternatives"] = prev_alts
+                    merged[hit] = winner
                     for k in keys:
                         seen[k] = hit
                     continue
