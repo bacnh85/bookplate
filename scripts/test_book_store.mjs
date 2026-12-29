@@ -599,4 +599,56 @@ function createFakeDownloadQueue() {
   assert.deepEqual(dq.enqueued, [item]);
 }
 
+// 9. Dynamic sources, sorting, and loadRelated filter forwarding
+{
+  const seenUrls = [];
+  const transport = {
+    async request(url) {
+      seenUrls.push(url);
+      return {
+        results: [
+          { id: "1", source: "zlibrary", name: "Zulu", authors: "A", year: "2020", size: "5 MB", rating: "3.5", extension: "epub" },
+          { id: "2", source: "customsrc", name: "Alpha", authors: "A", year: "2024", size: "500 kB", rating: "4.9", extension: "epub" },
+          { id: "3", source: "libgen", name: "Middle", authors: "A", year: "2010", size: "10 MB", rating: "4.1", extension: "epub" },
+        ],
+        total_pages: 1,
+        has_more: false,
+      };
+    },
+  };
+  const store = createBookStore({ transport, downloadQueue: { enqueue: async (x) => ({ ...x, status: "queued" }) } });
+  store.setSources([
+    { id: "zlibrary", label: "Z-Library", badge: "z-lib", enabled: true },
+    { id: "libgen", label: "LibGen", badge: "LibGen", enabled: true },
+    { id: "customsrc", label: "Custom", badge: "Cust", enabled: true },
+  ]);
+  assert.equal(store.setSource("customsrc", { search: false }), true);
+  assert.equal(store.getSnapshot().source, "customsrc");
+  store.setExt("epub", { search: false });
+  store.setLang("en", { search: false });
+  await store.search("test", 1);
+  assert.match(seenUrls[0], /\/api\/sources\/customsrc\/search\?q=test/);
+
+  // Sorting reorders rows cleanly and restoring "" returns original server order
+  store.setSort("year_desc");
+  assert.deepEqual(store.getSnapshot().rows.map((r) => r.id), ["2", "1", "3"]);
+  store.setSort("year_asc");
+  assert.deepEqual(store.getSnapshot().rows.map((r) => r.id), ["3", "1", "2"]);
+  store.setSort("title");
+  assert.deepEqual(store.getSnapshot().rows.map((r) => r.id), ["2", "3", "1"]);
+  store.setSort("size_asc");
+  assert.deepEqual(store.getSnapshot().rows.map((r) => r.id), ["2", "1", "3"]);
+  store.setSort("rating");
+  assert.deepEqual(store.getSnapshot().rows.map((r) => r.id), ["2", "3", "1"]);
+  store.setSort("");
+  assert.deepEqual(store.getSnapshot().rows.map((r) => r.id), ["1", "2", "3"]);
+
+  // loadRelated forwards active ext and lang filters
+  seenUrls.length = 0;
+  await store.loadRelated({ id: "1", source: "zlibrary", name: "Zulu", authors: "Author One, Coauthor" });
+  assert.equal(seenUrls.length, 1);
+  assert.match(seenUrls[0], /ext=epub/);
+  assert.match(seenUrls[0], /lang=en/);
+}
+
 console.log("book store tests passed");

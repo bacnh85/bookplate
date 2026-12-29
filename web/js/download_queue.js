@@ -30,11 +30,21 @@ function buildEnqueuePayload(item = {}) {
 
 export function formatQuota(l) {
   if (!l || typeof l !== "object") return "";
+  const formatReset = (raw) => {
+    const s = String(raw || "").trim();
+    if (!s) return "";
+    return s.length >= 16 ? `resets ${s.slice(5, 16)} UTC` : `resets ${s} UTC`;
+  };
   if (l.total_allowed != null) {
-    const count = Array.isArray(l.accounts) ? l.accounts.length : 0;
-    return `Daily quota: ${l.total_remaining ?? "?"} of ${l.total_allowed ?? "?"} downloads left across ${count} account${count === 1 ? "" : "s"}`;
+    const accs = Array.isArray(l.accounts) ? l.accounts : [];
+    const count = accs.length;
+    const resets = accs.map((a) => String(a?.reset_at || "").trim()).filter(Boolean).sort();
+    const earliest = formatReset(resets[0] || l.reset_at);
+    const resetPart = earliest ? ` · ${earliest}` : "";
+    return `Daily quota: ${l.total_remaining ?? "?"} of ${l.total_allowed ?? "?"} downloads left across ${count} account${count === 1 ? "" : "s"}${resetPart}`;
   }
-  return `Daily quota: ${l.daily_remaining ?? "?"} of ${l.daily_allowed ?? "?"} downloads left`;
+  const resetPart = formatReset(l.reset_at) ? ` · ${formatReset(l.reset_at)}` : "";
+  return `Daily quota: ${l.daily_remaining ?? "?"} of ${l.daily_allowed ?? "?"} downloads left${resetPart}`;
 }
 
 function applyRetryResponse(job, res) {
@@ -59,6 +69,7 @@ export function createDownloadQueue({
   pollIntervalMs = POLL_INTERVAL_MS,
   canFetchQuota = () => true,
   formatQuota: formatQuotaFn = formatQuota,
+  onJobDone = null,
 } = {}) {
   if (!transport || typeof transport.request !== "function") {
     throw new TypeError("createDownloadQueue requires a transport with request()");
@@ -66,6 +77,7 @@ export function createDownloadQueue({
 
   let jobs = [];
   let queueMap = new Map();
+  let queueById = new Map();
   let prevStatuses = new Map();
   let dialogOpen = false;
   let quota = null;
@@ -79,12 +91,22 @@ export function createDownloadQueue({
     return !QUEUE_TERMINAL.includes(job?.status);
   }
 
+  function mapKey(source, zlibId) {
+    return `${normalizeQueueSource(source)}:${String(zlibId)}`;
+  }
+
   function rebuildMap() {
-    queueMap = new Map(
-      jobs
-        .filter((j) => j && j.zlib_id != null)
-        .map((j) => [String(j.zlib_id), j]),
-    );
+    queueMap = new Map();
+    queueById = new Map();
+    for (const j of jobs) {
+      if (!j || j.zlib_id == null) continue;
+      const zid = String(j.zlib_id);
+      queueMap.set(mapKey(j.source, zid), j);
+      const prev = queueById.get(zid);
+      if (!prev || (!isActive(prev) && isActive(j))) {
+        queueById.set(zid, j);
+      }
+    }
   }
 
   function getSnapshot() {
@@ -109,9 +131,12 @@ export function createDownloadQueue({
     return () => listeners.delete(fn);
   }
 
-  function getJob(zlibId) {
+  function getJob(zlibId, source) {
     if (zlibId == null) return null;
-    return queueMap.get(String(zlibId)) || null;
+    if (source != null && String(source).trim() !== "") {
+      return queueMap.get(mapKey(source, zlibId)) || null;
+    }
+    return queueById.get(String(zlibId)) || null;
   }
 
   function syncPolling() {
@@ -124,12 +149,13 @@ export function createDownloadQueue({
     }
   }
 
-  function upsertJob(job, fallbackId) {
+  function upsertJob(job, fallbackId, fallbackSource) {
     if (!job || typeof job !== "object") return;
     const key = job.zlib_id != null ? String(job.zlib_id) : (fallbackId != null ? String(fallbackId) : null);
-    const normalized = key && job.zlib_id == null ? { ...job, zlib_id: key } : job;
+    const src = normalizeQueueSource(job.source ?? fallbackSource);
+    const normalized = { ...job, ...(key && job.zlib_id == null ? { zlib_id: key } : {}), source: job.source || src };
     const idx = jobs.findIndex((x) => (x.id != null && normalized.id != null && x.id === normalized.id)
-      || (key && String(x.zlib_id) === key));
+      || (key && String(x.zlib_id) === key && normalizeQueueSource(x.source) === src));
     if (idx >= 0) {
       jobs = jobs.map((x, i) => (i === idx ? normalized : x));
     } else {
@@ -174,14 +200,18 @@ export function createDownloadQueue({
   async function refresh() {
     const gen = sessionGen;
     let finishedNow = false;
+    const doneNow = [];
     try {
       const data = await transport.request("/api/zlib/queue");
       if (gen !== sessionGen) return jobs.slice();
       jobs = Array.isArray(data?.jobs) ? data.jobs : [];
-      finishedNow = jobs.some((j) => {
+      for (const j of jobs) {
         const prev = prevStatuses.get(j.id);
-        return prev && prev !== j.status && (j.status === "done" || j.status === "failed");
-      });
+        if (prev && prev !== j.status && (j.status === "done" || j.status === "failed")) {
+          finishedNow = true;
+          if (j.status === "done") doneNow.push(j);
+        }
+      }
       prevStatuses = new Map(jobs.map((j) => [j.id, j.status]));
       rebuildMap();
     } catch {
@@ -190,6 +220,9 @@ export function createDownloadQueue({
     syncPolling();
     notify();
     if (finishedNow) refreshQuota();
+    if (typeof onJobDone === "function") {
+      for (const j of doneNow) onJobDone(j);
+    }
     return jobs.slice();
   }
 
@@ -215,9 +248,9 @@ export function createDownloadQueue({
       method: "POST",
       json: buildEnqueuePayload(item),
     });
-    if (job?.status === "failed") {
+    if (job?.status === "failed" || job?.status === "canceled") {
       if (gen === sessionGen) {
-        upsertJob(job, item?.id);
+        upsertJob(job, item?.id, source);
         notify();
       }
       const retried = await transport.request(`/api/zlib/queue/${encodeURIComponent(job.id)}/retry`, {
@@ -226,12 +259,52 @@ export function createDownloadQueue({
       job = applyRetryResponse(job, retried);
     }
     if (gen === sessionGen) {
-      upsertJob(job, item?.id);
+      upsertJob(job, item?.id, source);
       syncPolling();
       notify();
       refresh();
     }
     return job;
+  }
+
+  async function cancelJob(id) {
+    const gen = sessionGen;
+    const res = await transport.request(`/api/sources/queue/${encodeURIComponent(id)}/cancel`, {
+      method: "POST",
+    });
+    if (gen !== sessionGen) return;
+    const existing = jobs.find((j) => String(j.id) === String(id));
+    if (existing) {
+      upsertJob({ ...existing, status: res?.status || "canceled", error: "", bytes_done: null, bytes_total: null });
+      syncPolling();
+      notify();
+    }
+    await refresh();
+  }
+
+  async function clearJobs(status) {
+    const gen = sessionGen;
+    const res = await transport.request(`/api/sources/queue?status=${encodeURIComponent(status)}`, {
+      method: "DELETE",
+    });
+    if (gen !== sessionGen) return res;
+    const drop = status === "completed" ? "done" : status;
+    jobs = jobs.filter((j) => j.status !== drop);
+    rebuildMap();
+    syncPolling();
+    notify();
+    await refresh();
+    return res;
+  }
+
+  async function retryAllFailed() {
+    const gen = sessionGen;
+    const res = await transport.request("/api/sources/queue/retry-failed", {
+      method: "POST",
+    });
+    if (gen !== sessionGen) return res;
+    await refresh();
+    return res;
   }
 
   async function retryJob(id) {
@@ -272,6 +345,7 @@ export function createDownloadQueue({
     }
     jobs = [];
     queueMap = new Map();
+    queueById = new Map();
     prevStatuses = new Map();
     dialogOpen = false;
     quota = null;
@@ -285,6 +359,9 @@ export function createDownloadQueue({
     refresh,
     refreshQuota,
     retryJob,
+    retryAllFailed,
+    cancelJob,
+    clearJobs,
     removeJob,
     setDialogOpen,
     getJob,

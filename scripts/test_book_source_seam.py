@@ -386,6 +386,125 @@ class TestBookSourceFetchCover(unittest.TestCase):
         self.assertEqual(after_mir["status"], "done")
         self.assertEqual(book_mir["cover_ext"], "svg")
 
+    def test_store_search_matches_uploaded_books_via_shelf_matcher(self):
+        from fastapi.testclient import TestClient
+
+        db.init()
+        with db.conn() as con:
+            uid = con.execute(
+                "INSERT INTO users(username, password_hash, role, status) VALUES(?,?,?,?)",
+                ("sm_user", "unused", "user", "active"),
+            ).lastrowid
+            b_isbn = con.execute(
+                "INSERT INTO books(sha256, ext, size, title, norm_title, authors, isbn, source, added_by) "
+                "VALUES(?,?,?,?,?,?,?,?,?)",
+                ("e" * 64, "epub", 100, "Dune", "dune", "Frank Herbert", "9780441172719", "upload", uid),
+            ).lastrowid
+            b_ta = con.execute(
+                "INSERT INTO books(sha256, ext, size, title, norm_title, authors, isbn, source, added_by) "
+                "VALUES(?,?,?,?,?,?,?,?,?)",
+                ("f" * 64, "epub", 100, "The Hobbit (Illustrated)", "the hobbit", "Tolkien, J.R.R.", "", "upload", uid),
+            ).lastrowid
+            con.execute("INSERT INTO user_books(user_id, book_id) VALUES(?,?),(?,?)", (uid, b_isbn, uid, b_ta))
+
+        fake_results = [
+            {"id": "z-999", "name": "Dune", "authors": "F. Herbert", "isbn": "0441172717", "source": "zlibrary"},
+            {"id": "a" * 32, "name": "The Hobbit", "authors": "J.R.R. Tolkien", "isbn": "", "source": "libgen"},
+            {"id": "z-000", "name": "Foundation", "authors": "Isaac Asimov", "isbn": "9780553293357", "source": "zlibrary"},
+        ]
+
+        main.app.dependency_overrides[main.UserDep.dependency] = lambda: {"id": uid, "username": "sm_user", "role": "user", "status": "active"}
+        try:
+            with mock.patch.object(
+                main.registry,
+                "search_all",
+                mock.AsyncMock(return_value={"results": fake_results, "page": 1, "total_pages": 1, "has_more": False, "errors": {}, "sources_searched": ["zlibrary", "libgen"]}),
+            ):
+                client = TestClient(main.app)
+                resp = client.get("/api/sources/search?q=test")
+                self.assertEqual(resp.status_code, 200)
+                rows = resp.json()["results"]
+        finally:
+            main.app.dependency_overrides.pop(main.UserDep.dependency, None)
+
+        self.assertTrue(rows[0]["in_library"])
+        self.assertEqual(rows[0]["book_id"], b_isbn)
+        self.assertTrue(rows[1]["in_library"])
+        self.assertEqual(rows[1]["book_id"], b_ta)
+        self.assertFalse(rows[2].get("in_library"))
+
+    def test_libgen_cover_proxy_forwards_prefer_full_and_queue_bulk_routes(self):
+        from fastapi.testclient import TestClient
+
+        db.init()
+        with db.conn() as con:
+            uid = con.execute(
+                "INSERT INTO users(username, password_hash, role, status) VALUES(?,?,?,?)",
+                ("q_route_user", "unused", "user", "active"),
+            ).lastrowid
+        user = {"id": uid, "username": "q_route_user", "role": "user", "status": "active"}
+        main.app.dependency_overrides[main.UserDep.dependency] = lambda: user
+        try:
+            client = TestClient(main.app)
+            fake_jpg = b"\xff\xd8\xff\xe0" + b"0" * 16
+            fetch_mock = mock.AsyncMock(return_value=(fake_jpg, "jpg"))
+            with mock.patch.object(main.libgen_source, "fetch_cover", fetch_mock):
+                r = client.get("/api/sources/libgen/cover?url=https://libgen.li/covers/1/a_small.jpg&full=1")
+                self.assertEqual(r.status_code, 200)
+            fetch_mock.assert_awaited_once_with("https://libgen.li/covers/1/a_small.jpg", prefer_full=True)
+
+            # Enqueue, cancel, retry-failed, clear via HTTP routes
+            q1 = client.post("/api/sources/zlibrary/queue", json={"id": "c1", "name": "Cancel Me"}).json()
+            c_res = client.post(f"/api/sources/queue/{q1['id']}/cancel")
+            self.assertEqual(c_res.status_code, 200)
+            self.assertEqual(c_res.json()["status"], "canceled")
+            # Clear canceled
+            clr = client.delete("/api/sources/queue?status=canceled")
+            self.assertEqual(clr.status_code, 200)
+            self.assertEqual(clr.json()["deleted"], 1)
+            # Retry all failed
+            q2 = client.post("/api/sources/zlibrary/queue", json={"id": "f1", "name": "Fail Me"}).json()
+            with db.conn() as con:
+                con.execute("UPDATE download_jobs SET status='failed', error='boom', attempts=3 WHERE id=?", (q2["id"],))
+            rf = client.post("/api/sources/queue/retry-failed")
+            self.assertEqual(rf.status_code, 200)
+            self.assertEqual(rf.json()["retried"], 1)
+        finally:
+            main.app.dependency_overrides.pop(main.UserDep.dependency, None)
+
+        # ZlibAccountPatch accepts ord
+        patch = main.ZlibAccountPatch(ord=3)
+        self.assertEqual(patch.ord, 3)
+
+    def test_canceled_job_skips_ingest_and_keeps_canceled_status(self):
+        from app import ingestion
+
+        db.init()
+        with db.conn() as con:
+            con.execute("INSERT OR IGNORE INTO users(id, username, role) VALUES(1, 'seam_user', 'user')")
+            cur = con.execute(
+                "INSERT INTO download_jobs(user_id, zlib_id, title, ext, source, status) "
+                "VALUES(1, 'cancel-run-1', 'Abort Book', 'epub', 'zlibrary', 'downloading')"
+            )
+            job = dict(con.execute("SELECT * FROM download_jobs WHERE id=?", (cur.lastrowid,)).fetchone())
+
+        async def _slow_dl(*_a, **_kw):
+            with db.conn() as con:
+                con.execute("UPDATE download_jobs SET status='canceled' WHERE id=?", (job["id"],))
+            return b"PK\x03\x04epub", {"_filename": "Abort.epub"}
+
+        ingest_mock = mock.AsyncMock()
+        with (
+            mock.patch.object(main.zlib_source, "download", _slow_dl),
+            mock.patch.object(ingestion, "ingest_bytes", ingest_mock),
+        ):
+            asyncio.run(main._run_job(job))
+
+        ingest_mock.assert_not_awaited()
+        with db.conn() as con:
+            after = con.execute("SELECT status FROM download_jobs WHERE id=?", (job["id"],)).fetchone()
+        self.assertEqual(after["status"], "canceled")
+
 
 if __name__ == "__main__":
     unittest.main()

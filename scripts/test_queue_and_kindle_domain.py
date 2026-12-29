@@ -197,6 +197,184 @@ class DownloadQueueDomainTests(unittest.TestCase):
         with self.assertRaises(errors.NotFoundError):
             download_queue.remove_queue_job(self.alice["id"], job["id"])
 
+    def test_download_jobs_unique_source_migration_is_idempotent(self):
+        import sqlite3
+        from app import download_queue
+
+        # Same user + same zlib_id across zlibrary and libgen coexist
+        md5 = "cd" * 16
+        j_lib = download_queue.enqueue_for_source(self.alice["id"], "libgen", book_id=md5, name="Shared LibGen")
+        j_z = download_queue.enqueue_for_source(self.alice["id"], "zlibrary", book_id=md5, name="Shared ZLib")
+        self.assertNotEqual(j_lib["id"], j_z["id"])
+        self.assertEqual(j_lib["source"], "libgen")
+        self.assertEqual(j_z["source"], "zlibrary")
+
+        # Upgrade an old DB with UNIQUE(user_id, zlib_id)
+        old_data, old_db = db.DATA_DIR, db.DB_PATH
+        mig_dir = pathlib.Path(tempfile.mkdtemp(prefix="bookplate-mig-dq-"))
+        try:
+            db.DATA_DIR = mig_dir
+            db.DB_PATH = mig_dir / "ebook.db"
+            c = sqlite3.connect(db.DB_PATH)
+            c.executescript("""
+            CREATE TABLE users(id INTEGER PRIMARY KEY, username TEXT UNIQUE NOT NULL, password_hash TEXT NOT NULL);
+            INSERT INTO users(id, username, password_hash) VALUES(1, 'u1', 'h');
+            CREATE TABLE download_jobs(
+              id INTEGER PRIMARY KEY,
+              user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+              zlib_id TEXT NOT NULL,
+              title TEXT NOT NULL DEFAULT '',
+              authors TEXT NOT NULL DEFAULT '',
+              cover_url TEXT NOT NULL DEFAULT '',
+              ext TEXT NOT NULL DEFAULT '',
+              size_text TEXT NOT NULL DEFAULT '',
+              status TEXT NOT NULL DEFAULT 'queued',
+              error TEXT NOT NULL DEFAULT '',
+              attempts INTEGER NOT NULL DEFAULT 0,
+              bytes_done INTEGER,
+              bytes_total INTEGER,
+              next_attempt_at TEXT,
+              source TEXT NOT NULL DEFAULT 'zlibrary',
+              meta_json TEXT NOT NULL DEFAULT '',
+              created_at TEXT DEFAULT (datetime('now')),
+              updated_at TEXT DEFAULT (datetime('now')),
+              UNIQUE(user_id, zlib_id)
+            );
+            INSERT INTO download_jobs(user_id, zlib_id, title, source, status)
+            VALUES(1, '11111111111111111111111111111111', 'Legacy Job', 'zlibrary', 'done');
+            """)
+            c.close()
+            db.init()
+            db.init()  # idempotent second run
+            with db.conn() as con:
+                con.execute(
+                    "INSERT INTO download_jobs(user_id, zlib_id, title, source, status) "
+                    "VALUES(1, '11111111111111111111111111111111', 'LibGen Same ID', 'libgen', 'queued')"
+                )
+                rows = con.execute("SELECT source, title FROM download_jobs ORDER BY id").fetchall()
+                self.assertEqual(
+                    [(r["source"], r["title"]) for r in rows],
+                    [("zlibrary", "Legacy Job"), ("libgen", "LibGen Same ID")],
+                )
+        finally:
+            db.DATA_DIR, db.DB_PATH = old_data, old_db
+
+    def test_requeue_stale_done_and_canceled_jobs(self):
+        from app import download_queue
+
+        job = download_queue.enqueue_for_source(self.alice["id"], "zlibrary", book_id="9001", name="Requeue Me")
+        # Mark done without any book on shelf (simulates downloaded then deleted/trashed)
+        with db.conn() as con:
+            con.execute(
+                "UPDATE download_jobs SET status='done', attempts=1, error='old' WHERE id=?",
+                (job["id"],),
+            )
+        requeued = download_queue.enqueue_for_source(
+            self.alice["id"], "zlibrary", book_id="9001", name="Requeue Me v2"
+        )
+        self.assertEqual(requeued["id"], job["id"])
+        self.assertEqual(requeued["status"], "queued")
+        self.assertEqual(requeued["attempts"], 0)
+        self.assertEqual(requeued["error"], "")
+        self.assertEqual(requeued["title"], "Requeue Me v2")
+
+        # When book IS on the active shelf, done row stays done
+        with db.conn() as con:
+            bid = con.execute(
+                "INSERT INTO books(sha256, ext, size, title, zlib_id, added_by) VALUES(?,?,?,?,?,?)",
+                ("d" * 64, "epub", 100, "Requeue Me v2", "9001", self.alice["id"]),
+            ).lastrowid
+            con.execute("INSERT INTO user_books(user_id, book_id) VALUES(?,?)", (self.alice["id"], bid))
+            con.execute("UPDATE download_jobs SET status='done' WHERE id=?", (job["id"],))
+        kept = download_queue.enqueue_for_source(self.alice["id"], "zlibrary", book_id="9001", name="Ignored")
+        self.assertEqual(kept["status"], "done")
+
+        # When book is soft-deleted (trashed), done row resets to queued
+        with db.conn() as con:
+            con.execute("UPDATE user_books SET deleted_at=datetime('now') WHERE user_id=? AND book_id=?",
+                        (self.alice["id"], bid))
+        resurrected = download_queue.enqueue_for_source(self.alice["id"], "zlibrary", book_id="9001", name="Back")
+        self.assertEqual(resurrected["status"], "queued")
+
+    def test_claim_next_job_per_source_and_round_robin(self):
+        from app import download_queue
+
+        carol = _mk_user("carol")
+        download_queue.reset_round_robin()
+
+        # Enqueue 3 jobs for Alice, 1 for Bob, 1 for Carol on zlibrary, plus 1 on libgen
+        a1 = download_queue.enqueue_for_source(self.alice["id"], "zlibrary", book_id="a1", name="A1")
+        a2 = download_queue.enqueue_for_source(self.alice["id"], "zlibrary", book_id="a2", name="A2")
+        a3 = download_queue.enqueue_for_source(self.alice["id"], "zlibrary", book_id="a3", name="A3")
+        b1 = download_queue.enqueue_for_source(self.alice["id"], "libgen", book_id="11" * 16, name="LG1")
+        b_z = download_queue.enqueue_for_source(self.bob["id"], "zlibrary", book_id="b1", name="B1")
+        c_z = download_queue.enqueue_for_source(carol["id"], "zlibrary", book_id="c1", name="C1")
+
+        # LibGen worker claims ONLY the libgen job
+        claimed_lg = download_queue.claim_next_job("libgen", round_robin=False)
+        self.assertIsNotNone(claimed_lg)
+        self.assertEqual(claimed_lg["id"], b1["id"])
+        self.assertIsNone(download_queue.claim_next_job("libgen", round_robin=False))
+
+        # Z-Library round-robin visits Alice, Bob, Carol before Alice's 2nd job
+        order = []
+        for _ in range(5):
+            j = download_queue.claim_next_job("zlibrary", round_robin=True)
+            self.assertIsNotNone(j)
+            order.append((j["user_id"], j["id"]))
+        self.assertEqual(
+            order,
+            [
+                (self.alice["id"], a1["id"]),
+                (self.bob["id"], b_z["id"]),
+                (carol["id"], c_z["id"]),
+                (self.alice["id"], a2["id"]),
+                (self.alice["id"], a3["id"]),
+            ],
+        )
+
+    def test_cancel_clear_and_retry_all_failed(self):
+        from app import download_queue
+
+        j1 = download_queue.enqueue_for_source(self.alice["id"], "zlibrary", book_id="101", name="J1")
+        j2 = download_queue.enqueue_for_source(self.alice["id"], "zlibrary", book_id="102", name="J2")
+        j3 = download_queue.enqueue_for_source(self.alice["id"], "libgen", book_id="22" * 16, name="J3")
+        with db.conn() as con:
+            con.execute("UPDATE download_jobs SET status='downloading' WHERE id=?", (j1["id"],))
+            con.execute("UPDATE download_jobs SET status='failed', error='e1', attempts=3 WHERE id=?", (j2["id"],))
+            con.execute("UPDATE download_jobs SET status='done' WHERE id=?", (j3["id"],))
+            # Retired annas failure should NOT be retried by retry_all_failed
+            con.execute(
+                "INSERT INTO download_jobs(user_id, zlib_id, title, source, status, error, attempts) "
+                "VALUES(?, ?, 'Old', 'annas', 'failed', 'retired', 1)",
+                (self.alice["id"], "33" * 16),
+            )
+
+        # Cancel in-flight downloading job
+        res = download_queue.cancel_queue_job(self.alice["id"], j1["id"])
+        self.assertEqual(res, {"ok": True, "status": "canceled"})
+        self.assertTrue(download_queue.is_job_canceled(j1["id"]))
+        # Re-enqueueing canceled resets it to queued
+        re = download_queue.enqueue_for_source(self.alice["id"], "zlibrary", book_id="101", name="J1 Retry")
+        self.assertEqual(re["status"], "queued")
+        self.assertFalse(download_queue.is_job_canceled(j1["id"]))
+
+        # Retry all failed skips retired 'annas'
+        ret = download_queue.retry_all_failed(self.alice["id"])
+        self.assertEqual(ret["retried"], 1)
+        by_id = {j["id"]: j for j in download_queue.list_queue(self.alice["id"])}
+        self.assertEqual(by_id[j2["id"]]["status"], "queued")
+
+        # Clear completed removes only done rows for alice
+        cleared = download_queue.clear_queue_jobs(self.alice["id"], "completed")
+        self.assertEqual(cleared["deleted"], 1)
+        self.assertNotIn(j3["id"], {j["id"] for j in download_queue.list_queue(self.alice["id"])})
+
+        # Clear failed removes failed rows (the retired annas job)
+        cleared_f = download_queue.clear_queue_jobs(self.alice["id"], "failed")
+        self.assertEqual(cleared_f["deleted"], 1)
+
+
 
 class KindleDomainImportTest(unittest.TestCase):
     def test_no_fastapi_imported_by_kindle(self):

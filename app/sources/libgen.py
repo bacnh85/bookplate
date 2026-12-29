@@ -1002,7 +1002,13 @@ class LibGenSource(BookSource):
                 return {"mirror": mirror, "ok": False, "status": None,
                         "latency_ms": ms, "error": str(e)[:180]}
 
-        return list(await asyncio.gather(*[_probe(m) for m in targets]))
+        results = list(await asyncio.gather(*[_probe(m) for m in targets]))
+        configured = set(self.mirrors())
+        healthy = [r for r in results if r.get("ok") and r.get("mirror") in configured]
+        if healthy:
+            fastest = min(healthy, key=lambda r: r.get("latency_ms", 0))
+            self._mark_healthy(fastest["mirror"])
+        return results
 
 
 libgen_source = LibGenSource()

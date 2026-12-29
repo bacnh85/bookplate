@@ -108,6 +108,7 @@ class WishlistReq(BaseModel):
     series_index: float | None = None
     cover_url: str = Field(default="", max_length=2000)
     notes: str = Field(default="", max_length=4000)
+    source: str = Field(default="manual", max_length=40)
 
     @field_validator("title")
     @classmethod
@@ -129,6 +130,16 @@ class WishlistReq(BaseModel):
         return s
 
 
+class WishlistPatchReq(BaseModel):
+    title: str | None = Field(default=None, min_length=1, max_length=500)
+    authors: str | None = Field(default=None, max_length=500)
+    isbn: str | None = Field(default=None, max_length=64)
+    series: str | None = Field(default=None, max_length=300)
+    series_index: float | None = None
+    cover_url: str | None = Field(default=None, max_length=2000)
+    notes: str | None = Field(default=None, max_length=4000)
+
+
 @router.get("/wishlist")
 def list_wishlist(user=UserDep):
     return library.list_wishlist(user["id"])
@@ -145,7 +156,14 @@ def create_wishlist_item(req: WishlistReq, user=UserDep):
         series_index=req.series_index,
         cover_url=req.cover_url,
         notes=req.notes,
+        source=req.source,
     )
+
+
+@router.patch("/wishlist/{item_id}")
+def update_wishlist_item(item_id: int, req: WishlistPatchReq, user=UserDep):
+    fields = req.model_dump(exclude_unset=True)
+    return library.update_wishlist_item(user["id"], item_id, **fields)
 
 
 @router.delete("/wishlist/{item_id}")

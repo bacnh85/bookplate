@@ -20,7 +20,7 @@ db.DB_PATH = _TMP / "ebook.db"
 os.environ["BOOKPLATE_ADMIN_USER"] = "rootadmin"
 os.environ["BOOKPLATE_ADMIN_PASS"] = "bootpass1"
 
-from app import ingestion, main, metadata, storage  # noqa: E402
+from app import download_queue, ingestion, main, metadata, storage  # noqa: E402
 from app.sources.zlibrary import AccountContext, CliZlibTransport, ZLibrarySource  # noqa: E402
 from app.auth import hash_password  # noqa: E402
 
@@ -250,7 +250,7 @@ class Phase2Tests(unittest.TestCase):
                 "INSERT INTO download_jobs(user_id, zlib_id, title, status, updated_at) VALUES(?,?,?,?,?)",
                 (self.u1["id"], "stale-job-1", "Stuck Book", "processing", "2020-01-01 00:00:00"))
             jid = cur.lastrowid
-        claimed = main._claim_next_job()
+        claimed = download_queue.claim_next_job("zlibrary", round_robin=True)
         self.assertIsNotNone(claimed)
         self.assertEqual(claimed["id"], jid)
         with db.conn() as con:

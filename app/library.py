@@ -14,7 +14,7 @@ from typing import Any
 from urllib.parse import urlparse
 from xml.etree import ElementTree as ET
 
-from . import ai, db, epub_tools, services
+from . import ai, db, epub_tools, services, shelf_matcher
 from .errors import NotFoundError, ValidationError
 from .storage import book_path, cover_path
 
@@ -500,8 +500,9 @@ def create_wishlist_item(
     series_index: float | None = None,
     cover_url: str = "",
     notes: str = "",
+    source: str = "manual",
 ) -> dict:
-    """Validate and insert a manual wishlist entry for `user_id`."""
+    """Validate and insert a wishlist entry for `user_id`."""
     clean_title = _check_max_len((title or "").strip(), "title", 500)
     if not clean_title:
         raise ValidationError("title is required")
@@ -509,6 +510,7 @@ def create_wishlist_item(
     clean_isbn = _check_max_len((isbn or "").strip(), "isbn", 64)
     clean_series = _check_max_len((series or "").strip(), "series", 300)
     clean_notes = _check_max_len((notes or "").strip(), "notes", 4000)
+    clean_source = _check_max_len((source or "manual").strip() or "manual", "source", 40)
 
     clean_index = services.validate_series_index(series_index) if series_index is not None else None
 
@@ -531,11 +533,99 @@ def create_wishlist_item(
                 clean_index,
                 clean_cover,
                 clean_notes,
-                "manual",
+                clean_source,
             ),
         )
         row = con.execute("SELECT * FROM wishlist WHERE id=?", (cur.lastrowid,)).fetchone()
     return dict(row)
+
+
+def update_wishlist_item(user_id: int, item_id: int, **fields: Any) -> dict:
+    """Validate and update allowed fields on `user_id`'s wishlist item."""
+    allowed = {"title", "authors", "isbn", "series", "series_index", "cover_url", "notes"}
+    updates: dict[str, Any] = {}
+    for k, v in fields.items():
+        if k not in allowed:
+            continue
+        if k == "title":
+            clean = _check_max_len((str(v) if v is not None else "").strip(), "title", 500)
+            if not clean:
+                raise ValidationError("title is required")
+            updates[k] = clean
+        elif k in ("authors", "isbn", "series", "notes"):
+            limits = {"authors": 500, "isbn": 64, "series": 300, "notes": 4000}
+            updates[k] = _check_max_len((str(v) if v is not None else "").strip(), k, limits[k])
+        elif k == "series_index":
+            updates[k] = services.validate_series_index(v) if v is not None else None
+        elif k == "cover_url":
+            clean_cover = _check_max_len((str(v) if v is not None else "").strip(), "cover_url", 2000)
+            if clean_cover:
+                u = urlparse(clean_cover)
+                if u.scheme not in ("http", "https") or not u.netloc:
+                    raise ValidationError("cover_url must be an http or https URL")
+            updates[k] = clean_cover
+
+    with db.conn() as con:
+        existing = con.execute(
+            "SELECT * FROM wishlist WHERE id=? AND user_id=?",
+            (item_id, user_id),
+        ).fetchone()
+        if not existing:
+            raise NotFoundError("not found")
+        if updates:
+            set_sql = ", ".join(f"{col}=?" for col in updates)
+            con.execute(
+                f"UPDATE wishlist SET {set_sql} WHERE id=? AND user_id=?",
+                (*updates.values(), item_id, user_id),
+            )
+        row = con.execute("SELECT * FROM wishlist WHERE id=?", (item_id,)).fetchone()
+    return dict(row)
+
+
+def fulfill_wishlist_for_book(
+    con,
+    user_id: int,
+    *,
+    isbn: str = "",
+    title: str = "",
+    authors: str = "",
+) -> int:
+    """Remove wishlist entries for `user_id` that match an acquired book."""
+    rows = con.execute(
+        "SELECT id, title, authors, isbn FROM wishlist WHERE user_id=?",
+        (user_id,),
+    ).fetchall()
+    if not rows:
+        return 0
+    raw_isbns = [p.strip() for p in (isbn or "").split(",") if p.strip()]
+    idx = shelf_matcher.build_shelf_index(
+        [
+            {
+                "id": 1,
+                "title": title or "",
+                "norm_title": shelf_matcher.norm_title(title or ""),
+                "authors": authors or "",
+                "isbn": raw_isbns[0] if raw_isbns else "",
+            }
+        ]
+    )
+    matched_ids: list[int] = []
+    for r in rows:
+        if shelf_matcher.match_book(
+            idx,
+            isbns=r["isbn"] or "",
+            title=r["title"] or "",
+            authors=r["authors"] or "",
+        ) is not None:
+            matched_ids.append(int(r["id"]))
+    if not matched_ids:
+        return 0
+    ph = ", ".join("?" for _ in matched_ids)
+    cur = con.execute(
+        f"DELETE FROM wishlist WHERE user_id=? AND id IN ({ph})",
+        (user_id, *matched_ids),
+    )
+    return cur.rowcount
 
 
 def delete_wishlist_item(user_id: int, item_id: int) -> dict:

@@ -843,6 +843,72 @@ class MainWiringTests(unittest.TestCase):
         with self.assertRaises(ValidationError):
             run(self.main.source_search("libgen", q="dune", ext="djvu", user=self.user))
 
+    def test_search_all_preserves_zero_quota_libgen_alternative(self):
+        reg = SourceRegistry()
+
+        class FakeSrc:
+            def __init__(self, sid, label, has_quota, rows):
+                self.id = sid
+                self.label = label
+                self.badge = label
+                self.book_source_tag = sid
+                self.has_quota = has_quota
+                self._rows = rows
+
+            @property
+            def enabled(self):
+                return True
+
+            async def search_page(self, q, count=20, page=1, ext="", lang=""):
+                return {"results": self._rows, "page": 1, "total_pages": 1, "has_more": False}
+
+        # Z-Library has richer metadata than LibGen for the same book
+        reg.register(FakeSrc("zlibrary", "Z-Library", True, [
+            {
+                "id": "z1", "name": "Dune", "authors": "Frank Herbert", "extension": "epub",
+                "isbn": "9780441172719", "cover": "https://img/c.jpg", "publisher": "Ace",
+                "description": "Desert planet", "year": "1965", "language": "English",
+                "size": "1.2 MB", "rating": "4.8", "source": "zlibrary",
+            }
+        ]))
+        reg.register(FakeSrc("libgen", "LibGen", False, [
+            {
+                "id": "bb" * 16, "name": "Dune", "authors": "Frank Herbert", "extension": "epub",
+                "size": "1.2 MB", "source": "libgen",
+            }
+        ]))
+        out = run(reg.search_all("dune"))
+        self.assertEqual(len(out["results"]), 1)
+        winner = out["results"][0]
+        self.assertEqual(winner["source"], "zlibrary")
+        alts = winner.get("alternatives") or []
+        self.assertEqual(len(alts), 1)
+        self.assertEqual(alts[0]["source"], "libgen")
+        self.assertEqual(alts[0]["id"], "bb" * 16)
+        self.assertFalse(alts[0]["has_quota"])
+
+    def test_test_mirrors_promotes_fastest_healthy_mirror(self):
+        src = LibGenSource()
+        with mock.patch("app.sources.libgen.settings.get", return_value="https://slow.example,https://fast.example,https://bad.example"):
+            async def fake_get(mirror, path_and_query, timeout=20.0):
+                if "bad.example" in mirror:
+                    raise RuntimeError("timeout")
+                if "slow.example" in mirror:
+                    await asyncio.sleep(0.05)
+                resp = mock.MagicMock()
+                resp.status_code = 200
+                resp.text = "<html><table><tr><td>ID</td><td>Author</td><td>Title</td></tr></table><a href='ads.php?md5=" + ("ab" * 16) + "'>1</a></html>"
+                resp.headers = {}
+                return resp
+
+            with mock.patch.object(src, "_get_mirror_page", side_effect=fake_get):
+                res = run(src.test_mirrors())
+            self.assertIn("fast.example", src.status_summary())
+        by_m = {r["mirror"]: r for r in res}
+        self.assertTrue(by_m["https://fast.example"]["ok"])
+        self.assertTrue(by_m["https://slow.example"]["ok"])
+        self.assertFalse(by_m["https://bad.example"]["ok"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

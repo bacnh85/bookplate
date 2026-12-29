@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createDownloadQueue } from "../web/js/download_queue.js";
+import { createDownloadQueue, formatQuota } from "../web/js/download_queue.js";
 
 function createFakeScheduler() {
   let nextId = 1;
@@ -386,6 +386,64 @@ function createFakeTransport(handlers) {
   assert.equal(q.getSnapshot().jobs.length, 0, "stale refresh after resetSession must be ignored");
   assert.equal(q.getSnapshot().polling, false, "stale refresh must not restart polling");
   assert.equal(scheduler.activeCount, 0);
+}
+
+// 7. formatQuota includes reset_at, queueMap keys by (source, zlib_id), cancel/clear/retryAllFailed/onJobDone
+{
+  const qt = formatQuota({
+    total_remaining: 3,
+    total_allowed: 10,
+    accounts: [
+      { id: 1, daily_remaining: 0, daily_allowed: 5, reset_at: "2026-06-16 04:30:00" },
+      { id: 2, daily_remaining: 3, daily_allowed: 5, reset_at: "2026-06-16 06:00:00" },
+    ],
+  });
+  assert.match(qt, /3 of 10/);
+  assert.match(qt, /resets 06-16 04:30 UTC/);
+
+  const calls = [];
+  const doneEvents = [];
+  let serverJobs = [
+    { id: 10, zlib_id: "same-id", source: "zlibrary", title: "ZBook", status: "downloading" },
+    { id: 11, zlib_id: "same-id", source: "libgen", title: "LGBook", status: "queued" },
+    { id: 12, zlib_id: "f1", source: "zlibrary", title: "Fail1", status: "failed" },
+  ];
+  const scheduler = createFakeScheduler();
+  const transport = createFakeTransport(async ({ path, method }) => {
+    calls.push(`${method} ${path}`);
+    if (method === "GET" && path === "/api/zlib/queue") return { jobs: serverJobs.map((j) => ({ ...j })) };
+    if (method === "POST" && path === "/api/sources/queue/10/cancel") {
+      serverJobs = serverJobs.map((j) => (j.id === 10 ? { ...j, status: "canceled" } : j));
+      return { ok: true, status: "canceled" };
+    }
+    if (method === "POST" && path === "/api/sources/queue/retry-failed") {
+      serverJobs = serverJobs.map((j) => (j.status === "failed" ? { ...j, status: "queued", error: "" } : j));
+      return { ok: true, retried: 1 };
+    }
+    if (method === "DELETE" && path === "/api/sources/queue?status=canceled") {
+      serverJobs = serverJobs.filter((j) => j.status !== "canceled");
+      return { ok: true, deleted: 1 };
+    }
+    return {};
+  });
+  const q = createDownloadQueue({ transport, scheduler, onJobDone: (j) => doneEvents.push(j) });
+  await q.refresh();
+  assert.equal(q.getJob("same-id", "zlibrary")?.id, 10);
+  assert.equal(q.getJob("same-id", "libgen")?.id, 11);
+
+  await q.cancelJob(10);
+  assert.equal(q.getJob("same-id", "zlibrary")?.status, "canceled");
+  await q.retryAllFailed();
+  assert.equal(q.getJob("f1", "zlibrary")?.status, "queued");
+  await q.clearJobs("canceled");
+  assert.equal(q.getJob("same-id", "zlibrary"), null);
+  assert.equal(q.getJob("same-id", "libgen")?.id, 11);
+
+  // Transition to done triggers onJobDone callback
+  serverJobs = serverJobs.map((j) => (j.id === 11 ? { ...j, status: "done", in_library: 1, book_id: 55 } : j));
+  await q.refresh();
+  assert.equal(doneEvents.length, 1);
+  assert.equal(doneEvents[0].id, 11);
 }
 
 console.log("download queue tests passed");

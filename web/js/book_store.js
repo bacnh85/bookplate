@@ -14,15 +14,101 @@ export const STORE_SOURCES = {
   libgen: { search: "/api/sources/libgen/search", queue: "/api/sources/libgen/queue", label: "LibGen", badge: "LibGen" },
 };
 
+export const STORE_SORTS = [
+  { key: "", label: "Relevance" },
+  { key: "year_desc", label: "Year (newest)" },
+  { key: "year_asc", label: "Year (oldest)" },
+  { key: "title", label: "Title (A–Z)" },
+  { key: "size_asc", label: "Smallest file" },
+  { key: "size_desc", label: "Largest file" },
+  { key: "rating", label: "Highest rated" },
+];
+
+const VALID_SORTS = new Set(STORE_SORTS.map((s) => s.key));
+
+export function parseStoreSize(raw) {
+  const m = String(raw ?? "").trim().match(/^([\d.]+)\s*(b|kb|mb|gb|tb)$/i);
+  if (!m) return null;
+  const num = Number(m[1]);
+  if (!Number.isFinite(num)) return null;
+  const mult = { b: 1, kb: 1e3, mb: 1e6, gb: 1e9, tb: 1e12 }[m[2].toLowerCase()];
+  return num * mult;
+}
+
+export function sortStoreRows(rows, sortKey) {
+  if (!Array.isArray(rows) || !sortKey || !VALID_SORTS.has(sortKey)) {
+    return Array.isArray(rows) ? rows.slice() : [];
+  }
+  const out = rows.slice();
+  const numYear = (r) => {
+    const n = parseInt(String(r?.year ?? "").trim(), 10);
+    return Number.isFinite(n) && n > 0 ? n : null;
+  };
+  const numRating = (r) => {
+    const n = Number(String(r?.rating ?? "").trim());
+    return Number.isFinite(n) ? n : null;
+  };
+  out.sort((a, b) => {
+    switch (sortKey) {
+      case "year_desc": {
+        const ya = numYear(a); const yb = numYear(b);
+        if (ya == null && yb == null) return 0;
+        if (ya == null) return 1;
+        if (yb == null) return -1;
+        return yb - ya;
+      }
+      case "year_asc": {
+        const ya = numYear(a); const yb = numYear(b);
+        if (ya == null && yb == null) return 0;
+        if (ya == null) return 1;
+        if (yb == null) return -1;
+        return ya - yb;
+      }
+      case "title":
+        return String(a?.name ?? "").localeCompare(String(b?.name ?? ""), undefined, { sensitivity: "base" });
+      case "size_asc": {
+        const sa = parseStoreSize(a?.size); const sb = parseStoreSize(b?.size);
+        if (sa == null && sb == null) return 0;
+        if (sa == null) return 1;
+        if (sb == null) return -1;
+        return sa - sb;
+      }
+      case "size_desc": {
+        const sa = parseStoreSize(a?.size); const sb = parseStoreSize(b?.size);
+        if (sa == null && sb == null) return 0;
+        if (sa == null) return 1;
+        if (sb == null) return -1;
+        return sb - sa;
+      }
+      case "rating": {
+        const ra = numRating(a); const rb = numRating(b);
+        if (ra == null && rb == null) return 0;
+        if (ra == null) return 1;
+        if (rb == null) return -1;
+        return rb - ra;
+      }
+      default:
+        return 0;
+    }
+  });
+  return out;
+}
+
+export function normalizeSourceKey(raw) {
+  const s = String(raw ?? "").trim().toLowerCase();
+  if (!s) return "";
+  if (s === "zlibrary" || s === "zlib") return "zlib";
+  return s;
+}
+
 export function validateStoreExt(ext) {
   const v = String(ext ?? "").trim().toLowerCase();
   return STORE_EXTS.includes(v) ? v : "";
 }
 
-export function rowSource(r) {
-  const s = r && r.source;
-  if (s === "libgen") return "libgen";
-  if (s === "zlibrary" || s === "zlib") return "zlib";
+export function rowSource(r, knownSources = STORE_SOURCES) {
+  const key = normalizeSourceKey(r && r.source);
+  if (key && knownSources && Object.hasOwn(knownSources, key)) return key;
   return "zlib";
 }
 
@@ -106,12 +192,12 @@ const STORAGE_KEYS = {
   source: "findSource",
   ext: "storeExt",
   lang: "storeLang",
+  sort: "storeSort",
 };
 
-const VALID_SOURCES = new Set(["all", "zlib", "libgen"]);
-
-function validateSource(s) {
-  return VALID_SOURCES.has(s) ? s : "all";
+function validateSort(s) {
+  const v = String(s ?? "");
+  return VALID_SORTS.has(v) ? v : "";
 }
 
 function defaultStorage() {
@@ -138,9 +224,19 @@ export function createBookStore({
     throw new TypeError("createBookStore requires a transport with request()");
   }
 
+  let sourceMap = { ...STORE_SOURCES, ...sources };
+  let validSources = new Set(Object.keys(sourceMap));
+
+  function validateSource(s) {
+    const key = normalizeSourceKey(s);
+    if (key === "all") return "all";
+    return validSources.has(key) ? key : "all";
+  }
+
   let source = validateSource(storage.get(STORAGE_KEYS.source));
   let ext = validateStoreExt(storage.get(STORAGE_KEYS.ext) || "");
   let lang = String(storage.get(STORAGE_KEYS.lang) || "");
+  let sort = validateSort(storage.get(STORAGE_KEYS.sort) || "");
 
   let debounceTimer = null;
   let searchSeq = 0;
@@ -170,6 +266,7 @@ export function createBookStore({
       source,
       ext,
       lang,
+      sort,
       feedVersion,
       query,
       page,
@@ -177,7 +274,7 @@ export function createBookStore({
       hasMore,
       loading,
       loadingPage,
-      rows: rows.slice(),
+      rows: sortStoreRows(rows, sort),
       resultCount,
       emptyStreak,
       pausedEmpty,
@@ -241,7 +338,7 @@ export function createBookStore({
   }
 
   function buildSearchUrl(q, p) {
-    const base = sources[source]?.search || STORE_SOURCES.all.search;
+    const base = sourceMap[source]?.search || STORE_SOURCES.all.search;
     return `${base}?q=${encodeURIComponent(q)}&page=${p}`
       + (ext ? `&ext=${encodeURIComponent(ext)}` : "")
       + (lang ? `&lang=${encodeURIComponent(lang)}` : "");
@@ -283,7 +380,7 @@ export function createBookStore({
       hasMore = Boolean(res?.has_more);
       loading = false;
       loadingPage = 0;
-      const warnText = formatPartialErrors(res?.errors, nextPage, sources);
+      const warnText = formatPartialErrors(res?.errors, nextPage, sourceMap);
       partialWarning = warnText;
       partialEnd = Boolean(warnText && !hasMore);
       const fresh = filterNewStoreRows(res?.results, seenKeys);
@@ -332,16 +429,53 @@ export function createBookStore({
     }, debounceMs);
   }
 
+  function setSources(list) {
+    if (!Array.isArray(list)) return;
+    const nextMap = { all: { ...STORE_SOURCES.all } };
+    for (const item of list) {
+      if (!item || !item.id) continue;
+      const key = normalizeSourceKey(item.id);
+      const apiId = encodeURIComponent(item.id);
+      nextMap[key] = {
+        id: item.id,
+        search: `/api/sources/${apiId}/search`,
+        queue: `/api/sources/${apiId}/queue`,
+        label: item.label || item.id,
+        badge: item.badge || item.label || item.id,
+        enabled: Boolean(item.enabled),
+        has_quota: Boolean(item.has_quota),
+        status: item.status || "",
+      };
+    }
+    sourceMap = nextMap;
+    validSources = new Set(Object.keys(nextMap));
+    if (!validSources.has(source)) {
+      source = "all";
+    }
+    notify();
+  }
+
   function setSource(s, { search: shouldSearch = true, persist = true, query: qOverride } = {}) {
-    if (!VALID_SOURCES.has(s) || source === s) return false;
-    source = s;
-    if (persist) storage.set(STORAGE_KEYS.source, s);
+    const key = normalizeSourceKey(s);
+    if (!validSources.has(key) || source === key) return false;
+    source = key;
+    if (persist) storage.set(STORAGE_KEYS.source, key);
     resetFeedInternal({ clearQuery: false });
     notify();
     const effectiveQuery = qOverride !== undefined ? String(qOverride) : query;
     if (shouldSearch && effectiveQuery.trim()) {
       search(effectiveQuery, 1);
     }
+    return true;
+  }
+
+  function setSort(nextSort, { persist = true } = {}) {
+    const v = validateSort(nextSort);
+    if (sort === v) return false;
+    sort = v;
+    if (persist) storage.set(STORAGE_KEYS.sort, v);
+    feedVersion += 1;
+    notify();
     return true;
   }
 
@@ -429,8 +563,10 @@ export function createBookStore({
     related = { bookId: book.id ?? null, author, loading: true, items: [], hidden: false };
     notify();
     try {
-      const searchUrl = sources[rowSource(book)]?.search || STORE_SOURCES.zlib.search;
-      const res = await transport.request(`${searchUrl}?q=${encodeURIComponent(author)}`);
+      const searchUrl = sourceMap[rowSource(book, sourceMap)]?.search || STORE_SOURCES.zlib.search;
+      const filterSuffix = (ext ? `&ext=${encodeURIComponent(ext)}` : "")
+        + (lang ? `&lang=${encodeURIComponent(lang)}` : "");
+      const res = await transport.request(`${searchUrl}?q=${encodeURIComponent(author)}${filterSuffix}`);
       if (seq !== relatedSearchSeq) return null;
       const list = Array.isArray(res?.results) ? res.results : [];
       const rel = list.filter((b) => b && b.id !== book.id).slice(0, 6);
@@ -462,9 +598,11 @@ export function createBookStore({
     storage.remove(STORAGE_KEYS.source);
     storage.remove(STORAGE_KEYS.ext);
     storage.remove(STORAGE_KEYS.lang);
+    storage.remove(STORAGE_KEYS.sort);
     source = "all";
     ext = "";
     lang = "";
+    sort = "";
     relatedSearchSeq += 1;
     related = { bookId: null, author: "", loading: false, items: [], hidden: true };
     resetFeedInternal({ clearQuery: true });
@@ -474,9 +612,11 @@ export function createBookStore({
   return {
     getSnapshot,
     subscribe,
+    setSources,
     setSource,
     setExt,
     setLang,
+    setSort,
     search,
     searchDebounced,
     loadNextPage,

@@ -85,7 +85,7 @@ CREATE TABLE IF NOT EXISTS download_jobs(
   meta_json TEXT NOT NULL DEFAULT '',
   created_at TEXT DEFAULT (datetime('now')),
   updated_at TEXT DEFAULT (datetime('now')),
-  UNIQUE(user_id, zlib_id)
+  UNIQUE(user_id, source, zlib_id)
 );
 CREATE TABLE IF NOT EXISTS kindle_devices(
   id INTEGER PRIMARY KEY,
@@ -518,6 +518,69 @@ def init() -> None:
             c.execute("ALTER TABLE download_jobs ADD COLUMN source TEXT NOT NULL DEFAULT 'zlibrary'")
         if "meta_json" not in cols:
             c.execute("ALTER TABLE download_jobs ADD COLUMN meta_json TEXT NOT NULL DEFAULT ''")
+        if cols:
+            dq_unique_sets = []
+            for idx in c.execute("PRAGMA index_list(download_jobs)").fetchall():
+                if idx["unique"]:
+                    icols = [
+                        ir["name"]
+                        for ir in c.execute(f"PRAGMA index_info('{idx['name']}')").fetchall()
+                    ]
+                    dq_unique_sets.append(tuple(icols))
+            if ("user_id", "source", "zlib_id") not in dq_unique_sets:
+                c.commit()
+                c.execute("PRAGMA foreign_keys=OFF")
+                try:
+                    c.execute("BEGIN")
+                    c.execute("""CREATE TABLE download_jobs_new(
+                      id INTEGER PRIMARY KEY,
+                      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                      zlib_id TEXT NOT NULL,
+                      title TEXT NOT NULL DEFAULT '',
+                      authors TEXT NOT NULL DEFAULT '',
+                      cover_url TEXT NOT NULL DEFAULT '',
+                      ext TEXT NOT NULL DEFAULT '',
+                      size_text TEXT NOT NULL DEFAULT '',
+                      status TEXT NOT NULL DEFAULT 'queued',
+                      error TEXT NOT NULL DEFAULT '',
+                      attempts INTEGER NOT NULL DEFAULT 0,
+                      bytes_done INTEGER,
+                      bytes_total INTEGER,
+                      next_attempt_at TEXT,
+                      source TEXT NOT NULL DEFAULT 'zlibrary',
+                      meta_json TEXT NOT NULL DEFAULT '',
+                      created_at TEXT DEFAULT (datetime('now')),
+                      updated_at TEXT DEFAULT (datetime('now')),
+                      UNIQUE(user_id, source, zlib_id)
+                    )""")
+                    src_expr = "source" if "source" in cols else "'zlibrary'"
+                    meta_expr = "meta_json" if "meta_json" in cols else "''"
+                    def _dq_col(name: str, default: str) -> str:
+                        return name if name in cols else default
+
+                    c.execute(f"""INSERT OR IGNORE INTO download_jobs_new(
+                        id, user_id, zlib_id, title, authors, cover_url, ext, size_text,
+                        status, error, attempts, bytes_done, bytes_total, next_attempt_at,
+                        source, meta_json, created_at, updated_at
+                      )
+                      SELECT id, user_id, zlib_id,
+                             {_dq_col('title', "''")}, {_dq_col('authors', "''")},
+                             {_dq_col('cover_url', "''")}, {_dq_col('ext', "''")},
+                             {_dq_col('size_text', "''")}, {_dq_col('status', "'queued'")},
+                             {_dq_col('error', "''")}, {_dq_col('attempts', '0')},
+                             {_dq_col('bytes_done', 'NULL')}, {_dq_col('bytes_total', 'NULL')},
+                             {_dq_col('next_attempt_at', 'NULL')}, {src_expr}, {meta_expr},
+                             {_dq_col('created_at', "datetime('now')")},
+                             {_dq_col('updated_at', "datetime('now')")}
+                      FROM download_jobs""")
+                    c.execute("DROP TABLE download_jobs")
+                    c.execute("ALTER TABLE download_jobs_new RENAME TO download_jobs")
+                    c.commit()
+                except Exception:
+                    c.rollback()
+                    raise
+                finally:
+                    c.execute("PRAGMA foreign_keys=ON")
         ucols = {r["name"] for r in c.execute("PRAGMA table_info(users)")}
         if "email" in ucols and "username" not in ucols:
             c.execute("ALTER TABLE users RENAME COLUMN email TO username")

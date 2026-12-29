@@ -11,7 +11,7 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any, NamedTuple
 
-from . import db, errors, metadata, services, webfetch
+from . import db, errors, library, metadata, services, webfetch
 from .storage import book_path, cover_path, file_hashes, store_file, write_bytes_atomic
 
 MetadataBuilder = Callable[[Path, str], Awaitable[dict]]
@@ -216,6 +216,13 @@ async def ingest_path(
         if row:
             book = _backfill_existing_book(con, dict(row), md5_hex, store_id)
             _link_user_book(con, user_id, book["id"])
+            library.fulfill_wishlist_for_book(
+                con,
+                user_id,
+                isbn=book.get("isbn") or "",
+                title=book.get("title") or "",
+                authors=book.get("authors") or "",
+            )
             return book, True
 
     meta = await _build_meta(metadata_builder, tmp, orig_name)
@@ -290,6 +297,13 @@ async def ingest_path(
                 book = _backfill_existing_book(con, dict(row), md5_hex, store_id)
                 dup = True
             _link_user_book(con, user_id, book["id"])
+            library.fulfill_wishlist_for_book(
+                con,
+                user_id,
+                isbn=book.get("isbn") or "",
+                title=book.get("title") or "",
+                authors=book.get("authors") or "",
+            )
             return book, dup
     except BaseException:
         if created_book:
