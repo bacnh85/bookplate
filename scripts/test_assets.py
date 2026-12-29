@@ -511,6 +511,40 @@ class MainAppAssetSmokeTests(unittest.IsolatedAsyncioTestCase):
                 fh = r_font.headers["etag"].strip('"')
                 self.assertIn(f"url('/fonts/{font_name}?v={fh}')", r_rdr_html.text)
                 self.assertIn(f"/fonts/{font_name}?v={fh}", shell)
+            for viet_font in ("Literata-VF-viet.woff2", "Literata-Italic-VF-viet.woff2"):
+                r_vfont = await cx.get(f"/fonts/{viet_font}")
+                vfh = r_vfont.headers["etag"].strip('"')
+                self.assertIn(f"/fonts/{viet_font}?v={vfh}", shell)
+                # Vietnamese subsets must NOT be eagerly preloaded in reader.html
+                self.assertNotIn(f'rel="preload" href="/fonts/{viet_font}', r_rdr_html.text)
+            for fol_path in (
+                "/foliate-js/view.js",
+                "/foliate-js/epub.js",
+                "/foliate-js/epubcfi.js",
+                "/foliate-js/pdf.js",
+                "/foliate-js/comic-book.js",
+                "/foliate-js/mobi.js",
+                "/foliate-js/fb2.js",
+                "/foliate-js/fixed-layout.js",
+                "/foliate-js/paginator.js",
+                "/foliate-js/progress.js",
+                "/foliate-js/overlayer.js",
+                "/foliate-js/text-walker.js",
+                "/foliate-js/search.js",
+                "/foliate-js/tts.js",
+                "/foliate-js/footnotes.js",
+                "/foliate-js/sanitize.js",
+                "/foliate-js/vendor/fflate.js",
+                "/foliate-js/vendor/zip.js",
+                "/foliate-js/vendor/pdfjs/pdf.mjs",
+                "/foliate-js/vendor/pdfjs/pdf.worker.mjs",
+                "/foliate-js/vendor/pdfjs/text_layer_builder.css",
+                "/foliate-js/vendor/pdfjs/annotation_layer_builder.css",
+            ):
+                rf = await cx.get(fol_path)
+                self.assertEqual(rf.status_code, 200, fol_path)
+                fh = rf.headers["etag"].strip('"')
+                self.assertIn(f"{fol_path}?v={fh}", shell)
             r_vf = await cx.get("/fonts/Literata-VF.woff2")
             vf_h = r_vf.headers["etag"].strip('"')
             self.assertIn(f'rel="preload" href="/fonts/Literata-VF.woff2?v={vf_h}"', r_rdr_html.text)

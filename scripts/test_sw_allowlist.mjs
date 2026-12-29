@@ -6,18 +6,29 @@ import vm from "node:vm";
 const ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
 const swSource = fs.readFileSync(path.join(ROOT, "web/sw.js"), "utf8");
 
-function loadServiceWorker() {
+function loadServiceWorker({ fetchImpl } = {}) {
   const listeners = new Map();
   const cacheStore = new Map();
+
+  function matchMap(map, req, opts) {
+    const raw = typeof req === "string" ? req : req.url;
+    if (map.has(raw)) return map.get(raw);
+    if (opts?.ignoreSearch) {
+      const targetPath = new URL(raw, "https://books.example.test").pathname;
+      for (const [k, v] of map.entries()) {
+        if (new URL(k, "https://books.example.test").pathname === targetPath) return v;
+      }
+    }
+    return undefined;
+  }
 
   function makeCache(name) {
     if (!cacheStore.has(name)) cacheStore.set(name, new Map());
     const map = cacheStore.get(name);
     return {
       async addAll() {},
-      async match(req) {
-        const key = typeof req === "string" ? req : req.url;
-        return map.get(key);
+      async match(req, opts) {
+        return matchMap(map, req, opts);
       },
       async put(req, res) {
         const key = typeof req === "string" ? req : req.url;
@@ -42,10 +53,10 @@ function loadServiceWorker() {
       async open(name) {
         return makeCache(name);
       },
-      async match(req) {
-        const key = typeof req === "string" ? req : req.url;
+      async match(req, opts) {
         for (const map of cacheStore.values()) {
-          if (map.has(key)) return map.get(key);
+          const hit = matchMap(map, req, opts);
+          if (hit !== undefined) return hit;
         }
         return undefined;
       },
@@ -56,7 +67,8 @@ function loadServiceWorker() {
         return cacheStore.delete(name);
       },
     },
-    async fetch() {
+    async fetch(req) {
+      if (fetchImpl) return fetchImpl(req);
       return new Response("{}", {
         status: 200,
         headers: { "Content-Type": "application/json" },
@@ -65,7 +77,7 @@ function loadServiceWorker() {
   };
 
   vm.runInNewContext(swSource, context, { filename: "web/sw.js" });
-  return { context, listeners };
+  return { context, listeners, cacheStore };
 }
 
 const { context, listeners } = loadServiceWorker();
@@ -249,6 +261,75 @@ for (const allowedApi of [
   const res = await dispatchFetch(allowedApi, "GET");
   assert.equal(res.handled, true, `GET ${allowedApi} must be handled by SW`);
   assert.equal(res.response?.status, 200, `GET ${allowedApi} should return 200`);
+}
+
+// 4. Offline annotations fallback matches across ?include_shared=1 and base URL,
+//    while non-annotation API queries (like /api/books?q=foo) do NOT cross-match.
+{
+  let netDown = false;
+  const sw = loadServiceWorker({
+    fetchImpl: async () => {
+      if (netDown) throw new TypeError("Failed to fetch");
+      return new Response("[]", {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    },
+  });
+  const fh = sw.listeners.get("fetch");
+  const send = async (urlPath) => {
+    let rw = null;
+    let wu = null;
+    fh({
+      request: { url: `https://books.example.test${urlPath}`, method: "GET", headers: new Headers() },
+      respondWith(p) { rw = p; },
+      waitUntil(p) { wu = p; },
+    });
+    const r = rw ? await rw : null;
+    if (wu) await wu;
+    return r;
+  };
+  const apiCache = await sw.context.caches.open("bookplate-api-v1");
+  await apiCache.put("https://books.example.test/api/books/99/annotations", new Response('[{"id":1}]', { status: 200 }));
+  await apiCache.put("https://books.example.test/api/books?q=dune", new Response('[{"id":7}]', { status: 200 }));
+  netDown = true;
+
+  const sharedFallback = await send("/api/books/99/annotations?include_shared=1");
+  assert.equal(sharedFallback.status, 200);
+  assert.equal(await sharedFallback.text(), '[{"id":1}]');
+
+  const noCrossMatch = await send("/api/books?q=other");
+  assert.equal(noCrossMatch.status, 503);
+
+  // Unstamped /foliate-js/vendor/pdfjs/* requests hit stamped entries in VERSION cache
+  let pdfWorkerFetched = false;
+  const swPdf = loadServiceWorker({
+    fetchImpl: async () => {
+      pdfWorkerFetched = true;
+      return new Response("net", { status: 200 });
+    },
+  });
+  const verCache = await swPdf.context.caches.open("bookplate-dev");
+  await verCache.put(
+    "https://books.example.test/foliate-js/vendor/pdfjs/pdf.worker.mjs?v=abc123def456",
+    new Response("cached-worker", { status: 200 }),
+  );
+  let rw = null;
+  let wu = null;
+  swPdf.listeners.get("fetch")({
+    request: {
+      url: "https://books.example.test/foliate-js/vendor/pdfjs/pdf.worker.mjs",
+      method: "GET",
+      headers: new Headers(),
+    },
+    respondWith(p) { rw = p; },
+    waitUntil(p) { wu = p; },
+  });
+  const workerRes = await rw;
+  if (wu) await wu;
+  assert.equal(workerRes.status, 200);
+  assert.equal(await workerRes.text(), "cached-worker");
+  assert.equal(pdfWorkerFetched, true, "stale-while-revalidate still refreshes in background");
 }
 
 console.log("test_sw_allowlist.mjs: ok");

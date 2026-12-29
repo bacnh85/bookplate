@@ -101,6 +101,7 @@ body:not(.chrome-hidden) #peek { visibility: hidden; }
   #zone-center { left: 25%; width: 50%; }
   #section-row { display: flex; justify-content: space-between; align-items: baseline; gap: 12px;
                  font-size: var(--fs-sm); color: var(--ink-soft); min-height: 1.3em; }
+  #offline-sync-status { font-size: var(--fs-sm); color: var(--accent); white-space: nowrap; flex: none; }
   #section-label { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   #progress { font-variant-numeric: tabular-nums; flex: none; }
   #nav-row { display: flex; align-items: center; gap: 8px; }
@@ -412,6 +413,7 @@ body:not(.chrome-hidden) #peek { visibility: hidden; }
 <div id="bottom-bar">
   <div id="section-row">
     <span id="section-label"></span>
+    <span id="offline-sync-status" role="status" aria-live="polite" hidden></span>
     <span id="progress"></span>
   </div>
   <div id="nav-row">

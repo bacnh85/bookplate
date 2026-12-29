@@ -3,7 +3,7 @@ import { lsGet, lsSet, fmtBytes, safeHttpUrl, toast, nextSeriesNumber } from "/j
 import { appendInlineMd, renderMarkdownDOM } from "/js/markdown.js";
 import { initNotebook } from "/js/notebook.js";
 import { createClientTransport } from "/js/client_transport.js";
-import { createOfflineBookCache, clearOfflineApiCache } from "/js/offline_book_cache.js";
+import { createOfflineBookCache, createOfflineOutbox, clearOfflineApiCache } from "/js/offline_book_cache.js";
 import { createDownloadQueue, QUEUE_TERMINAL, formatQuota } from "/js/download_queue.js";
 import { createAiAssistant } from "/js/ai_assistant.js";
 import {
@@ -25,6 +25,15 @@ const transport = createClientTransport({
 const offlineCache = createOfflineBookCache({
   fetchImpl: (...args) => transport.fetchRaw(...args),
 });
+const outbox = createOfflineOutbox();
+async function drainOfflineOutbox() {
+  const res = await outbox.drain({ transport }).catch(() => ({ synced: 0, remaining: 0, stopped: true }));
+  if (res.synced > 0) {
+    toast(`Synced ${res.synced} offline change${res.synced === 1 ? "" : "s"}`, "ok");
+    if (currentView === "home" || currentView === "library") rerenderView();
+  }
+}
+addEventListener("online", () => { drainOfflineOutbox(); });
 
 const downloadQueue = createDownloadQueue({
   transport,
@@ -280,6 +289,9 @@ function bookTile(b) {
   const fmtPill = b.alt_formats?.length
     ? `<span class="tile-formats" title="${esc([b.ext, ...b.alt_formats.map((f) => f.ext)].map((e) => (e || "").toUpperCase()).join(", "))}">${esc((b.ext || "").toUpperCase())} +${b.alt_formats.length}</span>`
     : "";
+  const offlineBadge = offlineIds.has(b.id)
+    ? `<span class="tile-offline" title="Saved for offline reading" aria-label="Available offline">⤓</span>`
+    : "";
   const rowText = `<div class="tile-text" title="${esc(b.title)}"><span class="tile-title">${esc(b.title)}</span><span class="tile-author">${esc(b.authors || "")}</span></div>`;
   const selCheck = selectMode
     ? `<span class="tile-check" aria-hidden="true">${selectedIds.has(b.id) ? "✓" : ""}</span>`
@@ -291,7 +303,7 @@ function bookTile(b) {
       ${b.cover_ext ? `<img loading="lazy" src="/api/books/${b.id}/cover?v=${b.cover_v ?? 0}" alt="">` : ""}
     </div>
     ${rowText}
-    <div class="tile-meta">${glyph}${stars}${fmtPill}${progress}
+    <div class="tile-meta">${glyph}${stars}${fmtPill}${offlineBadge}${progress}
       <button class="tile-more" type="button" aria-haspopup="menu" aria-label="Actions — ${esc(b.title)}">⋯</button>
     </div>`;
   el.querySelector(".cover img")?.addEventListener("error", (e) => e.currentTarget.remove());
@@ -359,8 +371,11 @@ async function loadShelf(q = "", resetLimit = true) {
     return Array.isArray(b.alt_formats) && b.alt_formats.some((f) => exts.includes((f.ext || "").toLowerCase()));
   };
   let filtered = shelfFilter ? books.filter((b) => matchesFormatFilter(b, EXT_GROUPS[shelfFilter])) : books;
-  if (metaFilter) filtered = filtered.filter((b) =>
-    metaFilter === "rated" ? b.rating > 0 : b.status === metaFilter);
+  if (metaFilter) filtered = filtered.filter((b) => {
+    if (metaFilter === "rated") return b.rating > 0;
+    if (metaFilter === "offline") return offlineIds.has(b.id);
+    return b.status === metaFilter;
+  });
   sortBooks(filtered);
   const totalCount = serverPaged && totalHdr != null ? totalHdr : filtered.length;
   const visible = serverPaged ? filtered : filtered.slice(0, shelfShownCount);
@@ -505,7 +520,7 @@ function renderMetaChips() {
   const activeKey = currentView === "authors" ? "authors" : (metaFilter || "");
   for (const [key, label] of [["", "Any status"], ["want", "Want"], ["reading", "Reading"],
                               ["read", "Read"], ["dnf", "DNF"], ["rated", "Rated ★"],
-                              ["series", "Series"], ["authors", "Authors"]]) {
+                              ["offline", "Offline"], ["series", "Series"], ["authors", "Authors"]]) {
     if (key === "series") {
       const sep = document.createElement("span");
       sep.className = "chip-sep";
@@ -802,12 +817,14 @@ async function toggleOfflineBook(b) {
   if (offlineIds.has(b.id)) {
     await clearOfflineBook(b.id);
     toast("Removed offline copy");
+    if (currentView === "home" || currentView === "library") rerenderView();
     return;
   }
   try {
     await offlineCache.saveBook(b);
     offlineIds.add(b.id);
     toast(`Saved "${b.title}" for offline reading`, "ok");
+    if (currentView === "home" || currentView === "library") rerenderView();
   } catch (err) {
     toast(`Save for offline failed: ${err.message}`, "error");
   }
@@ -4444,7 +4461,8 @@ async function boot() {
     $("#auth-view").hidden = true;
     $("#app-view").hidden = false;
     applyMe(me);
-    refreshOfflineIds();
+    await refreshOfflineIds();
+    drainOfflineOutbox();
     loadCollections();
     loadSmartShelves();
     refreshTrashBadge();
@@ -4481,7 +4499,7 @@ async function boot() {
     // covers come from the SW cache.
     $("#auth-view").hidden = true;
     $("#app-view").hidden = false;
-    refreshOfflineIds();
+    await refreshOfflineIds();
     show("home");
     window.__booted = true;
     loadHome().catch((err) => {

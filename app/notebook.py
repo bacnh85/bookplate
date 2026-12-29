@@ -570,6 +570,49 @@ def list_annotations(user_id: int, book_id: int, *, include_shared: bool | int =
     return [dict(r) for r in rows]
 
 
+def _parse_client_ts(raw: str | None) -> tuple[float, str] | None:
+    """Validate and parse an ISO-8601 or SQLite UTC timestamp -> (epoch_sec, normalized_utc_iso)."""
+    if raw is None:
+        return None
+    if not isinstance(raw, str) or not raw.strip() or len(raw) > 64:
+        raise ValidationError("client_ts must be a valid timestamp (max 64 characters)")
+    s = raw.strip().replace(" ", "T")
+    if s.endswith(("Z", "z")):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+    except ValueError as exc:
+        raise ValidationError("invalid client_ts") from exc
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    else:
+        dt = dt.astimezone(timezone.utc)
+    return dt.timestamp(), dt.strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+
+
+def _db_ts_epoch(raw: str | None) -> float:
+    if not raw:
+        return 0.0
+    s = str(raw).strip().replace(" ", "T")
+    if s.endswith(("Z", "z")):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+    except ValueError:
+        return 0.0
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
+
+
+def _validate_client_id(client_id: str | None) -> str | None:
+    if client_id is None:
+        return None
+    if not isinstance(client_id, str) or not client_id or len(client_id) > 128:
+        raise ValidationError("client_id must be between 1 and 128 characters")
+    return client_id
+
+
 def create_annotation(
     user_id: int,
     book_id: int,
@@ -581,6 +624,8 @@ def create_annotation(
     kind: str = "highlight",
     shared: bool = False,
     tags: str = "",
+    client_id: str | None = None,
+    client_ts: str | None = None,
 ) -> dict:
     """Create a single-book annotation and return the raw DB row dict."""
     if not cfi or len(cfi) > 512:
@@ -595,17 +640,42 @@ def create_annotation(
         raise ValidationError("invalid kind")
     if len(tags) > 500:
         raise ValidationError("tags exceeds 500 characters")
+    cid = _validate_client_id(client_id)
+    parsed_ts = _parse_client_ts(client_ts)
     norm_tags = services.normalize_tags(tags)
     with db.conn() as con:
         if not services.book_visible(con, user_id, book_id):
             raise NotFoundError("not found")
+        if cid is not None:
+            existing = con.execute(
+                "SELECT * FROM annotations WHERE user_id=? AND client_id=?",
+                (user_id, cid),
+            ).fetchone()
+            if existing:
+                return dict(existing)
         next_rev = "datetime('now', '+1 day')" if kind in ("highlight", "underline") else "NULL"
-        cur = con.execute(
-            f"""INSERT INTO annotations(user_id, book_id, cfi, text, note, color, kind, shared, tags, next_review_at)
-               VALUES(?,?,?,?,?,?,?,?,?,{next_rev})""",
-            (user_id, book_id, cfi, text, note, color, kind, 1 if shared else 0, norm_tags),
-        )
-        row = con.execute("SELECT * FROM annotations WHERE id=?", (cur.lastrowid,)).fetchone()
+        updated_expr = "?" if parsed_ts is not None else "datetime('now')"
+        params: list = [
+            user_id, book_id, cfi, text, note, color, kind, 1 if shared else 0, norm_tags, cid,
+        ]
+        if parsed_ts is not None:
+            params.append(parsed_ts[1])
+        try:
+            cur = con.execute(
+                f"""INSERT INTO annotations(user_id, book_id, cfi, text, note, color, kind, shared, tags, client_id, updated_at, next_review_at)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,{updated_expr},{next_rev})""",
+                tuple(params),
+            )
+            row = con.execute("SELECT * FROM annotations WHERE id=?", (cur.lastrowid,)).fetchone()
+        except sqlite3.IntegrityError:
+            if cid is None:
+                raise
+            row = con.execute(
+                "SELECT * FROM annotations WHERE user_id=? AND client_id=?",
+                (user_id, cid),
+            ).fetchone()
+            if not row:
+                raise
     return dict(row)
 
 
@@ -620,6 +690,7 @@ def update_annotation(
     tags: str | None = None,
     favorited: bool | None = None,
     review_state: str | None = None,
+    client_ts: str | None = None,
 ) -> dict:
     """Update owned annotation fields and return the raw DB row dict."""
     fields: dict = {}
@@ -647,20 +718,33 @@ def update_annotation(
         if review_state not in VALID_REVIEW_STATES:
             raise ValidationError("invalid review_state")
         fields["review_state"] = review_state
+    parsed_ts = _parse_client_ts(client_ts)
     if not fields:
         raise ValidationError("nothing to update")
     with db.conn() as con:
-        _own_annotation(con, annotation_id, user_id)
+        existing = _own_annotation(con, annotation_id, user_id)
+        if parsed_ts is not None:
+            existing_ts = existing["updated_at"] or existing["created_at"]
+            if parsed_ts[0] < _db_ts_epoch(existing_ts):
+                return dict(existing)
+            fields["updated_at"] = parsed_ts[1]
+        else:
+            fields["updated_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
         sets = ", ".join(f"{k}=?" for k in fields)
         con.execute(f"UPDATE annotations SET {sets} WHERE id=?", (*fields.values(), annotation_id))
         row = con.execute("SELECT * FROM annotations WHERE id=?", (annotation_id,)).fetchone()
     return dict(row)
 
 
-def delete_annotation(user_id: int, annotation_id: int) -> dict:
-    """Delete an owned annotation."""
+def delete_annotation(user_id: int, annotation_id: int, *, client_ts: str | None = None) -> dict:
+    """Delete an owned annotation (honoring last-write-wins when client_ts is supplied)."""
+    parsed_ts = _parse_client_ts(client_ts)
     with db.conn() as con:
-        _own_annotation(con, annotation_id, user_id)
+        existing = _own_annotation(con, annotation_id, user_id)
+        if parsed_ts is not None:
+            existing_ts = existing["updated_at"] or existing["created_at"]
+            if parsed_ts[0] < _db_ts_epoch(existing_ts):
+                return {"ok": True, "deleted": False, "stale": True}
         con.execute("DELETE FROM annotations WHERE id=?", (annotation_id,))
     return {"ok": True}
 
