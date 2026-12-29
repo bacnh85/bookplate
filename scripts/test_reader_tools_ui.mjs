@@ -59,6 +59,27 @@ for (const needle of [
   assert.ok(readerJs.includes(needle), `web/reader.js missing wiring: ${needle}`);
 }
 
+// 2b. Offline reading outbox + shelf offline badge & filter wiring
+assert.ok(readerHtml.includes('id="offline-sync-status"'), "web/reader.html missing #offline-sync-status");
+for (const needle of [
+  "createOfflineOutbox",
+  "Saved offline — will sync",
+  "applyPendingAnnotations",
+  "drainOutboxAndRefresh",
+  'addEventListener("online"',
+]) {
+  assert.ok(readerJs.includes(needle), `web/reader.js missing offline outbox wiring: ${needle}`);
+}
+for (const needle of [
+  "createOfflineOutbox",
+  "tile-offline",
+  '["offline", "Offline"]',
+  'metaFilter === "offline"',
+  'addEventListener("online"',
+]) {
+  assert.ok(appJs.includes(needle), `web/app.js missing offline UI/outbox wiring: ${needle}`);
+}
+
 // 3. Index HTML & app.js wiring
 for (const id of [
   "set-tts-enabled",

@@ -29,6 +29,7 @@ self.addEventListener("activate", (e) => {
 });
 
 const BOOK_FILE_RE = /^\/api\/books\/\d+\/file$/;
+const BOOK_ANNOTATIONS_RE = /^\/api\/books\/\d+\/annotations$/;
 const isBookFile = (url) => BOOK_FILE_RE.test(url.pathname);
 
 const OFFLINE_CACHEABLE_API_PATTERNS = [
@@ -145,7 +146,8 @@ self.addEventListener("fetch", (e) => {
         }
         return r;
       } catch {
-        const cached = await caches.match(e.request);
+        const cached = await caches.match(e.request)
+          || (BOOK_ANNOTATIONS_RE.test(path) ? await caches.match(e.request, { ignoreSearch: true }) : null);
         if (cached) return cached;
         return new Response(JSON.stringify({ offline: true }), {
           status: 503, headers: { "Content-Type": "application/json" } });
@@ -155,8 +157,12 @@ self.addEventListener("fetch", (e) => {
   }
 
   // static shell + foliate modules + fonts: cache-first, background revalidate
+  // Unstamped /foliate-js/vendor/pdfjs/* URLs (pdf.worker.mjs + CSS built via
+  // new URL(..., import.meta.url)) match the current VERSION's stamped precache.
+  const isUnstampedPdfjs = !url.search && path.startsWith("/foliate-js/vendor/pdfjs/");
   e.respondWith((async () => {
-    const cached = await caches.match(e.request);
+    const cached = await caches.match(e.request)
+      || (isUnstampedPdfjs ? await caches.match(e.request, { ignoreSearch: true }) : null);
     if (cached) {
       // background revalidate (stale-while-revalidate)
       e.waitUntil(fetch(e.request).then((r) => {

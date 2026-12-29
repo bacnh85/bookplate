@@ -5,7 +5,12 @@ if ("serviceWorker" in navigator) addEventListener("load", () =>
   navigator.serviceWorker.register("/sw.js").catch(() => {}));
 import { lsGet, lsSet } from "/js/utils.js";
 import { createClientTransport } from "/js/client_transport.js";
-import { clearOfflineApiCache, offlineFileUrl } from "/js/offline_book_cache.js";
+import {
+  clearOfflineApiCache,
+  createOfflineOutbox,
+  generateClientId,
+  offlineFileUrl,
+} from "/js/offline_book_cache.js";
 import { createNoopFormat, createReaderFormat, parseCbzPageIndex } from "/js/reader_format.js";
 import { createReaderProgress } from "/js/reader_progress.js";
 import { renderQuoteCard } from "/js/quote_card.js";
@@ -28,10 +33,53 @@ async function handleUnauthorized() {
   location.assign("/");
 }
 const transport = createClientTransport({ onUnauthorized: handleUnauthorized });
+const outbox = createOfflineOutbox();
+let syncStatusTimer = null;
+function setSyncStatus(msg = "", { autoClearMs = 0 } = {}) {
+  clearTimeout(syncStatusTimer);
+  syncStatusTimer = null;
+  const el = $("#offline-sync-status");
+  if (!el) return;
+  el.textContent = msg;
+  el.hidden = !msg;
+  if (msg && autoClearMs > 0) {
+    syncStatusTimer = setTimeout(() => {
+      if (el.textContent === msg) { el.textContent = ""; el.hidden = true; }
+    }, autoClearMs);
+  }
+}
+function isOfflineOrTransient(err) {
+  const s = err?.status;
+  if (typeof s !== "number") return true;
+  return s === 408 || s === 429 || s >= 500;
+}
+function tempAnnoId(clientId) {
+  let h = 0;
+  const s = String(clientId || "");
+  for (let i = 0; i < s.length; i++) h = ((h << 5) - h + s.charCodeAt(i)) | 0;
+  return -(Math.abs(h) || 1);
+}
+async function drainOutboxAndRefresh() {
+  const res = await outbox.drain({ transport }).catch(() => ({ synced: 0, remaining: 0, stopped: true }));
+  if (res.synced > 0) {
+    setSyncStatus(res.remaining > 0 ? "Saved offline — will sync" : "Synced", { autoClearMs: res.remaining > 0 ? 0 : 2500 });
+    if (view && (readerFormat.supportsAnnotations || readerFormat.supportsBookmarks)) {
+      await loadAnnotations();
+      if (!$("#anno-panel")?.hidden) renderAnnoList();
+      syncBookmarkBtn();
+    }
+  } else if (res.remaining > 0) {
+    setSyncStatus("Saved offline — will sync");
+  }
+}
+addEventListener("online", () => { drainOutboxAndRefresh(); });
+
 const progress = createReaderProgress({
   bookId: id,
   transport,
   storage: { get: lsGet, set: lsSet },
+  outbox,
+  onStatus: (msg) => setSyncStatus(msg),
 });
 
 let book;
@@ -379,7 +427,8 @@ async function loadAnnotations() {
   readerFormat.clearAllAnnotations(prev);
   let items = [];
   const qs = includeSharedAnnos ? "?include_shared=1" : "";
-  try { items = await transport.request(`/api/books/${id}/annotations${qs}`); } catch { return; }
+  try { items = await transport.request(`/api/books/${id}/annotations${qs}`); } catch { items = []; }
+  items = await outbox.applyPendingAnnotations(id, items);
   for (const a of items) {
     if (a.is_own === undefined) a.is_own = true;
     indexAnnotation(a);
@@ -504,9 +553,32 @@ function hideNotePop() { setNoteError(""); $("#note-pop").hidden = true; noteTar
 
 async function saveHighlightWithColor(color, kind = "highlight") {
   if (!selCfi) return;
-  const a = await transport.request(`/api/books/${id}/annotations`, {
-    method: "POST", json: { cfi: selCfi, text: selText, kind, color },
-  }).catch(() => null);
+  const clientId = generateClientId();
+  const clientTs = new Date().toISOString();
+  const payload = { cfi: selCfi, text: selText, note: "", kind, color, shared: false, tags: "" };
+  let a = null;
+  try {
+    a = await transport.request(`/api/books/${id}/annotations`, {
+      method: "POST", json: { ...payload, client_id: clientId, client_ts: clientTs },
+    });
+  } catch (err) {
+    if (err?.status === 401) return;
+    if (!isOfflineOrTransient(err)) {
+      setSyncStatus(`Could not save highlight: ${err?.message || "error"}`, { autoClearMs: 4000 });
+      return;
+    }
+    await outbox.enqueue({ op: "annotation_create", bookId: Number(rawId), clientId, clientTs, payload });
+    a = {
+      id: tempAnnoId(clientId),
+      _clientId: clientId,
+      _offlinePending: true,
+      book_id: Number(rawId),
+      ...payload,
+      shared: 0,
+      created_at: clientTs,
+    };
+    setSyncStatus("Saved offline — will sync");
+  }
   if (!a) return;
   a.is_own = true;
   indexAnnotation(a);
@@ -741,11 +813,31 @@ document.querySelectorAll("[data-note-color]").forEach((btn) => {
 });
 $("#note-under").onclick = () => { noteColor = "under"; noteKind = "underline"; syncNoteKindUI(); };
 $("#note-cancel").onclick = hideNotePop;
+async function deleteAnnotationOfflineAware(a) {
+  const clientTs = new Date().toISOString();
+  const isTemp = a._offlinePending && a._clientId && a.id < 0;
+  if (isTemp) {
+    await outbox.enqueue({ op: "annotation_delete", bookId: Number(rawId), annotationId: null, clientId: a._clientId, clientTs });
+    return;
+  }
+  try {
+    await transport.request(`/api/annotations/${a.id}?client_ts=${encodeURIComponent(clientTs)}`, { method: "DELETE" });
+  } catch (err) {
+    if (err?.status === 401) return;
+    if (!isOfflineOrTransient(err)) {
+      setSyncStatus(`Could not delete: ${err?.message || "error"}`, { autoClearMs: 4000 });
+      return;
+    }
+    await outbox.enqueue({ op: "annotation_delete", bookId: Number(rawId), annotationId: a.id, clientId: a._clientId || null, clientTs });
+    setSyncStatus("Saved offline — will sync");
+  }
+}
+
 $("#note-del").onclick = async () => {
   const a = noteTarget;
   if (!a) return;
   hideNotePop();
-  await transport.request(`/api/annotations/${a.id}`, { method: "DELETE" }).catch(() => {});
+  await deleteAnnotationOfflineAware(a);
   unindexAnnotation(a);
   readerFormat.removeAnnotation(a);
 };
@@ -753,6 +845,7 @@ $("#note-save").onclick = async () => {
   const note = $("#note-text").value.trim();
   const tags = ($("#note-tags")?.value || "").trim();
   const shared = !!$("#note-shared")?.checked;
+  const clientTs = new Date().toISOString();
   setNoteError("");
   if (noteTarget) {
     if (noteTarget.is_own === false) { hideNotePop(); return; }
@@ -760,24 +853,44 @@ $("#note-save").onclick = async () => {
     const patch = { note, color: noteColor, kind: noteKind, shared, tags };
     $("#note-save").disabled = true;
     try {
-      const updated = await transport.request(`/api/annotations/${a.id}`, { method: "PATCH", json: patch });
+      if (a._offlinePending && a._clientId && a.id < 0) {
+        await outbox.enqueue({ op: "annotation_update", bookId: Number(rawId), annotationId: null, clientId: a._clientId, clientTs, patch });
+        a.note = note; a.color = noteColor; a.kind = noteKind; a.shared = shared ? 1 : 0; a.tags = tags;
+        readerFormat.redrawAnnotation(a);
+        setSyncStatus("Saved offline — will sync");
+        hideNotePop();
+        return;
+      }
+      const updated = await transport.request(`/api/annotations/${a.id}`, {
+        method: "PATCH", json: { ...patch, client_ts: clientTs },
+      });
       if (!updated) throw new Error("Empty response");
       a.note = updated.note; a.color = updated.color; a.kind = updated.kind; a.shared = updated.shared; a.tags = updated.tags || "";
       readerFormat.redrawAnnotation(a);
       hideNotePop();
     } catch (err) {
       if (err?.status === 401) return;
-      setNoteError(`Could not save note: ${err?.message || "request failed"}`);
+      if (isOfflineOrTransient(err)) {
+        await outbox.enqueue({ op: "annotation_update", bookId: Number(rawId), annotationId: a.id, clientId: a._clientId || null, clientTs, patch });
+        a.note = note; a.color = noteColor; a.kind = noteKind; a.shared = shared ? 1 : 0; a.tags = tags; a._offlinePending = true;
+        readerFormat.redrawAnnotation(a);
+        setSyncStatus("Saved offline — will sync");
+        hideNotePop();
+      } else {
+        setNoteError(`Could not save note: ${err?.message || "request failed"}`);
+      }
     } finally {
       $("#note-save").disabled = false;
     }
     return;
   }
   if (!selCfi) { hideNotePop(); return; }
+  const clientId = generateClientId();
+  const payload = { cfi: selCfi, text: selText, note, kind: noteKind, color: noteColor, shared, tags };
   $("#note-save").disabled = true;
   try {
     const a = await transport.request(`/api/books/${id}/annotations`, {
-      method: "POST", json: { cfi: selCfi, text: selText, note, kind: noteKind, color: noteColor, shared, tags },
+      method: "POST", json: { ...payload, client_id: clientId, client_ts: clientTs },
     });
     if (!a) throw new Error("Empty response");
     hideNotePop();
@@ -787,7 +900,26 @@ $("#note-save").onclick = async () => {
     hideSelPop(); getActiveSelection()?.removeAllRanges?.();
   } catch (err) {
     if (err?.status === 401) return;
-    setNoteError(`Could not save note: ${err?.message || "request failed"}`);
+    if (isOfflineOrTransient(err)) {
+      await outbox.enqueue({ op: "annotation_create", bookId: Number(rawId), clientId, clientTs, payload });
+      const a = {
+        id: tempAnnoId(clientId),
+        _clientId: clientId,
+        _offlinePending: true,
+        book_id: Number(rawId),
+        ...payload,
+        shared: shared ? 1 : 0,
+        is_own: true,
+        created_at: clientTs,
+      };
+      hideNotePop();
+      indexAnnotation(a);
+      readerFormat.drawAnnotation(a);
+      hideSelPop(); getActiveSelection()?.removeAllRanges?.();
+      setSyncStatus("Saved offline — will sync");
+    } else {
+      setNoteError(`Could not save note: ${err?.message || "request failed"}`);
+    }
   } finally {
     $("#note-save").disabled = false;
   }
@@ -806,13 +938,36 @@ async function toggleBookmark() {
   if (!cfi) return;
   const existing = [...annos.values()].find(a => a.is_own !== false && a.kind === "bookmark" && a.cfi === cfi);
   if (existing) {
-    transport.request(`/api/annotations/${existing.id}`, { method: "DELETE" }).catch(() => {});
+    await deleteAnnotationOfflineAware(existing);
     unindexAnnotation(existing);
     $("#btn-bookmark").classList.remove("active");
   } else {
-    const a = await transport.request(`/api/books/${id}/annotations`, {
-      method: "POST", json: { cfi, kind: "bookmark" },
-    }).catch(() => null);
+    const clientId = generateClientId();
+    const clientTs = new Date().toISOString();
+    const payload = { cfi, text: "", note: "", color: "yellow", kind: "bookmark", shared: false, tags: "" };
+    let a = null;
+    try {
+      a = await transport.request(`/api/books/${id}/annotations`, {
+        method: "POST", json: { cfi, kind: "bookmark", client_id: clientId, client_ts: clientTs },
+      });
+    } catch (err) {
+      if (err?.status === 401) return;
+      if (!isOfflineOrTransient(err)) {
+        setSyncStatus(`Could not save bookmark: ${err?.message || "error"}`, { autoClearMs: 4000 });
+        return;
+      }
+      await outbox.enqueue({ op: "annotation_create", bookId: Number(rawId), clientId, clientTs, payload });
+      a = {
+        id: tempAnnoId(clientId),
+        _clientId: clientId,
+        _offlinePending: true,
+        book_id: Number(rawId),
+        ...payload,
+        shared: 0,
+        created_at: clientTs,
+      };
+      setSyncStatus("Saved offline — will sync");
+    }
     if (!a) return;
     a.is_own = true;
     indexAnnotation(a);
@@ -883,7 +1038,7 @@ function renderAnnoList() {
       del.type = "button"; del.className = "anno-del"; del.textContent = "×"; del.setAttribute("aria-label", "Delete");
       del.onclick = async (e) => {
         e.stopPropagation();
-        await transport.request(`/api/annotations/${a.id}`, { method: "DELETE" }).catch(() => {});
+        await deleteAnnotationOfflineAware(a);
         unindexAnnotation(a);
         readerFormat.removeAnnotation(a);
         renderAnnoList(); syncBookmarkBtn();
@@ -1618,6 +1773,7 @@ async function openFoliate(file) {
     readerFormat.onSectionLoad(detail.doc, detail.index);
   });
 
+  await drainOutboxAndRefresh();
   await loadAnnotations();
 
   // resume at the NEWER position (server syncs across devices, local wins when

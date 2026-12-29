@@ -858,5 +858,155 @@ class UnifiedExporterTests(unittest.TestCase):
         self.assertEqual(len(bulk.items), 514)
 
 
+class TestOfflineAnnotationIdempotencyAndLWW(unittest.TestCase):
+    def setUp(self):
+        clear_db()
+        self.alice = mk_user("alice")
+        self.bob = mk_user("bob")
+        self.book = mk_book("Book", self.alice, "sha-offline-1", authors="Author")
+        share_book(self.book, self.alice, self.bob)
+
+    def tearDown(self):
+        clear_db()
+
+    def test_create_annotation_idempotent_by_client_id(self):
+        a1 = notebook.create_annotation(
+            self.alice,
+            self.book,
+            cfi="epubcfi(/6/2)",
+            text="Quote",
+            client_id="cid-1",
+            client_ts="2026-04-01T10:00:00.000Z",
+        )
+        a2 = notebook.create_annotation(
+            self.alice,
+            self.book,
+            cfi="epubcfi(/6/2)",
+            text="Quote retry",
+            client_id="cid-1",
+            client_ts="2026-04-01T10:00:05.000Z",
+        )
+        self.assertEqual(a1["id"], a2["id"])
+        self.assertEqual(a2["text"], "Quote")
+
+        # Same client_id for a different user creates a distinct row
+        b1 = notebook.create_annotation(
+            self.bob,
+            self.book,
+            cfi="epubcfi(/6/2)",
+            text="Bob quote",
+            client_id="cid-1",
+            client_ts="2026-04-01T10:00:00.000Z",
+        )
+        self.assertNotEqual(a1["id"], b1["id"])
+        self.assertEqual(len(notebook.list_annotations(self.alice, self.book)), 1)
+        self.assertEqual(len(notebook.list_annotations(self.bob, self.book)), 1)
+
+    def test_update_and_delete_last_write_wins_by_client_ts(self):
+        a = notebook.create_annotation(
+            self.alice,
+            self.book,
+            cfi="epubcfi(/6/4)",
+            text="Passage",
+            note="v1",
+            client_id="cid-lww",
+            client_ts="2026-04-01T10:05:00.000Z",
+        )
+        # Stale edit is ignored
+        stale = notebook.update_annotation(
+            self.alice,
+            a["id"],
+            note="stale-v0",
+            client_ts="2026-04-01T10:04:00.000Z",
+        )
+        self.assertEqual(stale["note"], "v1")
+
+        # Newer edit wins
+        fresh = notebook.update_annotation(
+            self.alice,
+            a["id"],
+            note="fresh-v2",
+            client_ts="2026-04-01T10:06:00.000Z",
+        )
+        self.assertEqual(fresh["note"], "fresh-v2")
+
+        # Stale delete does NOT remove newer annotation
+        del_stale = notebook.delete_annotation(
+            self.alice,
+            a["id"],
+            client_ts="2026-04-01T10:05:30.000Z",
+        )
+        self.assertTrue(del_stale.get("stale"))
+        self.assertEqual(len(notebook.list_annotations(self.alice, self.book)), 1)
+
+        # Newer delete removes annotation
+        del_fresh = notebook.delete_annotation(
+            self.alice,
+            a["id"],
+            client_ts="2026-04-01T10:07:00.000Z",
+        )
+        self.assertTrue(del_fresh["ok"])
+        self.assertEqual(len(notebook.list_annotations(self.alice, self.book)), 0)
+
+    def test_validation_bounds_enforced_before_db_access(self):
+        from unittest.mock import patch
+
+        with patch.object(db, "conn", side_effect=AssertionError("DB touched")):
+            with self.assertRaises(errors.ValidationError):
+                notebook.create_annotation(self.alice, self.book, cfi="c", client_id="")
+            with self.assertRaises(errors.ValidationError):
+                notebook.create_annotation(self.alice, self.book, cfi="c", client_id="x" * 129)
+            with self.assertRaises(errors.ValidationError):
+                notebook.create_annotation(self.alice, self.book, cfi="c", client_ts="not-a-date")
+            with self.assertRaises(errors.ValidationError):
+                notebook.update_annotation(self.alice, 1, note="ok", client_ts="x" * 65)
+            with self.assertRaises(errors.ValidationError):
+                notebook.delete_annotation(self.alice, 1, client_ts="bad-ts")
+
+    def test_db_migration_adds_client_id_and_updated_at_idempotently(self):
+        legacy_dir = tempfile.TemporaryDirectory(prefix="bookplate-nb-legacy-")
+        try:
+            lp = pathlib.Path(legacy_dir.name)
+            orig_d, orig_p = db.DATA_DIR, db.DB_PATH
+            db.DATA_DIR = lp
+            db.DB_PATH = lp / "ebook.db"
+            try:
+                db.init()
+                con = sqlite3.connect(str(db.DB_PATH))
+                con.execute("PRAGMA foreign_keys=OFF")
+                con.execute("DROP TRIGGER IF EXISTS annotations_fts_ai")
+                con.execute("DROP TRIGGER IF EXISTS annotations_fts_ad")
+                con.execute("DROP TRIGGER IF EXISTS annotations_fts_au")
+                con.execute("DROP TABLE IF EXISTS annotations_fts")
+                con.execute("DROP INDEX IF EXISTS idx_annotations_user_client_id")
+                con.execute("DROP TABLE annotations")
+                con.execute(
+                    """CREATE TABLE annotations(
+                        id INTEGER PRIMARY KEY,
+                        user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                        book_id INTEGER REFERENCES books(id) ON DELETE SET NULL,
+                        cfi TEXT NOT NULL,
+                        text TEXT NOT NULL DEFAULT '',
+                        note TEXT NOT NULL DEFAULT '',
+                        color TEXT NOT NULL DEFAULT 'yellow',
+                        kind TEXT NOT NULL DEFAULT 'highlight',
+                        shared INTEGER NOT NULL DEFAULT 0,
+                        created_at TEXT DEFAULT (datetime('now'))
+                    )"""
+                )
+                con.commit()
+                con.close()
+                db.init()
+                db.init()  # idempotent second run
+                with db.conn() as c:
+                    cols = {r["name"] for r in c.execute("PRAGMA table_info(annotations)")}
+                    self.assertIn("client_id", cols)
+                    self.assertIn("updated_at", cols)
+            finally:
+                db.DATA_DIR, db.DB_PATH = orig_d, orig_p
+        finally:
+            legacy_dir.cleanup()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

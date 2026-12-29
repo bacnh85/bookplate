@@ -31,9 +31,12 @@ export function createReaderProgress({
   transport,
   storage,
   clock = DEFAULT_CLOCK,
+  outbox = null,
+  onStatus = null,
   debounceMs = 2000,
   retryMs = 2000,
   deepLinkReleaseMs = 600,
+  maxGapMs = 15 * 60 * 1000,
 } = {}) {
   const progressKey = `progress-${bookId}`;
   let putTimer = null;
@@ -43,6 +46,21 @@ export function createReaderProgress({
   let inFlightPos = null;
   let suppressProgressSave = false;
   let disposed = false;
+  let lastActiveMs = null;
+  let sessionMinutesAcc = 0;
+
+  function accumulateSession(nowMs) {
+    if (lastActiveMs !== null && nowMs > lastActiveMs) {
+      const gap = Math.min(nowMs - lastActiveMs, maxGapMs);
+      sessionMinutesAcc += gap / 60000;
+    }
+    lastActiveMs = nowMs;
+  }
+
+  function roundMin(n) {
+    if (!Number.isFinite(n) || n <= 0) return 0;
+    return Math.round(n * 100) / 100;
+  }
 
   function clearPutTimer() {
     if (putTimer !== null) {
@@ -98,13 +116,30 @@ export function createReaderProgress({
     }
     const pos = pendingPos;
     inFlightPos = pos;
+    const sentMin = outbox ? roundMin(sessionMinutesAcc) : 0;
+    const payload = outbox
+      ? {
+          cfi: pos.cfi,
+          pct: pos.pct,
+          client_ts: pos.clientTs,
+          ...(sentMin > 0 ? { session_minutes: sentMin } : {}),
+        }
+      : pos;
     const p = (async () => {
       try {
         const data = await transport.request(`/api/books/${bookId}/progress`, {
           method: "PUT",
-          json: pos,
+          json: payload,
           keepalive: true,
         });
+        if (outbox) {
+          sessionMinutesAcc = Math.max(0, sessionMinutesAcc - sentMin);
+          await outbox.clearProgress?.(bookId, {
+            sentSessionMinutes: sentMin,
+            sentClientTs: pos.clientTs,
+          });
+          onStatus?.("");
+        }
         if (pendingPos === pos) pendingPos = null;
         const serverMs = parseServerTimestamp(data?.updated_at);
         if (serverMs) {
@@ -115,6 +150,26 @@ export function createReaderProgress({
         const status = err?.status;
         if (typeof status === "number" && status >= 400 && status < 500) {
           if (pendingPos === pos) pendingPos = null;
+          return false;
+        }
+        if (outbox) {
+          sessionMinutesAcc = Math.max(0, sessionMinutesAcc - sentMin);
+          await outbox.enqueue({
+            op: "progress",
+            bookId,
+            cfi: pos.cfi,
+            pct: pos.pct,
+            clientTs: pos.clientTs,
+            sessionMinutes: sentMin,
+          });
+          if (pendingPos === pos) pendingPos = null;
+          onStatus?.("Saved offline — will sync");
+          if (!disposed) {
+            clearPutTimer();
+            putTimer = clock.setTimeout(() => {
+              outbox.drain?.({ transport }).catch(() => {});
+            }, retryMs);
+          }
           return false;
         }
         if (!disposed && pendingPos === pos) {
@@ -137,10 +192,16 @@ export function createReaderProgress({
 
   function recordLocation({ cfi, pct }) {
     if (suppressProgressSave) return false;
+    const nowMs = clock.now();
     storage?.set?.(progressKey, cfi);
     storage?.set?.(`${progressKey}-pct`, String(pct));
-    storage?.set?.(`${progressKey}-t`, String(clock.now()));
-    pendingPos = { cfi, pct };
+    storage?.set?.(`${progressKey}-t`, String(nowMs));
+    if (outbox) {
+      accumulateSession(nowMs);
+      pendingPos = { cfi, pct, clientTs: new Date(nowMs).toISOString() };
+    } else {
+      pendingPos = { cfi, pct };
+    }
     clearPutTimer();
     if (!disposed) {
       putTimer = clock.setTimeout(() => {

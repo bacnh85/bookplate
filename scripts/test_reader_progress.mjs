@@ -513,4 +513,105 @@ function makeMemoryStorage(initial = {}) {
   }
 }
 
+// 13. Outbox + active session tracking: enqueues offline with status feedback, zero double counting
+{
+  const storage = makeMemoryStorage();
+  const baseMs = Date.parse("2026-04-01T12:00:00.000Z");
+  const clock = makeFakeClock(baseMs);
+  const statuses = [];
+  const queued = [];
+  let drainCalls = 0;
+  let online = false;
+  const sent = [];
+
+  const outbox = {
+    async enqueue(op) {
+      const prev = queued.find((q) => q.op === "progress" && q.bookId === op.bookId);
+      if (prev) {
+        prev.cfi = op.cfi;
+        prev.pct = op.pct;
+        prev.clientTs = op.clientTs;
+        prev.sessionMinutes = Math.round(((prev.sessionMinutes || 0) + (op.sessionMinutes || 0)) * 100) / 100;
+      } else {
+        queued.push({ ...op });
+      }
+    },
+    async clearProgress(bookId) {
+      const idx = queued.findIndex((q) => q.op === "progress" && q.bookId === bookId);
+      if (idx >= 0) queued.splice(idx, 1);
+    },
+    async drain({ transport }) {
+      drainCalls++;
+      if (!online) return { synced: 0, remaining: queued.length, stopped: true };
+      const copy = [...queued];
+      for (const item of copy) {
+        await transport.request(`/api/books/${item.bookId}/progress`, {
+          method: "PUT",
+          json: {
+            cfi: item.cfi,
+            pct: item.pct,
+            client_ts: item.clientTs,
+            ...(item.sessionMinutes > 0 ? { session_minutes: item.sessionMinutes } : {}),
+          },
+        });
+      }
+      queued.length = 0;
+      return { synced: copy.length, remaining: 0, stopped: false };
+    },
+  };
+
+  const transport = {
+    async request(_path, opts) {
+      if (!online) throw new TypeError("Failed to fetch");
+      sent.push(opts.json);
+      return { updated_at: "2026-04-01 12:10:00" };
+    },
+  };
+
+  const progress = createReaderProgress({
+    bookId: 21,
+    transport,
+    storage,
+    clock,
+    outbox,
+    onStatus: (msg) => statuses.push(msg),
+    debounceMs: 1000,
+    retryMs: 5000,
+  });
+
+  // First page turn at T=0, then second at T+4min, offline flush
+  progress.recordLocation({ cfi: "cfi-1", pct: 10 });
+  await clock.advance(4 * 60 * 1000);
+  progress.recordLocation({ cfi: "cfi-2", pct: 20 });
+  await clock.advance(1000); // debounce fires -> fails offline
+
+  assert.equal(queued.length, 1);
+  assert.equal(queued[0].cfi, "cfi-2");
+  assert.equal(queued[0].pct, 20);
+  assert.equal(queued[0].sessionMinutes, 4);
+  assert.equal(statuses.at(-1), "Saved offline — will sync");
+
+  // Third page turn at T+9min (another 5 min offline, note 4m1s + ~4m59s)
+  await clock.advance(5 * 60 * 1000);
+  progress.recordLocation({ cfi: "cfi-3", pct: 35 });
+  await clock.advance(1000);
+
+  assert.equal(queued.length, 1);
+  assert.equal(queued[0].cfi, "cfi-3");
+  assert.equal(queued[0].pct, 35);
+  assert.ok(queued[0].sessionMinutes >= 8.9 && queued[0].sessionMinutes <= 9.1, `got ${queued[0].sessionMinutes}`);
+
+  // Reconnect and drain -> single PUT with all accumulated offline minutes
+  online = true;
+  await outbox.drain({ transport });
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].cfi, "cfi-3");
+  assert.equal(sent[0].pct, 35);
+  assert.ok(sent[0].session_minutes >= 8.9 && sent[0].session_minutes <= 9.1);
+  assert.ok(typeof sent[0].client_ts === "string" && sent[0].client_ts.endsWith("Z"));
+  assert.ok(drainCalls >= 1);
+
+  progress.dispose();
+}
+
 console.log("test_reader_progress OK");
