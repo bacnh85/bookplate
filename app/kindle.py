@@ -179,7 +179,7 @@ def send(
     # @kindle.com rule can't relay through the admin's SMTP either
     to = to.strip()
     if not re.fullmatch(r"[^@\s,;<>]+@kindle\.com", to, re.I):
-        raise KindleError("device address must end in @kindle.com — re-add it under Settings → Kindle devices")
+        raise KindleError("device address must end in @kindle.com — re-add it under Settings → Devices & Sync")
     cfg = _smtp_config()
     ext = path.suffix.lstrip(".").lower()
     if ext not in SENDEXTS and ext not in CONVERTIBLE_TO_EPUB:

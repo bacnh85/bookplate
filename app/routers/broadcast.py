@@ -15,6 +15,7 @@ class BroadcastReq(BaseModel):
     target: str = "email"
     subject: str = Field(default="", max_length=200)
     message: str = Field(default="", max_length=4000)
+    user_ids: list[int] | None = None
 
 
 def _validate_target(target: str) -> str:
@@ -24,20 +25,46 @@ def _validate_target(target: str) -> str:
     return t
 
 
+def _parse_user_ids_param(raw: str) -> list[int] | None:
+    s = (raw or "").strip()
+    if not s:
+        return None
+    out: list[int] = []
+    for part in s.split(","):
+        p = part.strip()
+        if not p:
+            continue
+        if not p.isdigit():
+            raise HTTPException(400, "user_ids must be comma-separated integers")
+        out.append(int(p))
+    return out
+
+
 @router.get("/books/{book_id}/broadcast/preview")
-def admin_broadcast_preview(book_id: int, target: str = "email", admin=AdminDep):
+def admin_broadcast_preview(
+    book_id: int,
+    target: str = "email",
+    user_ids: str = "",
+    admin=AdminDep,
+):
     t = _validate_target(target)
+    uid_filter = _parse_user_ids_param(user_ids)
     with db.conn() as con:
-        b = con.execute("SELECT * FROM books WHERE id=?", (book_id,)).fetchone()
+        b = broadcast.book_is_broadcastable(con, book_id)
         if not b:
             raise HTTPException(404, "not found")
         path = storage.book_path(b["sha256"], b["ext"], mkdir=False)
         if not path.exists():
             raise HTTPException(404, "not found")
-        recipients, skipped, kindle_format_ok = broadcast.resolve_recipients(con, t, b["ext"])
-        active_users = con.execute(
-            "SELECT COUNT(*) c FROM users WHERE status='active'"
-        ).fetchone()["c"]
+        recipients, skipped, kindle_format_ok = broadcast.resolve_recipients(
+            con, t, b["ext"], user_ids=uid_filter
+        )
+        all_users = con.execute(
+            """SELECT u.id, u.username, u.email,
+                      COALESCE(u.broadcast_kindle_opt_out, 0) AS kindle_opt_out,
+                      (SELECT COUNT(*) FROM kindle_devices kd WHERE kd.user_id=u.id) AS kindle_count
+               FROM users u WHERE u.status='active' ORDER BY u.username COLLATE NOCASE, u.id"""
+        ).fetchall()
     size = int(b["size"])
     return {
         "book_id": b["id"],
@@ -52,9 +79,19 @@ def admin_broadcast_preview(book_id: int, target: str = "email", admin=AdminDep)
         "kindle_format_ok": kindle_format_ok,
         "recipient_count": len(recipients),
         "skipped_users": len(skipped),
-        "active_users": active_users,
+        "active_users": len(all_users),
         "recipients": recipients,
         "skipped": skipped,
+        "users": [
+            {
+                "id": u["id"],
+                "username": u["username"],
+                "email": u["email"],
+                "kindle_count": int(u["kindle_count"]),
+                "kindle_opt_out": bool(u["kindle_opt_out"]),
+            }
+            for u in all_users
+        ],
     }
 
 
@@ -71,7 +108,7 @@ def admin_broadcast_start(book_id: int, req: BroadcastReq, admin=AdminDep):
         )
 
     with db.conn() as con:
-        b = con.execute("SELECT * FROM books WHERE id=?", (book_id,)).fetchone()
+        b = broadcast.book_is_broadcastable(con, book_id)
         if not b:
             raise HTTPException(404, "not found")
         path = storage.book_path(b["sha256"], b["ext"], mkdir=False)
@@ -81,7 +118,9 @@ def admin_broadcast_start(book_id: int, req: BroadcastReq, admin=AdminDep):
         if int(b["size"]) > broadcast.MAX_SIZE or file_size > broadcast.MAX_SIZE:
             raise HTTPException(400, "file exceeds 50 MB email attachment limit")
 
-        recipients, skipped, kindle_format_ok = broadcast.resolve_recipients(con, t, b["ext"])
+        recipients, skipped, kindle_format_ok = broadcast.resolve_recipients(
+            con, t, b["ext"], user_ids=req.user_ids
+        )
         if t == "kindle" and not kindle_format_ok:
             raise HTTPException(
                 400,
@@ -131,6 +170,18 @@ def admin_broadcast_start(book_id: int, req: BroadcastReq, admin=AdminDep):
         "admin.broadcast.start",
         f"book:{book_id}",
         f"id={bid} target={t} recipients={len(recipients)}",
+    )
+    return JSONResponse(job, status_code=202)
+
+
+@router.post("/broadcasts/{broadcast_id}/retry")
+def admin_broadcast_retry(broadcast_id: int, admin=AdminDep):
+    job = broadcast.retry_failed_recipients(broadcast_id)
+    services.log_audit(
+        admin,
+        "admin.broadcast.retry",
+        f"broadcast:{broadcast_id}",
+        f"book={job['book_id']}",
     )
     return JSONResponse(job, status_code=202)
 

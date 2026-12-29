@@ -120,6 +120,82 @@ class TokenTests(unittest.TestCase):
         self.assertEqual(cm.exception.status_code, 401)
         self.assertNotEqual(other, self.uid)
 
+    def test_token_prefix_last_used_at_expiry_and_audit(self):
+        from datetime import datetime, timedelta, timezone
+        out = main.token_create(main.TokenReq(label="cli", expires_days=30), user={"id": self.uid, "username": "eve"})
+        self.assertEqual(out["token_prefix"], out["token"][:10])
+        self.assertIsNotNone(out["expires_at"])
+        self.assertIsNone(out["last_used_at"])
+
+        toks = main.token_list(user={"id": self.uid})
+        self.assertEqual(toks[0]["token_prefix"], out["token"][:10])
+        self.assertIsNone(toks[0]["last_used_at"])
+        self.assertEqual(toks[0]["expires_at"], out["expires_at"])
+
+        # Authenticating records last_used_at
+        user = auth.current_user(bearer_request(out["token"]))
+        self.assertEqual(user["id"], self.uid)
+        toks_after = main.token_list(user={"id": self.uid})
+        self.assertTrue(bool(toks_after[0]["last_used_at"]))
+
+        # Expired token rejected
+        past = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%d %H:%M:%S")
+        with db.conn() as con:
+            con.execute("UPDATE api_tokens SET expires_at=? WHERE id=?", (past, out["id"]))
+        with self.assertRaises(HTTPException) as cm:
+            auth.current_user(bearer_request(out["token"]))
+        self.assertEqual(cm.exception.status_code, 401)
+
+        # Past expires_at on create rejected
+        with self.assertRaises(HTTPException) as cm2:
+            main.token_create(main.TokenReq(label="bad", expires_at=past), user={"id": self.uid, "username": "eve"})
+        self.assertEqual(cm2.exception.status_code, 400)
+
+        # Audit log records create and revoke
+        main.token_delete(out["id"], user={"id": self.uid, "username": "eve"})
+        with db.conn() as con:
+            actions = [r["action"] for r in con.execute("SELECT action FROM audit_log ORDER BY id").fetchall()]
+        self.assertIn("user.token.create", actions)
+        self.assertIn("user.token.revoke", actions)
+
+    def test_logout_all_optional_token_and_kobo_revocation(self):
+        from starlette.responses import Response
+        import hashlib
+        tok1 = main.token_create(main.TokenReq(label="t1"), user={"id": self.uid, "username": "eve"})
+        with db.conn() as con:
+            con.execute(
+                "INSERT INTO kobo_tokens(user_id, token_hash, token_prefix) VALUES(?,?,?)",
+                (self.uid, hashlib.sha256(b"kobo1").hexdigest(), "kobo1"),
+            )
+            tv_before = con.execute("SELECT token_version FROM users WHERE id=?", (self.uid,)).fetchone()["token_version"]
+
+        # Default logout-all keeps API and Kobo tokens
+        res1 = main.auth_logout_all(Response(), user={"id": self.uid, "username": "eve"})
+        self.assertTrue(res1["ok"])
+        self.assertEqual(len(main.token_list(user={"id": self.uid})), 1)
+        with db.conn() as con:
+            tv_after = con.execute("SELECT token_version FROM users WHERE id=?", (self.uid,)).fetchone()["token_version"]
+            kobo_cnt = con.execute("SELECT COUNT(*) c FROM kobo_tokens WHERE user_id=?", (self.uid,)).fetchone()["c"]
+        self.assertEqual(tv_after, tv_before + 1)
+        self.assertEqual(kobo_cnt, 1)
+
+        # With revoke_tokens=True, both API tokens and Kobo sync token are revoked
+        res2 = main.auth_logout_all(
+            Response(),
+            req=main.LogoutAllReq(revoke_tokens=True),
+            user={"id": self.uid, "username": "eve"},
+        )
+        self.assertTrue(res2["ok"])
+        self.assertEqual(res2["revoked_api_count"], 1)
+        self.assertEqual(res2["revoked_kobo_count"], 1)
+        self.assertEqual(main.token_list(user={"id": self.uid}), [])
+        with self.assertRaises(HTTPException) as cm:
+            auth.current_user(bearer_request(tok1["token"]))
+        self.assertEqual(cm.exception.status_code, 401)
+        with db.conn() as con:
+            kobo_cnt2 = con.execute("SELECT COUNT(*) c FROM kobo_tokens WHERE user_id=?", (self.uid,)).fetchone()["c"]
+        self.assertEqual(kobo_cnt2, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

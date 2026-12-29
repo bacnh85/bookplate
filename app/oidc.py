@@ -494,7 +494,17 @@ def resolve_user(
     auto_link = settings.get("oidc.auto_link", "off")
     matched = None
     if auto_link == "email" and email and email_verified:
-        matched = con.execute("SELECT * FROM users WHERE username=?", (email,)).fetchone()
+        email_matches = con.execute(
+            "SELECT * FROM users WHERE LOWER(email)=?", (email,)
+        ).fetchall()
+        if len(email_matches) > 1:
+            raise OidcError(
+                "multiple accounts share this email — sign in locally and link SSO in Settings"
+            )
+        if len(email_matches) == 1:
+            matched = email_matches[0]
+        else:
+            matched = con.execute("SELECT * FROM users WHERE username=?", (email,)).fetchone()
     elif auto_link == "username":
         lookup = preferred_username or (email if email_verified else "")
         if lookup:

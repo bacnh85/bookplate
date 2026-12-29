@@ -282,6 +282,38 @@ class DiscoveryAndTokenTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(oidc.OidcError):
             oidc.consume_state(state, cookie_tok)
 
+    async def test_self_service_oidc_link_callback_writes_audit(self):
+        uid = _mk_user("linker", password="password1")
+        link_req = _make_request("https://books.example.com/api/auth/oidc/link")
+        with mock.patch.object(oidc.httpx, "AsyncClient", _fake_async_client(
+            lambda m, u, kw: _fake_resp(200, DISCOVERY_DOC) if u.endswith("openid-configuration") else _fake_resp(200, {"keys": [RSA_JWK]})
+        )):
+            auth_url, cookie_tok = await oidc.begin_auth(link_req, mode="link", link_user_id=uid)
+        qs = parse_qs(urlparse(auth_url).query)
+        state, nonce = qs["state"][0], qs["nonce"][0]
+        id_tok = _sign_id_token({"sub": "sub-link-1", "nonce": nonce, "preferred_username": "linker"})
+
+        def cb_handler(method, url, kw):
+            if url.endswith("/.well-known/openid-configuration"):
+                return _fake_resp(200, DISCOVERY_DOC)
+            if url.endswith("/.well-known/jwks.json"):
+                return _fake_resp(200, {"keys": [RSA_JWK]})
+            if url.endswith("/api/oidc/token"):
+                return _fake_resp(200, {"id_token": id_tok})
+            raise AssertionError(f"unexpected {url}")
+
+        cb_req = _make_request(
+            "https://books.example.com/api/auth/oidc/callback",
+            cookies={"oidc_state": cookie_tok},
+        )
+        with mock.patch.object(oidc.httpx, "AsyncClient", _fake_async_client(cb_handler)):
+            resp = await main.oidc_callback(cb_req, code="code-link", state=state)
+        self.assertEqual(resp.status_code, 302)
+        self.assertEqual(resp.headers["location"], "/?sso=linked")
+        with db.conn() as con:
+            actions = [r["action"] for r in con.execute("SELECT action FROM audit_log ORDER BY id").fetchall()]
+        self.assertIn("user.oidc.link", actions)
+
     async def test_es256_and_kid_rotation_refresh(self):
         jwks_calls = 0
 
@@ -400,6 +432,25 @@ class ProvisioningAndAccessTests(unittest.TestCase):
             linked = oidc.resolve_user(con, ISSUER, {"sub": "s4", "email": "dan@x.io", "email_verified": True})
             self.assertEqual(linked["id"], uid)
 
+        # email auto-link matches users.email (case-insensitive) even when username differs
+        uid_em = _mk_user("nonemail_user", password="password1")
+        with db.conn() as con:
+            con.execute("UPDATE users SET email=? WHERE id=?", ("Reader@Example.IO", uid_em))
+            linked_em = oidc.resolve_user(
+                con, ISSUER, {"sub": "s4b", "email": "reader@example.io", "email_verified": True}
+            )
+            self.assertEqual(linked_em["id"], uid_em)
+
+        # ambiguous duplicate emails refuse auto-link
+        uid_dup1 = _mk_user("dup1", password="password1")
+        uid_dup2 = _mk_user("dup2", password="password1")
+        with db.conn() as con:
+            con.execute("UPDATE users SET email=? WHERE id IN (?, ?)", ("shared@example.io", uid_dup1, uid_dup2))
+            with self.assertRaises(oidc.OidcError):
+                oidc.resolve_user(
+                    con, ISSUER, {"sub": "s4c", "email": "shared@example.io", "email_verified": True}
+                )
+
         # username auto-link
         uid2 = _mk_user("erin", password="password1")
         settings.set("oidc.auto_link", "username")
@@ -419,6 +470,9 @@ class ProvisioningAndAccessTests(unittest.TestCase):
             self.assertIn("already linked", str(cm_dup.exception))
             row = con.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
         self.assertEqual(main.oidc_unlink_self(user=row), {"ok": True})
+        with db.conn() as con:
+            actions = [r["action"] for r in con.execute("SELECT action FROM audit_log ORDER BY id").fetchall()]
+        self.assertIn("user.oidc.unlink", actions)
 
         # passwordless user cannot self-unlink
         sso_uid = _mk_user("ssoonly", password=None)
