@@ -145,7 +145,7 @@ let docsTab = "api", docsLoaded = false;
 let zhPage = 1, zhTotal = 1;
 let me_sources = { zlib: false, libgen: false, zlib_domain: "", libgen_mirrors: [] };
 let me_devices = [], me_role = "";
-let me_email = "", me_smtp_ready = false;
+let me_email = "", me_timezone = "UTC", me_smtp_ready = false;
 let me_has_password = true, me_oidc_linked = false, me_oidc_enabled = false, me_oidc_name = "Pocket ID";
 
 /* ---------- transfer stack (upload progress) ---------- */
@@ -1539,8 +1539,12 @@ function routeFromHash() {
   if (h === "store") { show("store", null, false, true); return true; }
   if (h === "wishlist") { show("wishlist", null, false, true); return true; }
   if (h === "notebook" || h.startsWith("notebook/")) {
-    const sub = h.split("/")[1] || "highlights";
+    const [pathPart, qs = ""] = h.split("?");
+    const sub = pathPart.split("/")[1] || "highlights";
     notebookTab = ["highlights", "club", "vocab", "review"].includes(sub) ? sub : "highlights";
+    const qp = new URLSearchParams(qs);
+    const bid = qp.get("book_id");
+    if (bid && /^\d+$/.test(bid)) notebook.setBookFilter(bid);
     show("notebook", null, false, true);
     return true;
   }
@@ -4303,7 +4307,10 @@ async function loadHome() {
   loadGoals();
   notebook.loadHomeReview();
   $("#home-empty").hidden = !!total;
-  const reading = books.filter((b) => (b.progress_pct ?? 0) > 0 && b.progress_pct < 100);
+  const reading = books.filter((b) =>
+    b.status !== "dnf" && b.status !== "read"
+    && (b.status === "reading" || ((b.progress_pct ?? 0) > 0 && b.progress_pct < 100))
+  );
   $("#home-reading-sec").hidden = !reading.length;
   fillTiles($("#reading-strip"), reading);
   const recent = books.slice(0, 12);
@@ -4357,6 +4364,7 @@ function applyMe(me) {
     .forEach((b) => { b.hidden = me_role !== "admin"; });
   me_kindle = !!me.kindle;
   me_email = me.email || "";
+  me_timezone = me.timezone || "UTC";
   me_smtp_ready = !!me.smtp_ready;
   me_devices = me.devices || [];
   // devices but no send button => admin SMTP missing; say why instead of a dead-end
@@ -4614,6 +4622,18 @@ function setAdminTab(tab, fromHash = false) {
   if (tab === "devices") { loadDevices(); loadKoboConfig(); }
   if (tab === "account") {
     $("#account-email").value = me_email || "";
+    const tzInput = $("#account-timezone");
+    if (tzInput) tzInput.value = me_timezone || "UTC";
+    const tzList = $("#account-timezone-list");
+    if (tzList && !tzList.children.length) {
+      let zones = ["UTC", "America/New_York", "America/Chicago", "America/Denver", "America/Los_Angeles", "Europe/London", "Europe/Paris", "Europe/Berlin", "Asia/Tokyo", "Asia/Ho_Chi_Minh", "Asia/Singapore", "Australia/Sydney"];
+      try {
+        if (typeof Intl !== "undefined" && typeof Intl.supportedValuesOf === "function") {
+          zones = ["UTC", ...Intl.supportedValuesOf("timeZone")];
+        }
+      } catch {}
+      tzList.innerHTML = [...new Set(zones)].map((z) => `<option value="${esc(z)}"></option>`).join("");
+    }
     $("#pw-current-wrap").hidden = !me_has_password;
     $("#pw-current").required = me_has_password;
     loadMyPublicLinks();
@@ -4718,6 +4738,23 @@ $("#email-form").onsubmit = async (e) => {
     toast(me_email ? "Email updated" : "Email cleared", "ok");
   } catch (err) { adminFail(err); }
 };
+$("#account-tz-detect")?.addEventListener("click", () => {
+  try {
+    const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    if (tz && $("#account-timezone")) $("#account-timezone").value = tz;
+  } catch {}
+});
+$("#timezone-form")?.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const tz = ($("#account-timezone")?.value || "").trim();
+  try {
+    const out = await api("/api/me/timezone", { method: "PUT", json: { timezone: tz } });
+    me_timezone = out.timezone || "UTC";
+    if ($("#account-timezone")) $("#account-timezone").value = me_timezone;
+    adminError("");
+    toast(`Timezone set to ${me_timezone}`, "ok");
+  } catch (err) { adminFail(err); }
+});
 $("#password-form").onsubmit = async (e) => {
   e.preventDefault();
   const np = $("#pw-new").value, cp = $("#pw-confirm").value;

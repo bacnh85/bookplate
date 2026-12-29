@@ -37,17 +37,103 @@ export function createReaderProgress({
   retryMs = 2000,
   deepLinkReleaseMs = 600,
   maxGapMs = 15 * 60 * 1000,
+  heartbeatMs = 0,
+  idleTimeoutMs = 120 * 1000,
 } = {}) {
+  const MAX_HEARTBEAT_SEC = 1800;
   const progressKey = `progress-${bookId}`;
   let putTimer = null;
   let deepLinkTimer = null;
+  let heartbeatTimer = null;
   let pendingPos = null;
+  let lastPos = null;
   let inFlightFlush = null;
   let inFlightPos = null;
   let suppressProgressSave = false;
   let disposed = false;
   let lastActiveMs = null;
   let sessionMinutesAcc = 0;
+  let activeVisible = true;
+  let lastActivityMs = null;
+  let lastTickMs = null;
+  let activeSecAcc = 0;
+
+  function accrueActive(nowMs) {
+    if (!activeVisible || lastTickMs === null || lastActivityMs === null) return;
+    const cutoff = lastActivityMs + idleTimeoutMs;
+    const end = Math.min(nowMs, cutoff);
+    if (end > lastTickMs) {
+      const deltaMs = Math.min(end - lastTickMs, maxGapMs);
+      activeSecAcc += deltaMs / 1000;
+    }
+    lastTickMs = nowMs;
+  }
+
+  function clearHeartbeatTimer() {
+    if (heartbeatTimer !== null) {
+      clock.clearTimeout(heartbeatTimer);
+      heartbeatTimer = null;
+    }
+  }
+
+  function scheduleHeartbeat() {
+    if (disposed || heartbeatMs <= 0 || !activeVisible || heartbeatTimer !== null) return;
+    heartbeatTimer = clock.setTimeout(() => {
+      heartbeatTimer = null;
+      if (disposed || !activeVisible) return;
+      const nowMs = clock.now();
+      accrueActive(nowMs);
+      if (lastPos && activeSecAcc >= 1) {
+        if (!pendingPos) {
+          pendingPos = {
+            cfi: lastPos.cfi,
+            pct: lastPos.pct,
+            ...(outbox ? { clientTs: new Date(nowMs).toISOString() } : {}),
+          };
+        }
+        flush();
+      }
+      if (lastActivityMs !== null && nowMs - lastActivityMs < idleTimeoutMs) {
+        scheduleHeartbeat();
+      }
+    }, heartbeatMs);
+  }
+
+  function recordActivity() {
+    const nowMs = clock.now();
+    if (activeVisible) accrueActive(nowMs);
+    lastActivityMs = nowMs;
+    if (activeVisible && lastTickMs === null) lastTickMs = nowMs;
+    if (heartbeatMs > 0 && activeVisible) scheduleHeartbeat();
+  }
+
+  function setActive(isVisible) {
+    const next = !!isVisible;
+    if (next === activeVisible) return;
+    const nowMs = clock.now();
+    if (!next) {
+      accrueActive(nowMs);
+      clearHeartbeatTimer();
+      activeVisible = false;
+      lastTickMs = null;
+      if (heartbeatMs > 0 && (pendingPos || (lastPos && activeSecAcc >= 1))) {
+        if (!pendingPos && lastPos) {
+          pendingPos = {
+            cfi: lastPos.cfi,
+            pct: lastPos.pct,
+            ...(outbox ? { clientTs: new Date(nowMs).toISOString() } : {}),
+          };
+        }
+        flush();
+      }
+    } else {
+      activeVisible = true;
+      lastTickMs = nowMs;
+      if (heartbeatMs > 0 && lastActivityMs !== null && nowMs - lastActivityMs < idleTimeoutMs) {
+        scheduleHeartbeat();
+      }
+    }
+  }
 
   function accumulateSession(nowMs) {
     if (lastActiveMs !== null && nowMs > lastActiveMs) {
@@ -116,15 +202,27 @@ export function createReaderProgress({
     }
     const pos = pendingPos;
     inFlightPos = pos;
-    const sentMin = outbox ? roundMin(sessionMinutesAcc) : 0;
-    const payload = outbox
+    const useHeartbeat = heartbeatMs > 0;
+    if (useHeartbeat && activeVisible) accrueActive(clock.now());
+    const sentSec = useHeartbeat ? Math.min(MAX_HEARTBEAT_SEC, Math.round(activeSecAcc)) : 0;
+    const sentMin = useHeartbeat
+      ? (outbox ? roundMin(sentSec / 60) : 0)
+      : (outbox ? roundMin(sessionMinutesAcc) : 0);
+    const payload = useHeartbeat
       ? {
           cfi: pos.cfi,
           pct: pos.pct,
-          client_ts: pos.clientTs,
-          ...(sentMin > 0 ? { session_minutes: sentMin } : {}),
+          ...(pos.clientTs ? { client_ts: pos.clientTs } : {}),
+          ...(sentSec > 0 ? { duration_sec: sentSec } : {}),
         }
-      : pos;
+      : outbox
+        ? {
+            cfi: pos.cfi,
+            pct: pos.pct,
+            client_ts: pos.clientTs,
+            ...(sentMin > 0 ? { session_minutes: sentMin } : {}),
+          }
+        : pos;
     const p = (async () => {
       try {
         const data = await transport.request(`/api/books/${bookId}/progress`, {
@@ -132,8 +230,11 @@ export function createReaderProgress({
           json: payload,
           keepalive: true,
         });
+        if (useHeartbeat) {
+          activeSecAcc = Math.max(0, activeSecAcc - sentSec);
+        }
         if (outbox) {
-          sessionMinutesAcc = Math.max(0, sessionMinutesAcc - sentMin);
+          if (!useHeartbeat) sessionMinutesAcc = Math.max(0, sessionMinutesAcc - sentMin);
           await outbox.clearProgress?.(bookId, {
             sentSessionMinutes: sentMin,
             sentClientTs: pos.clientTs,
@@ -153,7 +254,11 @@ export function createReaderProgress({
           return false;
         }
         if (outbox) {
-          sessionMinutesAcc = Math.max(0, sessionMinutesAcc - sentMin);
+          if (useHeartbeat) {
+            activeSecAcc = Math.max(0, activeSecAcc - sentSec);
+          } else {
+            sessionMinutesAcc = Math.max(0, sessionMinutesAcc - sentMin);
+          }
           await outbox.enqueue({
             op: "progress",
             bookId,
@@ -196,8 +301,13 @@ export function createReaderProgress({
     storage?.set?.(progressKey, cfi);
     storage?.set?.(`${progressKey}-pct`, String(pct));
     storage?.set?.(`${progressKey}-t`, String(nowMs));
-    if (outbox) {
+    lastPos = { cfi, pct };
+    if (heartbeatMs > 0) {
+      recordActivity();
+    } else if (outbox) {
       accumulateSession(nowMs);
+    }
+    if (outbox) {
       pendingPos = { cfi, pct, clientTs: new Date(nowMs).toISOString() };
     } else {
       pendingPos = { cfi, pct };
@@ -215,6 +325,7 @@ export function createReaderProgress({
     disposed = true;
     clearPutTimer();
     clearDeepLinkTimer();
+    clearHeartbeatTimer();
   }
 
   return {
@@ -224,6 +335,8 @@ export function createReaderProgress({
     endDeepLink,
     isSuppressed,
     recordLocation,
+    recordActivity,
+    setActive,
     flush,
     dispose,
   };

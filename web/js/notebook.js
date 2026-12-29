@@ -24,6 +24,8 @@ export function initNotebook({ api, esc, toast, openReader, showView, confirmDia
   let vocabReqSeq = 0;
   let reviewReqSeq = 0;
   let submittingReview = false;
+  let pendingBookFilter = "";
+  let lastReviewUndo = null; // { logId, type, item, requeued }
 
   function setBadge(el, count) {
     if (!el) return;
@@ -94,6 +96,7 @@ export function initNotebook({ api, esc, toast, openReader, showView, confirmDia
     if ($("#nb-hl-toolbar-filters")) $("#nb-hl-toolbar-filters").hidden = false;
     if ($("#nb-hl-member")) $("#nb-hl-member").hidden = !isClub;
     if ($("#nb-hl-fav-wrap")) $("#nb-hl-fav-wrap").hidden = isClub;
+    if ($("#nb-hl-review-state")) $("#nb-hl-review-state").hidden = isClub;
     if ($("#nb-tag-chips")) $("#nb-tag-chips").hidden = !$("#nb-tag-chips").children.length;
     if ($("#nb-ext-banner")) $("#nb-ext-banner").hidden = isClub || !$("#nb-ext-banner").dataset.hasExt;
     if (!skipLoad) {
@@ -153,7 +156,7 @@ export function initNotebook({ api, esc, toast, openReader, showView, confirmDia
     const p = new URLSearchParams();
     const q = ($("#nb-hl-search")?.value || "").trim();
     if (q) p.set("q", q);
-    const src = $("#nb-hl-source")?.value || (activeTab === "club" ? "shared" : "all");
+    const src = pendingBookFilter || $("#nb-hl-source")?.value || (activeTab === "club" ? "shared" : "all");
     if (activeTab === "club") {
       p.set("source", "shared");
       if (src.startsWith("book:")) p.set("book_id", src.slice(5));
@@ -167,6 +170,8 @@ export function initNotebook({ api, esc, toast, openReader, showView, confirmDia
         p.set("source", src);
       }
       if ($("#nb-hl-fav")?.checked) p.set("favorited", "1");
+      const rs = $("#nb-hl-review-state")?.value || "";
+      if (rs) p.set("review_state", rs);
     }
     if (activeTag) p.set("tag", activeTag);
     const color = $("#nb-hl-color")?.value || "";
@@ -196,7 +201,8 @@ export function initNotebook({ api, esc, toast, openReader, showView, confirmDia
       // Populate book dropdown preserving selection
       const sel = $("#nb-hl-source");
       if (sel) {
-        const cur = sel.value || (activeTab === "club" ? "shared" : "all");
+        const cur = pendingBookFilter || sel.value || (activeTab === "club" ? "shared" : "all");
+        pendingBookFilter = "";
         const bookOpts = (data.books || []).map((b) =>
           `<option value="book:${b.id}">${esc(b.title)} (${b.count})</option>`
         ).join("");
@@ -374,6 +380,22 @@ export function initNotebook({ api, esc, toast, openReader, showView, confirmDia
       editBtn.onclick = () => openInlineEdit(card, it, () => { loadTags(); loadHighlights(); });
       actions.append(editBtn);
 
+      if (it.review_state === "archived") {
+        const unarchBtn = document.createElement("button");
+        unarchBtn.type = "button";
+        unarchBtn.className = "btn-ghost nb-unarchive-btn";
+        unarchBtn.textContent = "Unarchive";
+        unarchBtn.onclick = async () => {
+          try {
+            await api(`/api/annotations/${it.id}`, { method: "PATCH", json: { review_state: "active" } });
+            toast("Highlight restored", "ok");
+            loadHighlights();
+            refreshDueBadge();
+          } catch (err) { toast(err.message, "error"); }
+        };
+        actions.append(unarchBtn);
+      }
+
       const delBtn = document.createElement("button");
       delBtn.type = "button";
       delBtn.className = "btn-ghost nb-del-btn";
@@ -451,8 +473,10 @@ export function initNotebook({ api, esc, toast, openReader, showView, confirmDia
     const p = new URLSearchParams();
     const q = ($("#nb-vocab-search")?.value || "").trim();
     const st = $("#nb-vocab-state")?.value || "";
+    const bid = $("#nb-vocab-book")?.value || "";
     if (q) p.set("q", q);
     if (st) p.set("state", st);
+    if (bid) p.set("book_id", bid);
     if (vocabTag) p.set("tag", vocabTag);
     p.set("limit", String(VOCAB_LIMIT));
     p.set("offset", String(vocabOffset));
@@ -462,6 +486,34 @@ export function initNotebook({ api, esc, toast, openReader, showView, confirmDia
       const items = data.items || [];
       const total = data.total || 0;
       if (countEl) countEl.textContent = `${total} ${total === 1 ? "word" : "words"}`;
+
+      const bsel = $("#nb-vocab-book");
+      if (bsel && Array.isArray(data.books)) {
+        const curB = bsel.value || "";
+        const opts = data.books.map((b) =>
+          `<option value="${b.id}">${esc(b.title)} (${b.count})</option>`
+        ).join("");
+        bsel.innerHTML = `<option value="">All books</option>${opts}`;
+        bsel.value = [...bsel.options].some((o) => o.value === curB) ? curB : "";
+      }
+
+      const extBanner = $("#nb-vocab-ext-banner");
+      const extGroups = data.external_groups || [];
+      if (extBanner) {
+        if (!extGroups.length) {
+          extBanner.hidden = true;
+          extBanner.innerHTML = "";
+        } else {
+          extBanner.hidden = false;
+          extBanner.innerHTML = `<div class="nb-ext-head"><strong>Unlinked external vocabulary</strong><span class="result-sub">Link imported Kobo WordList entries to a shelf book.</span></div>`
+            + `<div class="nb-ext-chips">${extGroups.slice(0, 8).map((g, idx) =>
+              `<button type="button" class="btn-ghost nb-ext-chip" data-vext-idx="${idx}">${esc(g.source_title)}${g.source_authors ? ` — ${esc(g.source_authors)}` : ""} (${g.count}) · Link</button>`
+            ).join("")}</div>`;
+          extBanner.querySelectorAll("[data-vext-idx]").forEach((btn) => {
+            btn.onclick = () => openLinkDialog(extGroups[Number(btn.dataset.vextIdx)]);
+          });
+        }
+      }
       if (!items.length) {
         list.innerHTML = "";
         if (empty) empty.hidden = false;
@@ -665,6 +717,8 @@ export function initNotebook({ api, esc, toast, openReader, showView, confirmDia
       });
     } else {
       const v = entry.item;
+      const ni = v.next_intervals || {};
+      const fmtInt = (d, fallback) => (d ? `${d}d` : fallback);
       stage.innerHTML = `${progress}
         <article class="nb-review-card nb-review-vocab">
           <div class="nb-review-src">${v.display_title ? `${esc(v.display_title)}` : "Vocabulary"} · <span class="badge">${esc(v.state)}</span></div>
@@ -677,12 +731,12 @@ export function initNotebook({ api, esc, toast, openReader, showView, confirmDia
                 ${v.notes ? `<div class="nb-note">${esc(v.notes)}</div>` : ""}
               </div>
               <div class="nb-review-btns nb-sm2-btns">
-                <button type="button" class="btn-danger" data-rv="again">Again</button>
-                <button type="button" class="btn-ghost" data-rv="hard">Hard</button>
-                <button type="button" class="btn-primary" data-rv="good">Good</button>
-                <button type="button" class="btn-ghost" data-rv="easy">Easy</button>
+                <button type="button" class="btn-danger" data-rv="again" title="Shortcut: 1">Again <span class="rv-int">(&lt;1d)</span></button>
+                <button type="button" class="btn-ghost" data-rv="hard" title="Shortcut: 2">Hard <span class="rv-int">(${esc(fmtInt(ni.hard, "1d"))})</span></button>
+                <button type="button" class="btn-primary" data-rv="good" title="Shortcut: 3">Good <span class="rv-int">(${esc(fmtInt(ni.good, "1d"))})</span></button>
+                <button type="button" class="btn-ghost" data-rv="easy" title="Shortcut: 4">Easy <span class="rv-int">(${esc(fmtInt(ni.easy, "4d"))})</span></button>
               </div>`
-            : `<div class="nb-review-btns"><button type="button" class="btn-primary" id="nb-rv-reveal">Show answer</button></div>`
+            : `<div class="nb-review-btns"><button type="button" class="btn-primary" id="nb-rv-reveal" title="Shortcut: Space">Show answer</button></div>`
           }
           ${!v.is_external && v.book_id ? `<div class="nb-review-extra"><button type="button" class="btn-ghost" id="nb-rv-jump">Jump to passage</button></div>` : ""}
         </article>`;
@@ -692,6 +746,11 @@ export function initNotebook({ api, esc, toast, openReader, showView, confirmDia
         btn.onclick = () => submitReview("vocab", v.id, btn.dataset.rv);
       });
     }
+  }
+
+  function updateUndoBtn() {
+    const btn = $("#nb-rv-undo");
+    if (btn) btn.hidden = !lastReviewUndo;
   }
 
   async function submitReview(itemType, itemId, action) {
@@ -704,11 +763,22 @@ export function initNotebook({ api, esc, toast, openReader, showView, confirmDia
         method: "POST",
         json: { item_type: itemType, item_id: itemId, action },
       });
+      const requeued = itemType === "vocab" && action === "again";
       if (reviewData) {
         reviewData.counts = res.counts;
-        if (itemType === "highlight") reviewData.highlights = reviewData.highlights.filter((x) => x.id !== itemId);
-        else reviewData.vocab = reviewData.vocab.filter((x) => x.id !== itemId);
+        if (itemType === "highlight") {
+          reviewData.highlights = reviewData.highlights.filter((x) => x.id !== itemId);
+        } else if (requeued && res.item) {
+          reviewData.vocab = reviewData.vocab.filter((x) => x.id !== itemId);
+          reviewData.vocab.push(res.item);
+        } else {
+          reviewData.vocab = reviewData.vocab.filter((x) => x.id !== itemId);
+        }
       }
+      if (res.review_log_id) {
+        lastReviewUndo = { logId: res.review_log_id, type: itemType, itemId, requeued };
+      }
+      updateUndoBtn();
       updateAllBadges(res.counts);
       vocabRevealed = false;
       renderReviewCard();
@@ -719,6 +789,66 @@ export function initNotebook({ api, esc, toast, openReader, showView, confirmDia
       submittingReview = false;
     }
   }
+
+  async function undoLastReview() {
+    if (!lastReviewUndo || submittingReview) return;
+    submittingReview = true;
+    const undo = lastReviewUndo;
+    try {
+      const res = await api("/api/review/undo", {
+        method: "POST",
+        json: { log_id: undo.logId },
+      });
+      lastReviewUndo = null;
+      updateUndoBtn();
+      if (reviewData) {
+        reviewData.counts = res.counts;
+        if (res.item) {
+          if (res.item_type === "highlight") {
+            reviewData.highlights = [res.item, ...reviewData.highlights.filter((x) => x.id !== res.item_id)];
+          } else {
+            reviewData.vocab = [res.item, ...reviewData.vocab.filter((x) => x.id !== res.item_id)];
+          }
+        }
+      }
+      updateAllBadges(res.counts);
+      reviewIdx = 0;
+      vocabRevealed = false;
+      renderReviewCard();
+      toast("Review undone", "ok");
+    } catch (err) {
+      toast(err.message, "error");
+    } finally {
+      submittingReview = false;
+    }
+  }
+
+  $("#nb-rv-undo")?.addEventListener("click", () => { undoLastReview(); });
+
+  document.addEventListener("keydown", (e) => {
+    const view = $("#notebook-view");
+    if (!view || view.hidden || activeTab !== "review") return;
+    if (document.querySelector("dialog[open]")) return;
+    const tag = (document.activeElement?.tagName || "").toUpperCase();
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || document.activeElement?.isContentEditable) return;
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
+    if (e.code === "Space") {
+      const revBtn = $("#nb-rv-reveal");
+      if (revBtn) {
+        e.preventDefault();
+        revBtn.click();
+      }
+      return;
+    }
+    const idx = ["1", "2", "3", "4"].indexOf(e.key);
+    if (idx >= 0) {
+      const btns = document.querySelectorAll("#nb-review-stage [data-rv]");
+      if (btns[idx] && !btns[idx].disabled) {
+        e.preventDefault();
+        btns[idx].click();
+      }
+    }
+  });
 
   $("#nb-rs-save")?.addEventListener("click", async () => {
     try {
@@ -766,7 +896,8 @@ export function initNotebook({ api, esc, toast, openReader, showView, confirmDia
       const res = await api("/api/notebook/link", { method: "POST", json: payload });
       toast(`Linked ${res.linked} highlight${res.linked === 1 ? "" : "s"}${res.vocab_linked ? ` + ${res.vocab_linked} word${res.vocab_linked === 1 ? "" : "s"}` : ""}`, "ok");
       $("#nb-link-dialog").close();
-      loadHighlights();
+      if (activeTab === "vocab") loadVocab();
+      else loadHighlights();
     } catch (err) {
       $("#nb-link-error").textContent = err.message;
     }
@@ -872,7 +1003,7 @@ export function initNotebook({ api, esc, toast, openReader, showView, confirmDia
     clearTimeout(hlSearchTimer);
     hlSearchTimer = setTimeout(() => { hlOffset = 0; loadHighlights(); }, 220);
   });
-  ["#nb-hl-source", "#nb-hl-member", "#nb-hl-color", "#nb-hl-kind", "#nb-hl-fav"].forEach((s) => {
+  ["#nb-hl-source", "#nb-hl-member", "#nb-hl-color", "#nb-hl-kind", "#nb-hl-review-state", "#nb-hl-fav"].forEach((s) => {
     $(s)?.addEventListener("change", () => { hlOffset = 0; loadHighlights(); });
   });
   $("#nb-vocab-search")?.addEventListener("input", () => {
@@ -880,6 +1011,7 @@ export function initNotebook({ api, esc, toast, openReader, showView, confirmDia
     vocabSearchTimer = setTimeout(() => { vocabOffset = 0; loadVocab(); }, 220);
   });
   $("#nb-vocab-state")?.addEventListener("change", () => { vocabOffset = 0; loadVocab(); });
+  $("#nb-vocab-book")?.addEventListener("change", () => { vocabOffset = 0; loadVocab(); });
   $("#nb-add-word-btn")?.addEventListener("click", () => openVocabDialog(null));
   $("#nb-export-md")?.addEventListener("click", () => {
     const p = highlightFilterParams(); p.set("format", "markdown");
@@ -893,17 +1025,21 @@ export function initNotebook({ api, esc, toast, openReader, showView, confirmDia
     const p = highlightFilterParams(); p.set("format", "json");
     location.assign(`/api/notebook/export?${p.toString()}`);
   });
-  $("#nb-vocab-export-anki")?.addEventListener("click", () => {
+  const vocabExportUrl = (fmt) => {
     const q = encodeURIComponent(($("#nb-vocab-search")?.value || "").trim());
     const t = encodeURIComponent(vocabTag || "");
     const st = encodeURIComponent($("#nb-vocab-state")?.value || "");
-    location.assign(`/api/vocab/export?format=anki&q=${q}&tag=${t}&state=${st}`);
+    const bid = encodeURIComponent($("#nb-vocab-book")?.value || "");
+    return `/api/vocab/export?format=${fmt}&q=${q}&tag=${t}&state=${st}${bid ? `&book_id=${bid}` : ""}`;
+  };
+  $("#nb-vocab-export-anki")?.addEventListener("click", () => {
+    location.assign(vocabExportUrl("anki"));
   });
   $("#nb-vocab-export-csv")?.addEventListener("click", () => {
-    const q = encodeURIComponent(($("#nb-vocab-search")?.value || "").trim());
-    const t = encodeURIComponent(vocabTag || "");
-    const st = encodeURIComponent($("#nb-vocab-state")?.value || "");
-    location.assign(`/api/vocab/export?format=csv&q=${q}&tag=${t}&state=${st}`);
+    location.assign(vocabExportUrl("csv"));
+  });
+  $("#nb-vocab-export-json")?.addEventListener("click", () => {
+    location.assign(vocabExportUrl("json"));
   });
   document.querySelectorAll("[data-rv-filter]").forEach((b) => {
     b.onclick = () => {
@@ -917,5 +1053,9 @@ export function initNotebook({ api, esc, toast, openReader, showView, confirmDia
     if (panel) panel.hidden = !panel.hidden;
   });
 
-  return { loadNotebook, loadHomeReview, setTab, refreshDueBadge };
+  function setBookFilter(bookId) {
+    pendingBookFilter = bookId ? `book:${bookId}` : "";
+  }
+
+  return { loadNotebook, loadHomeReview, setTab, setBookFilter, refreshDueBadge };
 }

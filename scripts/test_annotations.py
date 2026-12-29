@@ -142,7 +142,9 @@ class AnnotationTests(unittest.TestCase):
         obs = main.export_annotations(book_id=self.b1, format="obsidian", user={"id": self.u1}).body.decode()
         self.assertIn("PDF passage", obs)
         rw = main.export_annotations_json(book_id=self.b1, user={"id": self.u1})
-        self.assertEqual(rw[0]["location"], "pdf:p0:o12:48")
+        self.assertIn("highlights", rw)
+        self.assertEqual(rw["highlights"][0]["location"], "pdf:p0:o12:48")
+        self.assertEqual(rw["highlights"][0]["tags"], [])
 
 
 if __name__ == "__main__":

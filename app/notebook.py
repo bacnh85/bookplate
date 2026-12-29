@@ -20,6 +20,7 @@ from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from . import db, services, shelf_matcher
 from .errors import ConflictError, NotFoundError, ValidationError
@@ -122,6 +123,7 @@ def _fetch_highlights(
     source: str = "all",
     member: str = "",
     favorited: int | bool = 0,
+    review_state: str = "",
     limit: int | None = 100,
     offset: int = 0,
     include_external: bool = True,
@@ -194,6 +196,9 @@ def _fetch_highlights(
         base_params.append(member_clean)
     if favorited and source != "shared":
         wheres.append("a.favorited=1")
+    if review_state in VALID_REVIEW_STATES and source != "shared":
+        wheres.append("a.review_state=?")
+        base_params.append(review_state)
 
     q_clean = (q or "").replace("\x00", "").strip()
     like = f"%{q_clean}%"
@@ -256,8 +261,8 @@ def _fetch_vocab(
     base_params: list = [user_id]
     wheres: list[str] = ["v.user_id=?"]
     if book_id is not None:
-        wheres.append("v.book_id=?")
-        base_params.append(book_id)
+        wheres.append(f"v.book_id=? AND v.book_id IN ({services.visible_book_ids_sql('?')})")
+        base_params.extend([book_id, user_id, user_id, user_id])
     if state in VALID_VOCAB_STATES:
         wheres.append("v.state=?")
         base_params.append(state)
@@ -312,6 +317,47 @@ def _fetch_vocab(
 
 # ---------- Notebook Queries, Tags, Linking & AI Search ----------
 
+def _external_groups(con, user_id: int, *, include_annotations: bool = True, include_vocab: bool = True) -> list[dict]:
+    merged: dict[tuple[str, str], dict] = {}
+    if include_annotations:
+        for r in con.execute(
+            """SELECT source_title, source_authors, source_kind, COUNT(*) AS count
+               FROM annotations
+               WHERE user_id=? AND book_id IS NULL AND TRIM(source_title) != ''
+               GROUP BY LOWER(source_title), LOWER(source_authors)""",
+            (user_id,),
+        ).fetchall():
+            key = ((r["source_title"] or "").strip().lower(), (r["source_authors"] or "").strip().lower())
+            merged[key] = {
+                "source_title": r["source_title"],
+                "source_authors": r["source_authors"],
+                "source_kind": r["source_kind"],
+                "count": int(r["count"]),
+            }
+    if include_vocab:
+        for r in con.execute(
+            """SELECT source_title, source_authors, source_kind, COUNT(*) AS count
+               FROM vocab_items
+               WHERE user_id=? AND book_id IS NULL AND TRIM(source_title) != ''
+               GROUP BY LOWER(source_title), LOWER(source_authors)""",
+            (user_id,),
+        ).fetchall():
+            key = ((r["source_title"] or "").strip().lower(), (r["source_authors"] or "").strip().lower())
+            if key in merged:
+                merged[key]["count"] += int(r["count"])
+            else:
+                merged[key] = {
+                    "source_title": r["source_title"],
+                    "source_authors": r["source_authors"],
+                    "source_kind": r["source_kind"],
+                    "count": int(r["count"]),
+                }
+    return sorted(
+        merged.values(),
+        key=lambda g: (-g["count"], (g["source_title"] or "").lower()),
+    )
+
+
 def list_notebook_highlights(
     user_id: int,
     *,
@@ -323,12 +369,15 @@ def list_notebook_highlights(
     source: str = "all",
     member: str = "",
     favorited: int | bool = 0,
+    review_state: str = "",
     limit: int = 100,
     offset: int = 0,
 ) -> dict:
     """Query cross-book Notebook highlights with book & external-group counts."""
     if source not in VALID_SOURCES:
         raise ValidationError("invalid source filter")
+    if review_state and review_state != "all" and review_state not in VALID_REVIEW_STATES:
+        raise ValidationError("invalid review_state filter")
     with db.conn() as con:
         items, total = _fetch_highlights(
             con,
@@ -341,6 +390,7 @@ def list_notebook_highlights(
             source=source,
             member=member,
             favorited=favorited,
+            review_state="" if review_state == "all" else review_state,
             limit=limit,
             offset=offset,
         )
@@ -364,7 +414,7 @@ def list_notebook_highlights(
                     ORDER BY count DESC, u.username COLLATE NOCASE""",
                 (user_id, user_id, user_id),
             ).fetchall()
-            ext_rows = []
+            ext_groups: list[dict] = []
         else:
             book_rows = con.execute(
                 f"""SELECT b.id, b.title, b.authors, COUNT(a.id) AS count
@@ -375,20 +425,13 @@ def list_notebook_highlights(
                     ORDER BY count DESC, b.title COLLATE NOCASE""",
                 (user_id, user_id, user_id, user_id),
             ).fetchall()
-            ext_rows = con.execute(
-                """SELECT source_title, source_authors, source_kind, COUNT(*) AS count
-                   FROM annotations
-                   WHERE user_id=? AND book_id IS NULL
-                   GROUP BY LOWER(source_title), LOWER(source_authors)
-                   ORDER BY count DESC, source_title COLLATE NOCASE""",
-                (user_id,),
-            ).fetchall()
+            ext_groups = _external_groups(con, user_id, include_annotations=True, include_vocab=True)
     return {
         "items": items,
         "total": total,
         "books": [dict(r) for r in book_rows],
         "members": [dict(r) for r in member_rows],
-        "external_groups": [dict(r) for r in ext_rows],
+        "external_groups": ext_groups,
     }
 
 
@@ -413,8 +456,10 @@ def list_notebook_tags(user_id: int, *, source: str = "all") -> list[dict]:
                 (user_id, user_id, user_id, user_id),
             ).fetchall()
             vrows = con.execute(
-                "SELECT tags FROM vocab_items WHERE user_id=? AND tags != ''",
-                (user_id,),
+                f"""SELECT v.tags FROM vocab_items v
+                    WHERE v.user_id=? AND v.tags != ''
+                      AND (v.book_id IS NULL OR v.book_id IN ({services.visible_book_ids_sql('?')}))""",
+                (user_id, user_id, user_id, user_id),
             ).fetchall()
     counts: Counter[str] = Counter()
     labels: dict[str, str] = {}
@@ -809,6 +854,53 @@ def _single_book_frontmatter(con, user_id: int, book_id: int) -> list[str]:
     ]
 
 
+def _format_highlight_obsidian(r: dict) -> str:
+    """Shared Obsidian callout renderer for export_annotations and export_notebook."""
+    loc = r.get("cfi") or r.get("source_location") or ""
+    shared_by = f"shared by {r['username']}" if (not r.get("is_own", True) and r.get("username")) else ""
+    if r["kind"] == "bookmark":
+        c_lines = [f"Location: `{loc}`"]
+        if r.get("note"):
+            c_lines.extend(["", *str(r["note"]).splitlines()])
+    else:
+        body_text = r.get("text") or f"Location: `{loc}`"
+        c_lines = str(body_text).splitlines() or [""]
+        if shared_by:
+            c_lines.extend(["", f"*{shared_by}*"])
+        if r.get("note"):
+            _append_multiline_note(c_lines, r["note"])
+    if r["kind"] == "bookmark" and shared_by:
+        c_lines.extend(["", f"*{shared_by}*"])
+    if r.get("favorited"):
+        c_lines.extend(["", "★ Favorited"])
+    if r.get("tags_list"):
+        c_lines.extend(["", " ".join(f"#{t.replace(' ', '_')}" for t in r["tags_list"])])
+    return obsidian_callout("bookmark" if r["kind"] == "bookmark" else "quote", c_lines)
+
+
+def _format_highlight_markdown(r: dict) -> list[str]:
+    """Shared plain Markdown renderer for export_annotations and export_notebook."""
+    loc = r.get("cfi") or r.get("source_location") or ""
+    shared_by = f" — shared by {r['username']}" if (not r.get("is_own", True) and r.get("username")) else ""
+    tags_list = r.get("tags_list") or []
+    fav_inline = " · ★ Favorited" if r.get("favorited") else ""
+    if r["kind"] == "bookmark":
+        note_part = f" — {r['note']}" if r.get("note") else ""
+        tag_part = f"  \nTags: {', '.join('#' + t.replace(' ', '_') for t in tags_list)}" if tags_list else ""
+        return [f"- Bookmark at {loc}{shared_by}{note_part}{fav_inline}{tag_part}", ""]
+    lines = [f"> {r.get('text') or ''}"]
+    if shared_by:
+        lines.append(f"\n*{shared_by.lstrip(' — ')}*")
+    if r.get("note"):
+        lines.append(f"\n*Note:* {r['note']}")
+    if r.get("favorited"):
+        lines.append("\n★ Favorited")
+    if tags_list:
+        lines.append(f"\n*Tags:* {', '.join(tags_list)}")
+    lines.append("")
+    return lines
+
+
 def export_annotations(
     user_id: int,
     *,
@@ -841,16 +933,18 @@ def export_annotations(
                 "title": r["book_title"],
                 "author": r["book_authors"],
                 "note": r["note"],
+                "tags": r["tags_list"],
                 "location": r["cfi"],
                 "color": r["color"],
                 "kind": r["kind"],
+                "favorited": bool(r["favorited"]),
                 "highlighted_at": r["created_at"],
             }
             for r in rows
         ]
         fname = "notes.json" if book_id is None else f"notes-book-{book_id}.json"
         return ExportFile(
-            body=json.dumps(payload, ensure_ascii=False, indent=2),
+            body=json.dumps({"highlights": payload}, ensure_ascii=False, indent=2),
             media_type="application/json; charset=utf-8",
             filename=fname,
             items=payload,
@@ -887,17 +981,7 @@ def export_annotations(
                     lines.append(f"*{' · '.join(meta_bits)}*")
                 lines.append("")
                 last_bid = r["book_id"]
-
-            if r["kind"] == "bookmark":
-                b_lines = [f"Location: `{r['cfi']}`"]
-                if r.get("note"):
-                    b_lines.extend(["", *str(r["note"]).splitlines()])
-                lines.append(obsidian_callout("bookmark", b_lines))
-            else:
-                q_lines = str(r.get("text") or "").splitlines() or [""]
-                if r.get("note"):
-                    _append_multiline_note(q_lines, r["note"])
-                lines.append(obsidian_callout("quote", q_lines))
+            lines.append(_format_highlight_obsidian(r))
         fname = "notes-obsidian.md" if book_id is None else f"notes-book-{book_id}-obsidian.md"
         return ExportFile(
             body="\n".join(lines).rstrip() + "\n",
@@ -911,15 +995,10 @@ def export_annotations(
         if r["book_title"] != last_title:
             lines.append(f"\n## {r['book_title']}\n")
             last_title = r["book_title"]
-        if r["kind"] == "bookmark":
-            lines.append(f"- Bookmark at {r['cfi']}")
-            continue
-        lines.append(f"> {r['text']}\n")
-        if r["note"]:
-            lines.append(f"{r['note']}\n")
+        lines.extend(_format_highlight_markdown(r))
     fname = "notes.md" if book_id is None else f"notes-book-{book_id}.md"
     return ExportFile(
-        body="\n".join(lines) + "\n",
+        body="\n".join(lines).rstrip() + "\n",
         media_type="text/markdown; charset=utf-8",
         filename=fname,
     )
@@ -943,6 +1022,9 @@ def export_notebook(
         raise ValidationError("format must be markdown, obsidian, or json")
     eff_source = source if source in VALID_SOURCES else "all"
     with db.conn() as con:
+        frontmatter = None
+        if format == "obsidian" and book_id is not None and services.book_visible(con, user_id, book_id):
+            frontmatter = _single_book_frontmatter(con, user_id, book_id)
         items, _ = _fetch_highlights(
             con,
             user_id,
@@ -988,15 +1070,20 @@ def export_notebook(
 
     lines: list[str] = []
     if format == "obsidian":
-        lines.extend([
-            "---",
-            'title: "Bookplate Notebook"',
-            'source: "Bookplate"',
-            f"count: {len(items)}",
-            "---",
-            "",
-        ])
-    lines.append("# Bookplate Notebook\n")
+        if frontmatter is not None:
+            lines.extend(frontmatter)
+        else:
+            lines.extend([
+                "---",
+                'title: "Bookplate Notebook"',
+                'source: "Bookplate"',
+                f"count: {len(items)}",
+                "---",
+                "",
+                "# Bookplate Notebook\n",
+            ])
+    else:
+        lines.append("# Bookplate Notebook\n")
 
     grouped: dict[str, list[dict]] = {}
     for it in items:
@@ -1005,44 +1092,19 @@ def export_notebook(
 
     for grp in grouped.values():
         head = grp[0]
-        title = head["display_title"]
-        author = head["display_authors"]
-        ext_badge = " (external)" if head["is_external"] else ""
-        lines.append(f"## {title}{ext_badge}")
-        if author:
-            lines.append(f"*by {author}*")
-        lines.append("")
+        if not (format == "obsidian" and frontmatter is not None):
+            title = head["display_title"]
+            author = head["display_authors"]
+            ext_badge = " (external)" if head["is_external"] else ""
+            lines.append(f"## {title}{ext_badge}")
+            if author:
+                lines.append(f"*by {author}*")
+            lines.append("")
         for r in grp:
-            shared_by = f" — shared by {r['username']}" if (not r["is_own"] and r.get("username")) else ""
-            tag_suffix = f"  \nTags: {', '.join('#' + t.replace(' ', '_') for t in r['tags_list'])}" if r["tags_list"] else ""
             if format == "obsidian":
-                callout = "bookmark" if r["kind"] == "bookmark" else "quote"
-                body_text = r["text"] if r["text"] else f"Location: `{r['cfi'] or r['source_location']}`"
-                c_lines = body_text.splitlines() or [""]
-                if shared_by:
-                    c_lines.append("")
-                    c_lines.append(f"*{shared_by.lstrip(' — ')}*")
-                if r["note"]:
-                    _append_multiline_note(c_lines, r["note"])
-                if r["tags_list"]:
-                    c_lines.append("")
-                    c_lines.append(" ".join(f"#{t.replace(' ', '_')}" for t in r["tags_list"]))
-                lines.append(obsidian_callout(callout, c_lines))
+                lines.append(_format_highlight_obsidian(r))
             else:
-                if r["kind"] == "bookmark":
-                    lines.append(
-                        f"- **Bookmark** (`{r['cfi'] or r['source_location']}`){shared_by}"
-                        f"{(' — ' + r['note']) if r['note'] else ''}{tag_suffix}"
-                    )
-                else:
-                    lines.append(f"> {r['text']}")
-                    if shared_by:
-                        lines.append(f"\n*{shared_by.lstrip(' — ')}*")
-                    if r["note"]:
-                        lines.append(f"\n*Note:* {r['note']}")
-                    if r["tags_list"]:
-                        lines.append(f"\n*Tags:* {', '.join(r['tags_list'])}")
-                lines.append("")
+                lines.extend(_format_highlight_markdown(r))
 
     fname = "bookplate-notebook-obsidian.md" if format == "obsidian" else "bookplate-notebook.md"
     return ExportFile(
@@ -1173,7 +1235,22 @@ def list_vocab(
         items, total = _fetch_vocab(
             con, user_id, q=q, book_id=book_id, tag=tag, state=state, limit=limit, offset=offset
         )
-    return {"items": items, "total": total}
+        book_rows = con.execute(
+            f"""SELECT b.id, b.title, b.authors, COUNT(v.id) AS count
+                FROM vocab_items v
+                JOIN books b ON b.id=v.book_id
+                WHERE v.user_id=? AND v.book_id IN ({services.visible_book_ids_sql('?')})
+                GROUP BY b.id
+                ORDER BY count DESC, b.title COLLATE NOCASE""",
+            (user_id, user_id, user_id, user_id),
+        ).fetchall()
+        ext_groups = _external_groups(con, user_id, include_annotations=False, include_vocab=True)
+    return {
+        "items": items,
+        "total": total,
+        "books": [dict(r) for r in book_rows],
+        "external_groups": ext_groups,
+    }
 
 
 def save_vocab(
@@ -1405,18 +1482,47 @@ def _get_review_settings(con, user_id: int) -> dict:
     }
 
 
-def _review_streak_days(con, user_id: int) -> int:
+def _user_tz(con, user_id: int) -> ZoneInfo:
+    try:
+        row = con.execute("SELECT timezone FROM users WHERE id=?", (user_id,)).fetchone()
+    except sqlite3.OperationalError:
+        return ZoneInfo("UTC")
+    name = (row["timezone"] or "UTC").strip() if row else "UTC"
+    try:
+        return ZoneInfo(name or "UTC")
+    except (ZoneInfoNotFoundError, KeyError, ValueError):
+        return ZoneInfo("UTC")
+
+
+def _local_date_str(ts: str | None, tz: ZoneInfo) -> str | None:
+    if not ts:
+        return None
+    s = str(ts).strip().replace(" ", "T")
+    if s.endswith(("Z", "z")):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(tz).date().isoformat()
+
+
+def _review_streak_days(con, user_id: int, tz: ZoneInfo | None = None) -> int:
+    eff_tz = tz if tz is not None else _user_tz(con, user_id)
     all_days = {
-        r["d"]
+        d
         for r in con.execute(
-            "SELECT DISTINCT date(reviewed_at) d FROM review_logs WHERE user_id=?",
+            "SELECT reviewed_at FROM review_logs WHERE user_id=?",
             (user_id,),
         )
+        if (d := _local_date_str(r["reviewed_at"], eff_tz)) is not None
     }
     if not all_days:
         return 0
     streak = 0
-    probe = datetime.now(timezone.utc).date()
+    probe = datetime.now(eff_tz).date()
     if probe.isoformat() not in all_days:
         probe -= timedelta(days=1)
     while probe.isoformat() in all_days:
@@ -1426,35 +1532,42 @@ def _review_streak_days(con, user_id: int) -> int:
 
 
 def _review_counts(con, user_id: int, settings: dict) -> dict:
+    tz = _user_tz(con, user_id)
+    today_iso = datetime.now(tz).date().isoformat()
     inc_ext = settings["include_external"]
-    ext_clause = "1=1" if inc_ext else "a.book_id IS NOT NULL"
+    ext_h_clause = "1=1" if inc_ext else "a.book_id IS NOT NULL"
+    ext_v_clause = "1=1" if inc_ext else "v.book_id IS NOT NULL"
     due_h = con.execute(
         f"""SELECT COUNT(*) c FROM annotations a
             WHERE a.user_id=?
               AND a.kind IN ('highlight','underline')
               AND a.review_state='active'
               AND (a.book_id IS NULL OR a.book_id IN ({services.visible_book_ids_sql('?')}))
-              AND ({ext_clause})
+              AND ({ext_h_clause})
               AND (a.next_review_at IS NULL OR a.next_review_at <= datetime('now'))""",
         (user_id, user_id, user_id, user_id),
     ).fetchone()["c"]
     due_v = con.execute(
-        """SELECT COUNT(*) c FROM vocab_items v
-           WHERE v.user_id=?
-             AND v.state != 'suspended'
-             AND (v.next_review_at IS NULL OR v.next_review_at <= datetime('now'))""",
-        (user_id,),
+        f"""SELECT COUNT(*) c FROM vocab_items v
+            WHERE v.user_id=?
+              AND v.state != 'suspended'
+              AND (v.book_id IS NULL OR v.book_id IN ({services.visible_book_ids_sql('?')}))
+              AND ({ext_v_clause})
+              AND (v.next_review_at IS NULL OR v.next_review_at <= datetime('now'))""",
+        (user_id, user_id, user_id, user_id),
     ).fetchone()["c"]
-    rev_h = con.execute(
-        """SELECT COUNT(*) c FROM review_logs
-           WHERE user_id=? AND item_type='highlight' AND date(reviewed_at)=date('now')""",
+    rev_h = 0
+    rev_v = 0
+    for r in con.execute(
+        """SELECT item_type, reviewed_at FROM review_logs
+           WHERE user_id=? AND reviewed_at >= datetime('now', '-2 days')""",
         (user_id,),
-    ).fetchone()["c"]
-    rev_v = con.execute(
-        """SELECT COUNT(*) c FROM review_logs
-           WHERE user_id=? AND item_type='vocab' AND date(reviewed_at)=date('now')""",
-        (user_id,),
-    ).fetchone()["c"]
+    ):
+        if _local_date_str(r["reviewed_at"], tz) == today_iso:
+            if r["item_type"] == "highlight":
+                rev_h += 1
+            elif r["item_type"] == "vocab":
+                rev_v += 1
     rem_h = max(0, settings["daily_highlights"] - rev_h)
     rem_v = max(0, settings["daily_vocab"] - rev_v)
     return {
@@ -1466,8 +1579,20 @@ def _review_counts(con, user_id: int, settings: dict) -> dict:
         "reviewed_vocab": int(rev_v),
         "daily_highlights": settings["daily_highlights"],
         "daily_vocab": settings["daily_vocab"],
-        "streak_days": _review_streak_days(con, user_id),
+        "streak_days": _review_streak_days(con, user_id, tz=tz),
     }
+
+
+def _vocab_next_intervals(row: dict) -> dict[str, int]:
+    ef = row.get("ease_factor")
+    interval = row.get("interval_days")
+    reps = row.get("repetitions")
+    lapses = row.get("lapses")
+    out: dict[str, int] = {}
+    for act in ("again", "hard", "good", "easy"):
+        _, iv, _, _, _ = apply_sm2(ef, interval, reps, lapses, act)
+        out[act] = int(round(iv))
+    return out
 
 
 def apply_sm2(ef: float, interval: float, reps: int, lapses: int, action: str) -> tuple[float, float, int, int, str]:
@@ -1575,19 +1700,25 @@ def get_daily_review(user_id: int) -> dict:
 
         vocab = []
         if counts["due_vocab"] > 0:
+            ext_v_clause = "1=1" if cfg["include_external"] else "v.book_id IS NOT NULL"
             vrows = con.execute(
-                """SELECT v.*, b.title AS book_title, b.authors AS book_authors
-                   FROM vocab_items v
-                   LEFT JOIN books b ON b.id=v.book_id
-                   WHERE v.user_id=?
-                     AND v.state != 'suspended'
-                     AND (v.next_review_at IS NULL OR v.next_review_at <= datetime('now'))
-                   ORDER BY CASE v.state WHEN 'learning' THEN 0 WHEN 'review' THEN 1 ELSE 2 END,
-                            v.next_review_at IS NOT NULL, v.next_review_at ASC, v.id ASC
-                   LIMIT ?""",
-                (user_id, counts["due_vocab"]),
+                f"""SELECT v.*, b.title AS book_title, b.authors AS book_authors
+                    FROM vocab_items v
+                    LEFT JOIN books b ON b.id=v.book_id
+                    WHERE v.user_id=?
+                      AND v.state != 'suspended'
+                      AND (v.book_id IS NULL OR v.book_id IN ({services.visible_book_ids_sql('?')}))
+                      AND ({ext_v_clause})
+                      AND (v.next_review_at IS NULL OR v.next_review_at <= datetime('now'))
+                    ORDER BY CASE v.state WHEN 'learning' THEN 0 WHEN 'review' THEN 1 ELSE 2 END,
+                             v.next_review_at IS NOT NULL, v.next_review_at ASC, v.id ASC
+                    LIMIT ?""",
+                (user_id, user_id, user_id, user_id, counts["due_vocab"]),
             ).fetchall()
-            vocab = [_format_vocab_row(dict(r)) for r in vrows]
+            for r in vrows:
+                item = _format_vocab_row(dict(r))
+                item["next_intervals"] = _vocab_next_intervals(item)
+                vocab.append(item)
 
     return {
         "highlights": highlights,
@@ -1618,6 +1749,14 @@ def submit_review(user_id: int, *, item_type: str, item_id: int, action: str) ->
                 raise NotFoundError("highlight not found")
             if row["kind"] not in ("highlight", "underline"):
                 raise ValidationError("bookmarks cannot be reviewed")
+            prev_snapshot = {
+                "favorited": row["favorited"],
+                "review_state": row["review_state"],
+                "review_count": row["review_count"],
+                "review_interval_days": row["review_interval_days"],
+                "next_review_at": row["next_review_at"],
+                "last_reviewed_at": row["last_reviewed_at"],
+            }
             cur_int = float(row["review_interval_days"] or 1)
             cur_cnt = int(row["review_count"] or 0)
             fav = int(row["favorited"] or 0)
@@ -1644,10 +1783,11 @@ def submit_review(user_id: int, *, item_type: str, item_id: int, action: str) ->
                    WHERE id=?""",
                 (fav, rev_state, cur_cnt, cur_int, next_at, item_id),
             )
-            con.execute(
-                "INSERT INTO review_logs(user_id, item_type, item_id, action) VALUES(?,?,?,?)",
-                (user_id, "highlight", item_id, action),
+            log_cur = con.execute(
+                "INSERT INTO review_logs(user_id, item_type, item_id, action, prev_state_json) VALUES(?,?,?,?,?)",
+                (user_id, "highlight", item_id, action, json.dumps(prev_snapshot)),
             )
+            log_id = log_cur.lastrowid
             updated = con.execute(
                 """SELECT a.*, u.username, b.title AS book_title, b.authors AS book_authors,
                           b.ext, b.cover_ext, b.cover_mtime
@@ -1665,6 +1805,15 @@ def submit_review(user_id: int, *, item_type: str, item_id: int, action: str) ->
             ).fetchone()
             if not row:
                 raise NotFoundError("vocab item not found")
+            prev_snapshot = {
+                "ease_factor": row["ease_factor"],
+                "interval_days": row["interval_days"],
+                "repetitions": row["repetitions"],
+                "lapses": row["lapses"],
+                "state": row["state"],
+                "next_review_at": row["next_review_at"],
+                "last_reviewed_at": row["last_reviewed_at"],
+            }
             ef, interval, reps, lapses, state = apply_sm2(
                 row["ease_factor"], row["interval_days"], row["repetitions"], row["lapses"], action
             )
@@ -1676,10 +1825,11 @@ def submit_review(user_id: int, *, item_type: str, item_id: int, action: str) ->
                    WHERE id=?""",
                 (ef, interval, reps, lapses, state, next_at, item_id),
             )
-            con.execute(
-                "INSERT INTO review_logs(user_id, item_type, item_id, action) VALUES(?,?,?,?)",
-                (user_id, "vocab", item_id, action),
+            log_cur = con.execute(
+                "INSERT INTO review_logs(user_id, item_type, item_id, action, prev_state_json) VALUES(?,?,?,?,?)",
+                (user_id, "vocab", item_id, action, json.dumps(prev_snapshot)),
             )
+            log_id = log_cur.lastrowid
             updated = con.execute(
                 """SELECT v.*, b.title AS book_title, b.authors AS book_authors
                    FROM vocab_items v LEFT JOIN books b ON b.id=v.book_id
@@ -1687,9 +1837,103 @@ def submit_review(user_id: int, *, item_type: str, item_id: int, action: str) ->
                 (item_id,),
             ).fetchone()
             item_out = _format_vocab_row(dict(updated))
+            item_out["next_intervals"] = _vocab_next_intervals(item_out)
         cfg = _get_review_settings(con, user_id)
         counts = _review_counts(con, user_id, cfg)
-    return {"item": item_out, "counts": counts}
+    return {"item": item_out, "counts": counts, "review_log_id": log_id}
+
+
+def undo_review(user_id: int, *, log_id: int | None = None) -> dict:
+    """Undo a Daily Review action (specific log_id or most recent) and restore prior scheduling state."""
+    with db.conn() as con:
+        if log_id is not None:
+            log = con.execute(
+                "SELECT * FROM review_logs WHERE id=? AND user_id=?",
+                (log_id, user_id),
+            ).fetchone()
+        else:
+            log = con.execute(
+                "SELECT * FROM review_logs WHERE user_id=? ORDER BY id DESC LIMIT 1",
+                (user_id,),
+            ).fetchone()
+        if not log:
+            raise NotFoundError("review action not found")
+        raw_prev = log["prev_state_json"] or ""
+        try:
+            prev = json.loads(raw_prev) if raw_prev else None
+        except json.JSONDecodeError:
+            prev = None
+        if not isinstance(prev, dict):
+            raise ValidationError("review action cannot be undone")
+        item_type = log["item_type"]
+        item_id = log["item_id"]
+        if item_type == "highlight":
+            con.execute(
+                """UPDATE annotations
+                   SET favorited=?, review_state=?, review_count=?, review_interval_days=?,
+                       next_review_at=?, last_reviewed_at=?
+                   WHERE id=? AND user_id=?""",
+                (
+                    prev.get("favorited", 0),
+                    prev.get("review_state", "active"),
+                    prev.get("review_count", 0),
+                    prev.get("review_interval_days", 1),
+                    prev.get("next_review_at"),
+                    prev.get("last_reviewed_at"),
+                    item_id,
+                    user_id,
+                ),
+            )
+            con.execute("DELETE FROM review_logs WHERE id=?", (log["id"],))
+            updated = con.execute(
+                """SELECT a.*, u.username, b.title AS book_title, b.authors AS book_authors,
+                          b.ext, b.cover_ext, b.cover_mtime
+                   FROM annotations a
+                   JOIN users u ON u.id=a.user_id
+                   LEFT JOIN books b ON b.id=a.book_id
+                   WHERE a.id=?""",
+                (item_id,),
+            ).fetchone()
+            item_out = _format_anno_row(dict(updated), user_id) if updated else None
+        else:
+            con.execute(
+                """UPDATE vocab_items
+                   SET ease_factor=?, interval_days=?, repetitions=?, lapses=?, state=?,
+                       next_review_at=?, last_reviewed_at=?, updated_at=datetime('now')
+                   WHERE id=? AND user_id=?""",
+                (
+                    prev.get("ease_factor", 2.5),
+                    prev.get("interval_days", 0),
+                    prev.get("repetitions", 0),
+                    prev.get("lapses", 0),
+                    prev.get("state", "new"),
+                    prev.get("next_review_at"),
+                    prev.get("last_reviewed_at"),
+                    item_id,
+                    user_id,
+                ),
+            )
+            con.execute("DELETE FROM review_logs WHERE id=?", (log["id"],))
+            updated = con.execute(
+                """SELECT v.*, b.title AS book_title, b.authors AS book_authors
+                   FROM vocab_items v LEFT JOIN books b ON b.id=v.book_id
+                   WHERE v.id=?""",
+                (item_id,),
+            ).fetchone()
+            if updated:
+                item_out = _format_vocab_row(dict(updated))
+                item_out["next_intervals"] = _vocab_next_intervals(item_out)
+            else:
+                item_out = None
+        cfg = _get_review_settings(con, user_id)
+        counts = _review_counts(con, user_id, cfg)
+    return {
+        "ok": True,
+        "item_type": item_type,
+        "item_id": item_id,
+        "item": item_out,
+        "counts": counts,
+    }
 
 
 # ---------- Kindle & Kobo Importers ----------

@@ -528,7 +528,7 @@ class DailyReviewAndSm2Tests(unittest.TestCase):
                 (self.alice,),
             )
         v_ids = [
-            notebook.save_vocab(self.alice, word=f"word{i}", definition=f"def{i}")["item"]["id"]
+            notebook.save_vocab(self.alice, word=f"word{i}", definition=f"def{i}", book_id=self.b1)["item"]["id"]
             for i in range(3)
         ]
 
@@ -578,6 +578,80 @@ class DailyReviewAndSm2Tests(unittest.TestCase):
         v_again = notebook.submit_review(self.alice, item_type="vocab", item_id=v_ids[1], action="again")
         self.assertEqual(v_again["item"]["state"], "learning")
         self.assertEqual(v_again["item"]["lapses"], 1)
+
+    def test_review_next_intervals_undo_archived_filter_and_vocab_visibility(self):
+        # Create a trashed book with a highlight & vocab, plus an external vocab item
+        b_trash = mk_book("Trashed Book", self.alice, "sha-trash-rv", authors="Nobody")
+        notebook.save_vocab(self.alice, word="visible_word", definition="ok", tags="vis", book_id=self.b1)
+        notebook.save_vocab(self.alice, word="trashed_word", definition="gone", tags="hidetag", book_id=b_trash)
+        notebook.save_vocab(
+            self.alice,
+            word="kobo_only_word",
+            definition="ext",
+            source_title="Kobo Zero Highlights",
+            source_authors="K. Author",
+            source_kind="kobo",
+        )
+        h1 = notebook.create_annotation(self.alice, self.b1, cfi="c-rv", text="Keep or archive")["id"]
+        with db.conn() as con:
+            con.execute(
+                "UPDATE user_books SET deleted_at=datetime('now') WHERE user_id=? AND book_id=?",
+                (self.alice, b_trash),
+            )
+            con.execute("UPDATE annotations SET next_review_at=datetime('now', '-1 hour') WHERE id=?", (h1,))
+
+        # include_external=False excludes external vocab & trashed book vocab from review counts & queue
+        notebook.update_review_settings(self.alice, daily_highlights=5, daily_vocab=10, include_external=False)
+        today = notebook.get_daily_review(self.alice)
+        self.assertEqual([v["word"] for v in today["vocab"]], ["visible_word"])
+        self.assertEqual(today["counts"]["due_vocab_total"], 1)
+        # next_intervals preview exists on vocab card
+        ni = today["vocab"][0]["next_intervals"]
+        self.assertEqual(ni, {"again": 1, "hard": 1, "good": 1, "easy": 4})
+
+        # Vocabulary list keeps trashed-book word with masked link (Ticket 01 contract),
+        # hides trashed book from book_id filter & books dropdown, and surfaces Kobo external group
+        vl = notebook.list_vocab(self.alice)
+        by_word = {v["word"]: v for v in vl["items"]}
+        self.assertEqual(set(by_word.keys()), {"visible_word", "trashed_word", "kobo_only_word"})
+        self.assertIsNone(by_word["trashed_word"]["book_id"])
+        self.assertTrue(by_word["trashed_word"]["is_external"])
+        self.assertEqual(notebook.list_vocab(self.alice, book_id=b_trash)["total"], 0)
+        self.assertEqual([b["id"] for b in vl["books"]], [self.b1])
+        self.assertEqual(vl["external_groups"][0]["source_title"], "Kobo Zero Highlights")
+
+        hl = notebook.list_notebook_highlights(self.alice)
+        self.assertTrue(any(g["source_title"] == "Kobo Zero Highlights" for g in hl["external_groups"]))
+
+        tag_names = {t["tag"] for t in notebook.list_notebook_tags(self.alice)}
+        self.assertIn("vis", tag_names)
+        self.assertNotIn("hidetag", tag_names)
+
+        # Undo highlight archive
+        arch = notebook.submit_review(self.alice, item_type="highlight", item_id=h1, action="archive")
+        self.assertIn("review_log_id", arch)
+        self.assertEqual(arch["item"]["review_state"], "archived")
+        archived_list = notebook.list_notebook_highlights(self.alice, review_state="archived")
+        self.assertEqual([it["id"] for it in archived_list["items"]], [h1])
+
+        undone_h = notebook.undo_review(self.alice, log_id=arch["review_log_id"])
+        self.assertTrue(undone_h["ok"])
+        self.assertEqual(undone_h["item"]["review_state"], "active")
+        self.assertIsNotNone(undone_h["item"]["next_review_at"])
+
+        # Undo vocab review
+        vid = today["vocab"][0]["id"]
+        sub_v = notebook.submit_review(self.alice, item_type="vocab", item_id=vid, action="easy")
+        self.assertEqual(sub_v["item"]["interval_days"], 4.0)
+        undone_v = notebook.undo_review(self.alice, log_id=sub_v["review_log_id"])
+        self.assertTrue(undone_v["ok"])
+        self.assertEqual(undone_v["item"]["state"], "new")
+        self.assertEqual(undone_v["item"]["repetitions"], 0)
+        self.assertEqual(undone_v["item"]["interval_days"], 0.0)
+
+        # Foreign user cannot undo
+        with self.assertRaises(errors.NotFoundError):
+            notebook.undo_review(self.bob, log_id=sub_v["review_log_id"])
 
 
 class ImporterTests(unittest.TestCase):
@@ -753,7 +827,7 @@ class UnifiedExporterTests(unittest.TestCase):
         self.assertIn('tags: ["classics", "epic"]', body)
         self.assertIn('started_at: "2026-01-01"', body)
         self.assertIn('finished_at: "2026-02-01"', body)
-        self.assertIn("> [!quote]\n> Tell me, O Muse\n>\n> **Note:** Line 1\n> Line 2\n", body)
+        self.assertIn("> [!quote]\n> Tell me, O Muse\n>\n> **Note:** Line 1\n> Line 2\n>\n> ★ Favorited\n>\n> #Homer #Invocation\n", body)
         self.assertIn("> [!bookmark]\n> Location: `epubcfi(/6/4)`\n>\n> Bookmark note line 1\n> Bookmark note line 2\n", body)
         self.assertNotIn("External quote", body)
 
@@ -766,26 +840,35 @@ class UnifiedExporterTests(unittest.TestCase):
         self.assertLess(shelf_obs.body.index("## Aeneid"), shelf_obs.body.index("## The Odyssey"))
         self.assertIn("status: read · rating: 4.5/5 · tags: classics, epic", shelf_obs.body)
 
-        # Whole-shelf plain Markdown
+        # Whole-shelf plain Markdown (now includes bookmark notes and tags)
         md = notebook.export_annotations(self.alice, format="markdown")
         self.assertEqual(md.filename, "notes.md")
         self.assertIn("# My notes", md.body)
         self.assertNotIn("[!quote]", md.body)
         self.assertLess(md.body.index("## Aeneid"), md.body.index("## The Odyssey"))
-        self.assertIn("- Bookmark at epubcfi(/6/4)", md.body)
+        self.assertIn("- Bookmark at epubcfi(/6/4) — Bookmark note line 1\nBookmark note line 2", md.body)
+        self.assertIn("*Tags:* Homer, Invocation", md.body)
         self.assertNotIn("External quote", md.body)
 
-        # Compact 8-field Readwise JSON (excludes external, ordered by b.title, a.id)
+        # Unified Readwise JSON envelope {"highlights": [...]} with tags & favorited
         rw = notebook.export_annotations(self.alice, format="json")
         self.assertEqual(rw.filename, "notes.json")
         self.assertEqual(len(rw.items), 3)
         self.assertEqual(rw.items[0]["title"], "Aeneid")
         self.assertEqual(
             set(rw.items[1].keys()),
-            {"text", "title", "author", "note", "location", "color", "kind", "highlighted_at"},
+            {"text", "title", "author", "note", "tags", "location", "color", "kind", "favorited", "highlighted_at"},
         )
         self.assertEqual(rw.items[1]["location"], "epubcfi(/6/2)")
-        self.assertEqual(json.loads(rw.body), rw.items)
+        self.assertEqual(rw.items[1]["tags"], ["Homer", "Invocation"])
+        self.assertEqual(json.loads(rw.body), {"highlights": rw.items})
+
+        # Single-book filtered export_notebook Obsidian emits book YAML frontmatter
+        nb_single = notebook.export_notebook(self.alice, book_id=self.b1, format="obsidian")
+        self.assertIn('title: "The Odyssey"', nb_single.body)
+        self.assertIn('authors: "Homer"', nb_single.body)
+        self.assertIn('isbn: "9780140268867"', nb_single.body)
+        self.assertIn('series: "Greek Epics #2"', nb_single.body)
 
     def test_export_notebook_contracts_multiline_obsidian_and_shared_privacy(self):
         with self.assertRaises(errors.ValidationError):

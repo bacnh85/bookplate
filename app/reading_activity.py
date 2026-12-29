@@ -12,8 +12,9 @@ import sqlite3
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Iterator
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from . import db, errors
 
@@ -462,7 +463,78 @@ def _utc_today() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
 
+def validate_timezone(tz: str | None) -> str:
+    """Validate an IANA timezone name (defaults empty/None to 'UTC')."""
+    if tz is None:
+        return "UTC"
+    if not isinstance(tz, str):
+        raise errors.ValidationError("timezone must be a valid IANA timezone name")
+    cleaned = tz.strip()
+    if not cleaned:
+        raise errors.ValidationError("timezone must not be empty")
+    if len(cleaned) > 64:
+        raise errors.ValidationError("timezone must be at most 64 characters")
+    try:
+        ZoneInfo(cleaned)
+    except (ZoneInfoNotFoundError, KeyError, ValueError) as exc:
+        raise errors.ValidationError(f"invalid timezone: {cleaned!r}") from exc
+    return cleaned
+
+
+def _resolve_tz(con: sqlite3.Connection, user_id: int) -> ZoneInfo:
+    try:
+        row = con.execute("SELECT timezone FROM users WHERE id=?", (user_id,)).fetchone()
+    except sqlite3.OperationalError:
+        return ZoneInfo("UTC")
+    name = (row["timezone"] or "UTC").strip() if row else "UTC"
+    try:
+        return ZoneInfo(name or "UTC")
+    except (ZoneInfoNotFoundError, KeyError, ValueError):
+        return ZoneInfo("UTC")
+
+
+def _local_date(ts: str | None, tz: ZoneInfo) -> date | None:
+    if not ts:
+        return None
+    s = str(ts).strip().replace(" ", "T")
+    if s.endswith(("Z", "z")):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(tz).date()
+
+
+def get_user_timezone(
+    user_id: int,
+    *,
+    con: sqlite3.Connection | None = None,
+) -> str:
+    """Return the user's configured IANA timezone name (defaults to 'UTC')."""
+    with _use_conn(con) as active_con:
+        row = active_con.execute("SELECT timezone FROM users WHERE id=?", (user_id,)).fetchone()
+        name = (row["timezone"] or "UTC").strip() if row else "UTC"
+    return name or "UTC"
+
+
+def set_user_timezone(
+    user_id: int,
+    tz: str,
+    *,
+    con: sqlite3.Connection | None = None,
+) -> str:
+    """Validate and persist the user's IANA timezone name."""
+    cleaned = validate_timezone(tz)
+    with _use_conn(con) as active_con:
+        active_con.execute("UPDATE users SET timezone=? WHERE id=?", (cleaned, user_id))
+    return cleaned
+
+
 MAX_SESSION_MINUTES = 1440.0
+MAX_DURATION_SEC = 86400.0
 
 
 def _parse_ts(ts: str | None) -> float:
@@ -594,6 +666,7 @@ def record_progress(
     locator_mode: str = "replace",
     status_hint: str | None = None,
     session_minutes: float | None = None,
+    duration_sec: float | None = None,
     client_ts: str | None = None,
     con: sqlite3.Connection | None = None,
 ) -> ProgressResult:
@@ -614,6 +687,16 @@ def record_progress(
             raise errors.ValidationError("invalid session_minutes") from exc
         if not math.isfinite(sm) or sm < 0 or sm > MAX_SESSION_MINUTES:
             raise errors.ValidationError("session_minutes must be finite and between 0 and 1440")
+    ds: float | None = None
+    if duration_sec is not None:
+        if isinstance(duration_sec, bool):
+            raise errors.ValidationError("invalid duration_sec")
+        try:
+            ds = float(duration_sec)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise errors.ValidationError("invalid duration_sec") from exc
+        if not math.isfinite(ds) or ds < 0 or ds > MAX_DURATION_SEC:
+            raise errors.ValidationError("duration_sec must be finite and between 0 and 86400")
     parsed_ts = _parse_client_ts(client_ts)
     with _use_conn(con) as active_con:
         if not book_visible(active_con, user_id, book_id):
@@ -633,18 +716,31 @@ def record_progress(
             and parsed_ts[0] < _parse_ts(prev["updated_at"])
         )
 
-        # Always preserve explicitly reported offline session minutes, even if
-        # progress position is older than server state or pct did not advance.
+        # Always preserve explicitly reported active duration / offline session minutes,
+        # even if progress position is older than server state or pct did not advance.
+        # Fall back to %-delta estimation only when no duration was reported.
         session_logged = False
-        if sm is not None and sm > 0:
-            active_con.execute(
-                """INSERT INTO reading_sessions(user_id, book_id, pct_from, pct_to, minutes)
-                   VALUES(?,?,?,?,?)""",
-                (user_id, book_id, prev["pct"] if prev else clamped_pct, clamped_pct, round(sm, 2)),
-            )
-            session_logged = True
+        explicit_mins: float | None = None
+        if sm is not None:
+            explicit_mins = sm
+        elif ds is not None:
+            explicit_mins = min(IDLE_SESSION_CAP_MINUTES, ds / 60.0)
+        if explicit_mins is not None:
+            if explicit_mins > 0:
+                active_con.execute(
+                    """INSERT INTO reading_sessions(user_id, book_id, pct_from, pct_to, minutes)
+                       VALUES(?,?,?,?,?)""",
+                    (
+                        user_id,
+                        book_id,
+                        prev["pct"] if prev else clamped_pct,
+                        clamped_pct,
+                        round(explicit_mins, 2),
+                    ),
+                )
+                session_logged = True
         elif not is_stale and prev is not None and clamped_pct > prev["pct"]:
-            mins = _resolve_session_minutes(prev["updated_at"], sm)
+            mins = _resolve_session_minutes(prev["updated_at"], None)
             active_con.execute(
                 """INSERT INTO reading_sessions(user_id, book_id, pct_from, pct_to, minutes)
                    VALUES(?,?,?,?,?)""",
@@ -692,7 +788,7 @@ def record_progress(
         new_status = target_status if target_status is not None else cur_status
         new_started = cur_started
         new_finished = cur_finished
-        today = _utc_today()
+        today = datetime.now(_resolve_tz(active_con, user_id)).strftime("%Y-%m-%d")
         if new_status == "reading" and cur_status != "reading" and not new_started:
             new_started = today
         if new_status == "read" and cur_status != "read" and not new_finished:
@@ -827,7 +923,7 @@ def update_book_meta(
         new_tags = cleaned_tags if "tags" in provided else old_tags
         new_reread = cleaned_reread if "reread_count" in provided else old_reread
 
-        today = _utc_today()
+        today = datetime.now(_resolve_tz(active_con, user_id)).strftime("%Y-%m-%d")
         if (
             "status" in provided
             and new_status == "reading"
@@ -1247,20 +1343,31 @@ def delete_read_log(
             )
 
 
-def _finished_this_year(con: sqlite3.Connection, user_id: int) -> int:
-    """Count reads finished this UTC year across 100% progress, read status + finished_at,
+def _finished_this_year(
+    con: sqlite3.Connection,
+    user_id: int,
+    tz: ZoneInfo | None = None,
+) -> int:
+    """Count reads finished this local year across 100% progress, read status + finished_at,
     and Read Entries (re-reads), deduplicating synced sibling Editions by Work Group."""
-    prog_groups = {
-        r["gkey"]
-        for r in con.execute(
-            """SELECT COALESCE(NULLIF(TRIM(b.work_group_id), ''), 'book:' || b.id) AS gkey
-               FROM reading_progress rp
-               JOIN books b ON b.id=rp.book_id
-               WHERE rp.user_id=? AND rp.pct>=100
-                 AND rp.updated_at >= datetime('now', 'start of year')""",
-            (user_id,),
-        )
-    }
+    eff_tz = tz if tz is not None else _resolve_tz(con, user_id)
+    local_year = datetime.now(eff_tz).year
+    year_start = f"{local_year:04d}-01-01"
+    next_year_start = f"{local_year + 1:04d}-01-01"
+
+    prog_groups = set()
+    for r in con.execute(
+        """SELECT COALESCE(NULLIF(TRIM(b.work_group_id), ''), 'book:' || b.id) AS gkey,
+                  rp.updated_at
+           FROM reading_progress rp
+           JOIN books b ON b.id=rp.book_id
+           WHERE rp.user_id=? AND rp.pct>=100""",
+        (user_id,),
+    ):
+        ld = _local_date(r["updated_at"], eff_tz)
+        if ld is not None and ld.year == local_year:
+            prog_groups.add(r["gkey"])
+
     meta_fin_by_group: dict[str, str] = {}
     for r in con.execute(
         """SELECT COALESCE(NULLIF(TRIM(b.work_group_id), ''), 'book:' || b.id) AS gkey,
@@ -1269,10 +1376,10 @@ def _finished_this_year(con: sqlite3.Connection, user_id: int) -> int:
            JOIN books b ON b.id=m.book_id
            WHERE m.user_id=? AND m.status='read'
              AND m.finished_at IS NOT NULL
-             AND m.finished_at >= strftime('%Y-01-01', 'now')
-             AND m.finished_at < strftime('%Y-01-01', 'now', '+1 year')
+             AND m.finished_at >= ?
+             AND m.finished_at < ?
            GROUP BY gkey""",
-        (user_id,),
+        (user_id, year_start, next_year_start),
     ):
         meta_fin_by_group[r["gkey"]] = r["fin"]
 
@@ -1285,9 +1392,9 @@ def _finished_this_year(con: sqlite3.Connection, user_id: int) -> int:
            JOIN books b ON b.id=rl.book_id
            WHERE rl.user_id=?
              AND rl.finished_at IS NOT NULL
-             AND rl.finished_at >= strftime('%Y-01-01', 'now')
-             AND rl.finished_at < strftime('%Y-01-01', 'now', '+1 year')""",
-        (user_id,),
+             AND rl.finished_at >= ?
+             AND rl.finished_at < ?""",
+        (user_id, year_start, next_year_start),
     ):
         sig = _read_log_sig(r["started_at"], r["finished_at"], r["rating"], r["notes"])
         by_book = per_group_book_counts.setdefault(r["gkey"], {})
@@ -1326,49 +1433,48 @@ def get_reading_stats(
     *,
     con: sqlite3.Connection | None = None,
 ) -> dict[str, Any]:
-    """Return reading statistics summary (minutes, UTC streak, finished_year, 30-day series, top_books)."""
+    """Return reading statistics summary (minutes, local-tz streak, finished_year, 30-day series, top_books)."""
     with _use_conn(con) as active_con:
-        minutes_month = active_con.execute(
-            """SELECT COALESCE(SUM(minutes),0) m FROM reading_sessions
-               WHERE user_id=? AND ts >= datetime('now', 'start of month')""",
+        tz = _resolve_tz(active_con, user_id)
+        today = datetime.now(tz).date()
+        window_start = today - timedelta(days=29)
+        minutes_month = 0.0
+        minutes_total = 0.0
+        days: dict[str, float] = {}
+        all_days: set[str] = set()
+        for r in active_con.execute(
+            "SELECT ts, minutes FROM reading_sessions WHERE user_id=?",
             (user_id,),
-        ).fetchone()["m"]
-        minutes_total = active_con.execute(
-            "SELECT COALESCE(SUM(minutes),0) m FROM reading_sessions WHERE user_id=?",
-            (user_id,),
-        ).fetchone()["m"]
-        days = {
-            r["d"]: r["m"] or 0
-            for r in active_con.execute(
-                """SELECT date(ts) d, SUM(minutes) m FROM reading_sessions
-                   WHERE user_id=? AND date(ts) >= date('now', '-29 days')
-                   GROUP BY date(ts)""",
-                (user_id,),
-            )
-        }
-        all_days = {
-            r["d"]
-            for r in active_con.execute(
-                "SELECT DISTINCT date(ts) d FROM reading_sessions WHERE user_id=?",
-                (user_id,),
-            )
-        }
+        ):
+            mins = float(r["minutes"] or 0)
+            minutes_total += mins
+            ld = _local_date(r["ts"], tz)
+            if ld is None:
+                continue
+            iso = ld.isoformat()
+            all_days.add(iso)
+            if ld.year == today.year and ld.month == today.month:
+                minutes_month += mins
+            if ld >= window_start and ld <= today:
+                days[iso] = days.get(iso, 0.0) + mins
+
         streak = 0
-        today = datetime.now(timezone.utc).date()
         probe = today
         if probe.isoformat() not in all_days:
             probe -= timedelta(days=1)
         while probe.isoformat() in all_days:
             streak += 1
             probe -= timedelta(days=1)
-        finished_year = _finished_this_year(active_con, user_id)
+        finished_year = _finished_this_year(active_con, user_id, tz=tz)
         top_books = [
             dict(r)
             for r in active_con.execute(
-                """SELECT b.id, b.title, ROUND(SUM(s.minutes),0) minutes
-                   FROM reading_sessions s JOIN books b ON b.id=s.book_id
-                   WHERE s.user_id=? GROUP BY s.book_id ORDER BY minutes DESC LIMIT 5""",
-                (user_id,),
+                f"""SELECT b.id, b.title, ROUND(SUM(s.minutes),0) minutes
+                    FROM reading_sessions s JOIN books b ON b.id=s.book_id
+                    WHERE s.user_id=?
+                      AND b.id IN ({_visible_ids_sql('?')})
+                    GROUP BY s.book_id ORDER BY minutes DESC LIMIT 5""",
+                (user_id, user_id, user_id, user_id),
             )
         ]
     day_list = [
@@ -1395,20 +1501,24 @@ def get_reading_goals(
 ) -> dict[str, Any]:
     """Return reading goals and progress percentages powered by the unified finished_year query."""
     with _use_conn(con) as active_con:
+        tz = _resolve_tz(active_con, user_id)
+        today = datetime.now(tz).date()
         g = active_con.execute(
             "SELECT yearly_books, daily_minutes FROM reading_goals WHERE user_id=?",
             (user_id,),
         ).fetchone()
         yearly = g["yearly_books"] if g else 0
         daily = g["daily_minutes"] if g else 0
-        finished_year = _finished_this_year(active_con, user_id)
-        minutes_today = round(
-            active_con.execute(
-                """SELECT COALESCE(SUM(minutes), 0) m FROM reading_sessions
-                   WHERE user_id=? AND date(ts) = date('now')""",
-                (user_id,),
-            ).fetchone()["m"]
-        )
+        finished_year = _finished_this_year(active_con, user_id, tz=tz)
+        total_today = 0.0
+        for r in active_con.execute(
+            """SELECT ts, minutes FROM reading_sessions
+               WHERE user_id=? AND ts >= datetime('now', '-2 days')""",
+            (user_id,),
+        ):
+            if _local_date(r["ts"], tz) == today:
+                total_today += float(r["minutes"] or 0)
+        minutes_today = round(total_today)
     return {
         "yearly_books": yearly,
         "daily_minutes": daily,

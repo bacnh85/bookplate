@@ -82,4 +82,27 @@ assert.deepEqual(parsedPdf, { index: 3, start: 10, end: 20 });
 assert.equal(parsedPdf.page, undefined);
 assert.equal(parsePdfCfi("epubcfi(/6/2)"), null);
 
+// 8. Ticket 07 UI checks: Timezone, Continue Reading, Daily Review polish, Vocab filters/export, Reader exports
+for (const id of [
+  "timezone-form", "account-timezone", "account-tz-detect",
+  "nb-hl-review-state", "nb-vocab-book", "nb-vocab-export-json", "nb-vocab-ext-banner",
+  "nb-rv-undo",
+]) {
+  assert.ok(indexHtml.includes(`id="${id}"`), `Missing id="${id}" in web/index.html`);
+}
+for (const id of ["anno-export-json", "anno-open-notebook"]) {
+  assert.ok(readerHtml.includes(`id="${id}"`), `Missing id="${id}" in web/reader.html`);
+}
+assert.ok(appJs.includes('"/api/me/timezone"'), "app.js must call /api/me/timezone");
+assert.ok(appJs.includes('b.status !== "dnf" && b.status !== "read"'), "Home Continue Reading must exclude dnf/read");
+assert.ok(appJs.includes('b.status === "reading"'), "Home Continue Reading must include status=reading at 0%");
+assert.ok(readerJs.includes("/api/annotations/export.json"), "reader.js must wire JSON export");
+assert.ok(readerJs.includes("#anno-open-notebook"), "reader.js must wire Open in Notebook");
+assert.ok(nbJs.includes("/api/review/undo"), "notebook.js must wire Daily Review undo");
+assert.ok(nbJs.includes('e.code === "Space"'), "notebook.js must support Space shortcut in Daily Review");
+assert.ok(nbJs.includes("requeued"), "notebook.js must re-queue 'again' vocab cards intraday");
+assert.ok(nbJs.includes("Unarchive"), "notebook.js must render Unarchive button on archived highlights");
+assert.ok(nbJs.includes("next_intervals"), "notebook.js must display SM-2 next interval previews");
+assert.ok(nbJs.includes('vocabExportUrl("json")'), "notebook.js must support vocab JSON export");
+
 console.log("test_notebook_ui.mjs: PASS");

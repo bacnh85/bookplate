@@ -332,6 +332,11 @@ addEventListener("load", () => setTimeout(() => {
                   <option value="underline">Underlines</option>
                   <option value="bookmark">Bookmarks</option>
                 </select>
+                <select id="nb-hl-review-state" aria-label="Filter by review state">
+                  <option value="">All states</option>
+                  <option value="active">Active</option>
+                  <option value="archived">Archived</option>
+                </select>
                 <label class="nb-fav-filter" id="nb-hl-fav-wrap"><input type="checkbox" id="nb-hl-fav"> Favorites</label>
               </span>
               <span class="result-sub" id="nb-hl-count"></span>
@@ -351,6 +356,9 @@ addEventListener("load", () => setTimeout(() => {
           <section id="nb-pane-vocab" hidden>
             <div class="nb-toolbar">
               <input type="search" id="nb-vocab-search" placeholder="Search vocabulary, definitions, translations…" aria-label="Search vocabulary">
+              <select id="nb-vocab-book" aria-label="Filter vocabulary by book">
+                <option value="">All books</option>
+              </select>
               <select id="nb-vocab-state" aria-label="Filter by mastery state">
                 <option value="">All states</option>
                 <option value="new">New</option>
@@ -364,7 +372,9 @@ addEventListener("load", () => setTimeout(() => {
             <div class="nb-export-row">
               <button class="btn-ghost" id="nb-vocab-export-anki" type="button">Export Anki (.tsv)</button>
               <button class="btn-ghost" id="nb-vocab-export-csv" type="button">Export CSV</button>
+              <button class="btn-ghost" id="nb-vocab-export-json" type="button">Export JSON</button>
             </div>
+            <div id="nb-vocab-ext-banner" class="nb-ext-banner" hidden></div>
             <div id="nb-vocab-list" class="nb-list"></div>
             <div id="nb-vocab-empty" class="empty" hidden>No saved vocabulary yet.<small>Tap “+ Save to Vocab” inside Define or Translate in the reader, or add a word above.</small></div>
             <div id="nb-vocab-pager" class="nb-pager"></div>
@@ -378,6 +388,7 @@ addEventListener("load", () => setTimeout(() => {
                 <button type="button" class="chip" data-rv-filter="highlights">Highlights</button>
               </div>
               <span class="result-sub" id="nb-review-stats"></span>
+              <button type="button" class="btn-ghost" id="nb-rv-undo" hidden>Undo last</button>
               <button type="button" class="btn-ghost" id="nb-rs-toggle">Review settings</button>
             </div>
             <div id="nb-rs-panel" class="nb-rs-panel" hidden>
@@ -448,6 +459,14 @@ addEventListener("load", () => setTimeout(() => {
             <form id="email-form" class="admin-row">
               <input type="email" id="account-email" placeholder="you@example.com (optional)" autocomplete="email">
               <button class="btn-primary" type="submit">Save email</button>
+            </form>
+            <h3>Timezone</h3>
+            <p class="result-sub">Used for reading streaks, daily/monthly/yearly stats, and Reading Goals.</p>
+            <form id="timezone-form" class="admin-row">
+              <input type="text" id="account-timezone" list="account-timezone-list" placeholder="UTC (e.g. America/New_York)" maxlength="64" required>
+              <datalist id="account-timezone-list"></datalist>
+              <button class="btn-ghost" id="account-tz-detect" type="button">Use browser</button>
+              <button class="btn-primary" type="submit">Save timezone</button>
             </form>
             <h3>Password</h3>
             <p class="result-sub">Changing your password signs out all other sessions while keeping this browser active.</p>

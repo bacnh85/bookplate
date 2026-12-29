@@ -469,6 +469,7 @@ def me(user=UserDep):
         )
     return {"id": user["id"], "username": user["username"],
             "email": user["email"] if "email" in user.keys() else "",
+            "timezone": (user["timezone"] if "timezone" in user.keys() and user["timezone"] else "UTC"),
             "role": user["role"], "status": user["status"],
             "has_password": has_password(user),
             "oidc_linked": oidc_linked,
@@ -499,6 +500,16 @@ def update_my_email(req: EmailReq, user=UserDep):
         con.execute("UPDATE users SET email=? WHERE id=?", (email, user["id"]))
     services.log_audit(user, "user.email.update", f"user:{user['id']}", "set" if email else "cleared")
     return {"ok": True, "email": email}
+
+
+class TimezoneReq(BaseModel):
+    timezone: str = Field(min_length=1, max_length=64)
+
+
+@app.put("/api/me/timezone")
+def update_my_timezone(req: TimezoneReq, user=UserDep):
+    tz = reading_activity.set_user_timezone(user["id"], req.timezone)
+    return {"ok": True, "timezone": tz}
 
 
 # ---------- kindle devices (per-user) ----------
@@ -557,6 +568,7 @@ class ProgressReq(BaseModel):
     cfi: str = Field(default="", max_length=512)  # real CFIs are <200 chars
     pct: int
     session_minutes: float | None = Field(default=None, ge=0, le=1440)
+    duration_sec: float | None = Field(default=None, ge=0, le=86400)
     client_ts: str | None = Field(default=None, max_length=64)
 
 
@@ -576,6 +588,7 @@ def put_progress(
         cfi=req.cfi,
         locator_mode="replace",
         session_minutes=req.session_minutes,
+        duration_sec=req.duration_sec,
         client_ts=req.client_ts,
     )
     journal_router.schedule_scrobble(background_tasks, result.scrobble)
@@ -671,9 +684,9 @@ def export_annotations(book_id: int | None = None, format: str = "markdown", use
 
 @app.get("/api/annotations/export.json")
 def export_annotations_json(book_id: int | None = None, user=UserDep):
-    """Annotations as a Readwise-compatible JSON array."""
+    """Annotations as a Readwise-compatible JSON object ({\"highlights\": [...]})."""
     res = notebook.export_annotations(user["id"], book_id=book_id, format="json")
-    return res.items
+    return {"highlights": res.items}
 
 
 class BookMetaReq(BaseModel):

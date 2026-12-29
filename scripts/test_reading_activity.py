@@ -258,6 +258,42 @@ class ReadingActivityTests(unittest.TestCase):
         with self.assertRaises(errors.ValidationError):
             ra.record_progress(self.u1, self.b1, 30, session_minutes=1441)
 
+    def test_duration_sec_explicit_heartbeat_and_idle_cap(self):
+        from app import errors
+
+        # First progress with explicit duration_sec logs a session (even with no prior progress)
+        r1 = ra.record_progress(self.u1, self.b1, 0, cfi="c0", duration_sec=90)
+        self.assertTrue(r1.session_logged)
+        self.assertEqual(r1.pct, 0)
+
+        # Unchanged integer pct with explicit duration_sec still logs active heartbeat
+        r2 = ra.record_progress(self.u1, self.b1, 0, cfi="c0", duration_sec=120)
+        self.assertTrue(r2.session_logged)
+
+        # Oversized duration_sec is idle-capped at IDLE_SESSION_CAP_MINUTES (30 min)
+        r3 = ra.record_progress(self.u1, self.b1, 5, cfi="c5", duration_sec=7200)
+        self.assertTrue(r3.session_logged)
+
+        # Explicit duration_sec=0 does NOT log a 0-min row and does NOT fall back to %-delta
+        r4 = ra.record_progress(self.u1, self.b1, 20, cfi="c20", duration_sec=0)
+        self.assertFalse(r4.session_logged)
+
+        with db.conn() as con:
+            rows = con.execute(
+                "SELECT pct_from, pct_to, minutes FROM reading_sessions WHERE user_id=? AND book_id=? ORDER BY id",
+                (self.u1, self.b1),
+            ).fetchall()
+        self.assertEqual([(r["pct_from"], r["pct_to"], r["minutes"]) for r in rows], [
+            (0, 0, 1.5),
+            (0, 0, 2.0),
+            (0, 5, 30.0),
+        ])
+
+        # Bounds enforced on duration_sec
+        for bad in (-1, 86401, float("nan"), float("inf"), True, False):
+            with self.assertRaises(errors.ValidationError):
+                ra.record_progress(self.u1, self.b1, 10, duration_sec=bad)
+
     def test_record_progress_validates_numeric_inputs_and_none_pct(self):
         from app import errors
         for bad in (float("inf"), float("-inf"), float("nan"), True, False):
