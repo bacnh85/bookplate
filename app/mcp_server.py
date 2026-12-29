@@ -348,10 +348,15 @@ async def upload_book(
     # Pre-check dedup collisions so post-ingest steps cannot fail partway
     sha_hex = hashlib.sha256(raw).hexdigest()
     with db.conn() as con:
-        existing = con.execute("SELECT id, added_by FROM books WHERE sha256=?", (sha_hex,)).fetchone()
+        existing = con.execute("SELECT id FROM books WHERE sha256=?", (sha_hex,)).fetchone()
         if existing:
-            if patch_kwargs and existing["added_by"] != user["id"] and user["role"] != "admin":
-                raise PermissionError("only the uploader (or an admin) can modify existing book metadata")
+            if patch_kwargs and user["role"] != "admin":
+                is_owner = con.execute(
+                    "SELECT 1 FROM user_books WHERE user_id=? AND book_id=? AND deleted_at IS NULL",
+                    (user["id"], existing["id"]),
+                ).fetchone()
+                if not is_owner:
+                    raise PermissionError("only a shelf owner (or an admin) can modify existing book metadata")
             if col_row and col_row["user_id"] != user["id"] and not services.book_visible(con, col_row["user_id"], existing["id"]):
                 raise PermissionError("only books accessible to the collection owner can be added")
         elif col_row and col_row["user_id"] != user["id"]:

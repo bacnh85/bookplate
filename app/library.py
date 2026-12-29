@@ -41,6 +41,7 @@ def list_books(
             params["q"] = terms
     select_cols = f"""SELECT b.*, EXISTS(SELECT 1 FROM user_books ub
                          WHERE ub.user_id=:uid AND ub.book_id=b.id AND ub.deleted_at IS NULL) AS own,
+                     EXISTS(SELECT 1 FROM shares s WHERE s.book_id=b.id AND s.to_user=:uid) AS direct_shared,
                      {services.shared_by_sql(':uid')} AS shared_by,
                      rp.pct AS progress_pct, rp.updated_at AS progress_at,
                      m.status AS status, m.rating AS rating,
@@ -95,6 +96,7 @@ def get_book(user_id: int, book_id: int) -> dict:
         row = con.execute(
             """SELECT b.*, EXISTS(SELECT 1 FROM user_books ub
                           WHERE ub.user_id=? AND ub.book_id=b.id AND ub.deleted_at IS NULL) AS own,
+                      EXISTS(SELECT 1 FROM shares s WHERE s.book_id=b.id AND s.to_user=?) AS direct_shared,
                       rp.cfi AS progress_cfi, rp.pct AS progress_pct,
                       rp.updated_at AS progress_at, m.status AS status, m.rating AS rating,
                       m.started_at AS started_at, m.finished_at AS finished_at,
@@ -105,7 +107,7 @@ def get_book(user_id: int, book_id: int) -> dict:
                LEFT JOIN user_book_meta m
                    ON m.book_id=b.id AND m.user_id=?
                WHERE b.id=?""",
-            (user_id, user_id, user_id, book_id),
+            (user_id, user_id, user_id, user_id, book_id),
         ).fetchone()
         if not row:
             raise NotFoundError("not found")
@@ -180,6 +182,16 @@ def restore_from_trash(user_id: int, book_id: int) -> dict:
     return {"ok": True}
 
 
+def restore_all_from_trash(user_id: int) -> dict:
+    """Restore all soft-deleted books currently in `user_id`'s Trash back to their shelf."""
+    with db.conn() as con:
+        cur = con.execute(
+            "UPDATE user_books SET deleted_at=NULL WHERE user_id=? AND deleted_at IS NOT NULL",
+            (user_id,),
+        )
+    return {"ok": True, "restored": cur.rowcount}
+
+
 def purge_from_trash(user_id: int, book_id: int) -> dict:
     """Permanently purge a single trashed book for `user_id`."""
     unlink_targets: list[Path] = []
@@ -236,8 +248,13 @@ def group_books(user: dict, book_id: int, other_book_id: int) -> dict:
             if g1 != g2:
                 is_admin = 1 if user["role"] == "admin" else 0
                 con.execute(
-                    "UPDATE books SET work_group_id=? WHERE work_group_id=? AND (added_by=? OR ?=1)",
-                    (gid, g2, user["id"], is_admin),
+                    """UPDATE books SET work_group_id=?
+                       WHERE work_group_id=?
+                         AND (?=1 OR EXISTS(
+                           SELECT 1 FROM user_books ub
+                           WHERE ub.book_id=books.id AND ub.user_id=? AND ub.deleted_at IS NULL
+                         ))""",
+                    (gid, g2, is_admin, user["id"]),
                 )
         elif g1:
             gid = g1
@@ -267,9 +284,17 @@ def ungroup_book(user: dict, book_id: int) -> dict:
         gid = (b["work_group_id"] or "").strip()
         con.execute("UPDATE books SET work_group_id=NULL WHERE id=?", (book_id,))
         if gid:
-            rem = con.execute("SELECT id, added_by FROM books WHERE work_group_id=?", (gid,)).fetchall()
-            if len(rem) == 1 and (rem[0]["added_by"] == user["id"] or user["role"] == "admin"):
-                con.execute("UPDATE books SET work_group_id=NULL WHERE id=?", (rem[0]["id"],))
+            rem = con.execute("SELECT id FROM books WHERE work_group_id=?", (gid,)).fetchall()
+            if len(rem) == 1:
+                rem_id = rem[0]["id"]
+                is_owner = user["role"] == "admin" or bool(
+                    con.execute(
+                        "SELECT 1 FROM user_books WHERE user_id=? AND book_id=? AND deleted_at IS NULL",
+                        (user["id"], rem_id),
+                    ).fetchone()
+                )
+                if is_owner:
+                    con.execute("UPDATE books SET work_group_id=NULL WHERE id=?", (rem_id,))
     return {"ok": True}
 
 

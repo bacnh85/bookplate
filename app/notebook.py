@@ -98,7 +98,12 @@ def _format_anno_row(row: dict, user_id: int) -> dict:
 
 def _format_vocab_row(row: dict) -> dict:
     d = dict(row)
-    d["is_external"] = d.get("book_id") is None
+    book_vis = d.pop("book_visible", None)
+    if d.get("book_id") is not None and book_vis == 0:
+        d["is_external"] = True
+        d["book_id"] = None
+    else:
+        d["is_external"] = d.get("book_id") is None
     d["display_title"] = (d.get("book_title") or d.get("source_title") or "").strip()
     d["display_authors"] = (d.get("book_authors") or d.get("source_authors") or "").strip()
     d["tags_list"] = _tags_list(d.get("tags"))
@@ -272,12 +277,13 @@ def _fetch_vocab(
                     "OR v.context_sentence LIKE ? OR v.notes LIKE ? OR b.title LIKE ?)"
                 )
                 params.extend([like, like, like, like, like, like])
-        sql = f"""SELECT v.*, b.title AS book_title, b.authors AS book_authors
+        sql = f"""SELECT v.*, b.title AS book_title, b.authors AS book_authors,
+                         CASE WHEN b.id IS NOT NULL THEN 1 ELSE 0 END AS book_visible
                   FROM vocab_items v
-                  LEFT JOIN books b ON b.id=v.book_id
+                  LEFT JOIN books b ON b.id=v.book_id AND b.id IN ({services.visible_book_ids_sql('?')})
                   WHERE {' AND '.join(q_wheres)}
                   ORDER BY v.updated_at DESC, v.id DESC"""
-        return [dict(r) for r in con.execute(sql, params).fetchall()]
+        return [dict(r) for r in con.execute(sql, [user_id, user_id, user_id, *params]).fetchall()]
 
     if fts:
         try:

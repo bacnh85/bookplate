@@ -461,7 +461,7 @@ $("#bulk-col").onclick = () => { if (selectedIds.size) openBulkCollectionDialog(
 $("#bulk-del").onclick = async () => {
   if (!selectedIds.size) return;
   const n = selectedIds.size;
-  if (!(await confirmDialog("Remove selected books", `Remove ${n} selected book${n === 1 ? "" : "s"} from your shelf?`))) return;
+  if (!(await confirmDialog("Move to Trash", `Move ${n} selected book${n === 1 ? "" : "s"} to Trash?`, "Move to Trash"))) return;
   try {
     const out = await api("/api/books/bulk", {
       method: "POST",
@@ -470,7 +470,8 @@ $("#bulk-del").onclick = async () => {
     for (const bid of selectedIds) clearOfflineBook(bid);
     selectedIds.clear();
     selectMode = false;
-    toast(`Removed ${out.affected} book${out.affected === 1 ? "" : "s"}`, "ok");
+    toast(`Moved ${out.affected} book${out.affected === 1 ? "" : "s"} to Trash`, "ok");
+    refreshTrashBadge();
     rerenderView();
     updateBulkBar();
   } catch (err) { toast(err.message, "error"); }
@@ -818,12 +819,16 @@ function bookMenuItems(b) {
       await api(`/api/books/${b.id}?trash=1`, { method: "DELETE" });
       await clearOfflineBook(b.id);
       toast(`Moved "${b.title}" to Trash`);
+      refreshTrashBadge();
       rerenderView();
     } },
-    { label: "Remove from shelf", danger: true, fn: async () => {
-      if (!(await confirmDialog("Remove from shelf", `Remove "${b.title}" permanently from your shelf?`))) return;
+  );
+  else if (b.direct_shared) items.push("sep",
+    { label: "Remove shared book", danger: true, fn: async () => {
+      if (!(await confirmDialog("Remove shared book", `Remove "${b.title}" from your shelf?`))) return;
       await api(`/api/books/${b.id}`, { method: "DELETE" });
       await clearOfflineBook(b.id);
+      toast(`Removed "${b.title}" from your shelf`);
       rerenderView();
     } },
   );
@@ -922,7 +927,8 @@ async function uploadFiles(files) {
         if (p >= 100) card.indeterminate("Processing…");  // server-side metadata enrichment
         else card.percent(p);
       } });
-      if (res.duplicate) card.done("Already on shelf ✓");
+      if (res.restored) { card.done("Restored from Trash"); refreshTrashBadge(); }
+      else if (res.duplicate) card.done("Already on shelf ✓");
       else if (res.similar.length) card.done(`Added — note: "${res.similar[0].title}" may be the same book`);
       else card.done("Added ✓");
     } catch (err) { card.fail(err.message); }
@@ -1541,6 +1547,8 @@ async function loadCollection() {
     $("#collection-share").hidden = !isOwn;
     $("#collection-rename").hidden = !isOwn;
     $("#collection-delete").hidden = !isOwn;
+    const leaveBtn = $("#collection-leave");
+    if (leaveBtn) leaveBtn.hidden = isOwn;
     const books = c.books.slice();
     sortBooks(books);
     $("#library-title").textContent = c.name;
@@ -1615,6 +1623,18 @@ $("#collection-delete").onclick = async () => {
     show("library");
   } catch (e) { toast(e.message, "error"); }
 };
+
+$("#collection-leave")?.addEventListener("click", async () => {
+  const c = collections.find((x) => x.id === currentCollectionId);
+  if (!c) return;
+  if (!(await confirmDialog("Leave shared collection", `Hide "${c.name}" from your sidebar?`, "Leave"))) return;
+  try {
+    await api(`/api/collections/${c.id}/shares/me`, { method: "DELETE" });
+    toast(`Left "${c.name}"`, "ok");
+    loadCollections();
+    show("library");
+  } catch (e) { toast(e.message, "error"); }
+});
 
 let colShareId = null;
 let colShareName = "";
@@ -2304,7 +2324,7 @@ function renderSdFormats(b) {
     readBtn.onclick = () => openReader(f.id);
     box.append(readBtn);
   }
-  const canEdit = b.added_by === me_id || me_role === "admin";
+  const canEdit = !!b.own || me_role === "admin";
   const groupBtn = $("#sd-group-btn");
   if (groupBtn) groupBtn.hidden = !canEdit;
   const ungroupBtn = $("#sd-ungroup-btn");
@@ -2384,7 +2404,7 @@ function populateSd(b) {
   const rc = b.reread_count || 0;
   $("#sd-reread-count").textContent = rc ? `Re-reads: ${rc}` : "Reading log";
   $("#sd-reread-form").hidden = true;
-  const canEdit = b.added_by === me_id || me_role === "admin";
+  const canEdit = !!b.own || me_role === "admin";
   $("#sd-edit-sec").hidden = !canEdit;
   if (canEdit) {
     $("#sd-in-title").value = b.title || "";
@@ -2490,7 +2510,7 @@ $("#sd-group-btn").onclick = async () => {
     linked.add(sdBook.id);
     const sel = $("#sd-group-select");
     sel.innerHTML = "";
-    const choices = all.filter((x) => !linked.has(x.id) && (x.added_by === me_id || me_role === "admin"));
+    const choices = all.filter((x) => !linked.has(x.id) && (!!x.own || me_role === "admin"));
     if (!choices.length) { toast("No other books available to link"); return; }
     for (const c of choices) {
       const opt = document.createElement("option");
@@ -2819,6 +2839,11 @@ $("#sd-replace-file")?.addEventListener("change", async (e) => {
   const wrap = $("#sd-replace-wrap");
   const labelNode = wrap?.firstChild;
   const origLabel = "Replace file";
+  if (!(await confirmDialog(
+    "Replace book file",
+    `Replace "${sdBook.title || "this book"}" with "${f.name}"? Reading progress, sessions, journal, annotations, vocabulary, collections, shares, public links, and locked/curated metadata & cover will carry over. The previous copy moves to Trash.`,
+    "Replace file",
+  ))) return;
   sdReplacing = true;
   input.disabled = true;
   wrap?.setAttribute("aria-busy", "true");
@@ -2833,12 +2858,27 @@ $("#sd-replace-file")?.addEventListener("change", async (e) => {
         if (labelNode && total > 0) labelNode.nodeValue = `Replacing ${Math.round((done / total) * 100)}% `;
       },
     });
-    toast(
-      out.replaced_book_id
-        ? "Book file replaced (previous copy moved to Trash)"
-        : "Identical file already on shelf",
-      "ok",
-    );
+    if (out.replaced_book_id) {
+      const m = out.migrated || {};
+      const parts = [
+        m.progress ? "progress" : "",
+        m.sessions ? `${m.sessions} session${m.sessions === 1 ? "" : "s"}` : "",
+        m.annotations ? `${m.annotations} note${m.annotations === 1 ? "" : "s"}` : "",
+        m.collections ? `${m.collections} collection${m.collections === 1 ? "" : "s"}` : "",
+        m.shares ? `${m.shares} share${m.shares === 1 ? "" : "s"}` : "",
+        m.public_links ? `${m.public_links} link${m.public_links === 1 ? "" : "s"}` : "",
+        m.cover ? "cover" : "",
+      ].filter(Boolean);
+      toast(
+        parts.length
+          ? `Book file replaced (carried over: ${parts.join(", ")}; old copy in Trash)`
+          : "Book file replaced (previous copy moved to Trash)",
+        "ok",
+      );
+      refreshTrashBadge();
+    } else {
+      toast("Identical file already on shelf", "ok");
+    }
     if ($("#shelf-detail-dialog").open && sdBook?.id === targetBookId) {
       await openShelfDetail(out.book);
     }
@@ -4095,6 +4135,7 @@ async function boot() {
     refreshOfflineIds();
     loadCollections();
     loadSmartShelves();
+    refreshTrashBadge();
     if (sso === "linked" || ssoTab === "sso") {
       show("admin", null, false, true);
       setAdminTab("sso", true);
@@ -5253,14 +5294,37 @@ $("#goals-form")?.addEventListener("submit", async (e) => {
   }
 });
 
-async function refreshTrashList() {
-  const box = $("#trash-list"), empty = $("#trash-empty-state"), emptyBtn = $("#trash-empty-btn");
+let trashCacheRows = [];
+
+function updateTrashBadge(count) {
+  const badge = $("#trash-count-badge");
+  if (!badge) return;
+  badge.hidden = !count;
+  if (count > 0) badge.textContent = String(count);
+}
+
+async function refreshTrashBadge() {
+  try {
+    const rows = await api("/api/trash");
+    updateTrashBadge(Array.isArray(rows) ? rows.length : 0);
+  } catch {}
+}
+
+function renderTrashRows() {
+  const box = $("#trash-list"), empty = $("#trash-empty-state");
+  const emptyBtn = $("#trash-empty-btn"), restoreAllBtn = $("#trash-restore-all-btn");
   if (!box) return;
   box.textContent = "";
-  let rows = [];
-  try { rows = await api("/api/trash"); } catch (e) { box.textContent = e.message; return; }
+  const q = ($("#trash-search")?.value || "").trim().toLowerCase();
+  const rows = q
+    ? trashCacheRows.filter((b) =>
+      `${b.title || ""} ${b.authors || ""} ${b.ext || ""}`.toLowerCase().includes(q))
+    : trashCacheRows;
+  updateTrashBadge(trashCacheRows.length);
   empty.hidden = rows.length > 0;
-  emptyBtn.hidden = rows.length === 0;
+  empty.textContent = trashCacheRows.length > 0 ? "No trashed books match your search." : "Trash is empty.";
+  emptyBtn.hidden = trashCacheRows.length === 0;
+  if (restoreAllBtn) restoreAllBtn.hidden = trashCacheRows.length === 0;
   for (const b of rows) {
     const row = document.createElement("div");
     row.className = "admin-row";
@@ -5288,7 +5352,7 @@ async function refreshTrashList() {
     const purgeBtn = document.createElement("button");
     purgeBtn.type = "button"; purgeBtn.className = "btn-danger"; purgeBtn.textContent = "Delete forever";
     purgeBtn.onclick = async () => {
-      if (!(await confirmDialog("Delete permanently", `Permanently delete "${b.title}"?`))) return;
+      if (!(await confirmDialog("Delete permanently", `Permanently delete "${b.title}"? Highlights will be kept as External Clippings.`, "Delete forever"))) return;
       try {
         await api(`/api/trash/${b.id}`, { method: "DELETE" });
         await refreshTrashList();
@@ -5301,14 +5365,38 @@ async function refreshTrashList() {
   }
 }
 
+async function refreshTrashList() {
+  const box = $("#trash-list");
+  if (!box) return;
+  try {
+    const rows = await api("/api/trash");
+    trashCacheRows = Array.isArray(rows) ? rows : [];
+  } catch (e) {
+    box.textContent = e.message;
+    return;
+  }
+  renderTrashRows();
+}
+
 $("#nav-trash")?.addEventListener("click", async () => {
   setDrawer(false);
+  if ($("#trash-search")) $("#trash-search").value = "";
   $("#trash-dialog").showModal();
   await refreshTrashList();
 });
+$("#trash-search")?.addEventListener("input", () => renderTrashRows());
 $("#trash-close")?.addEventListener("click", () => $("#trash-dialog").close());
+$("#trash-restore-all-btn")?.addEventListener("click", async () => {
+  if (!trashCacheRows.length) return;
+  try {
+    const out = await api("/api/trash/restore-all", { method: "POST" });
+    toast(`Restored ${out.restored} book${out.restored === 1 ? "" : "s"}`, "ok");
+    await refreshTrashList();
+    rerenderView();
+  } catch (e) { toast(e.message, "error"); }
+});
 $("#trash-empty-btn")?.addEventListener("click", async () => {
-  if (!(await confirmDialog("Empty trash", "Permanently remove all trashed books?", "Empty trash"))) return;
+  if (!(await confirmDialog("Empty trash", "Permanently remove all trashed books? Highlights will be kept as External Clippings.", "Empty trash"))) return;
   try {
     const out = await api("/api/trash/empty", { method: "POST" });
     toast(`Removed ${out.purged} book${out.purged === 1 ? "" : "s"}`, "ok");

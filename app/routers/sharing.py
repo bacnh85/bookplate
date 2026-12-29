@@ -262,6 +262,11 @@ def share_collection(collection_id: int, req: CollectionShareReq, user=UserDep):
     return sharing.share_collection(user["id"], collection_id, req.username, can_edit=req.can_edit)
 
 
+@router.delete("/api/collections/{collection_id}/shares/me")
+def leave_collection_share(collection_id: int, user=UserDep):
+    return sharing.leave_collection_share(user["id"], collection_id)
+
+
 @router.delete("/api/collections/{collection_id}/shares/{target_user_id}")
 def revoke_collection_share(collection_id: int, target_user_id: int, user=UserDep):
     return sharing.revoke_collection_share(user["id"], collection_id, target_user_id)

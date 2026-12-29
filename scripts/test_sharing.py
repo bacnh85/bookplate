@@ -397,6 +397,20 @@ class SharingTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(con.execute("SELECT 1 FROM books WHERE id=?", (b2,)).fetchone())
             self.assertFalse(book_path(sha2, "epub", mkdir=False).exists())
 
+    async def test_recipient_can_leave_shared_collection(self):
+        async with self._client() as cx:
+            c = (await cx.post("/api/collections", headers=self.alice_hdrs, json={"name": "Leave Me"})).json()
+            r = await cx.post(
+                f"/api/collections/{c['id']}/shares",
+                headers=self.alice_hdrs,
+                json={"username": "bob", "can_edit": False},
+            )
+            self.assertEqual(r.status_code, 200)
+            leave = await cx.delete(f"/api/collections/{c['id']}/shares/me", headers=self.bob_hdrs)
+            self.assertEqual(leave.status_code, 200)
+            self.assertEqual(leave.json(), {"ok": True})
+            self.assertEqual((await cx.get(f"/api/collections/{c['id']}", headers=self.bob_hdrs)).status_code, 404)
+
     async def test_book_club_annotations(self):
         bid = _mk_book("Club Read", self.alice_id, "9" * 64)
         async with self._client() as cx:

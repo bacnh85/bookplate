@@ -157,6 +157,7 @@ def get_collection(user_id: int, collection_id: int) -> dict:
             for r in con.execute(
                 f"""SELECT b.*, EXISTS(SELECT 1 FROM user_books ub
                         WHERE ub.user_id=:uid AND ub.book_id=b.id AND ub.deleted_at IS NULL) AS own,
+                    EXISTS(SELECT 1 FROM shares s WHERE s.book_id=b.id AND s.to_user=:uid) AS direct_shared,
                     {services.shared_by_sql(':uid')} AS shared_by,
                     rp.pct AS progress_pct, m.status AS status, m.rating AS rating
                     FROM books b JOIN collection_books cb ON cb.book_id=b.id

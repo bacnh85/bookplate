@@ -176,11 +176,13 @@ def delete_wishlist_item(item_id: int, user=UserDep):
 def _load_visible_shelf_index(con: sqlite3.Connection, user_id: int) -> shelf_matcher.ShelfIndex:
     rows = con.execute(
         f"""SELECT b.id, b.title, b.norm_title, b.authors, b.isbn, b.series, b.series_index,
-                  b.description, b.locked_fields, b.added_by
+                  b.description, b.locked_fields, b.added_by,
+                  EXISTS(SELECT 1 FROM user_books ub
+                         WHERE ub.user_id=? AND ub.book_id=b.id AND ub.deleted_at IS NULL) AS own
            FROM books b
            WHERE b.id IN ({services.visible_book_ids_sql('?')})
            ORDER BY b.id ASC""",
-        (user_id, user_id, user_id),
+        (user_id, user_id, user_id, user_id),
     ).fetchall()
     return shelf_matcher.build_shelf_index(dict(r) for r in rows)
 
@@ -621,7 +623,7 @@ async def import_calibre_db(
                     con=con,
                 )
                 book_changed = False
-                can_edit = book["added_by"] == user["id"] or user["role"] == "admin"
+                can_edit = bool(book.get("own")) or user["role"] == "admin"
                 if can_edit:
                     locked = set(services.parse_locked_fields(book.get("locked_fields")))
                     updates: dict[str, Any] = {}

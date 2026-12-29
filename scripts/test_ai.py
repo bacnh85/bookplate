@@ -402,7 +402,7 @@ class MetadataEndpointTests(unittest.TestCase):
 
     def test_shared_nonowner_gets_403(self):
         from app.errors import ForbiddenError
-        own_book(self.mate, self.bid)
+        # Direct-share recipient (NOT a Shelf Owner) still gets 403
         with db.conn() as con:
             con.execute("INSERT OR IGNORE INTO shares(book_id, from_user, to_user) VALUES(?,?,?)",
                         (self.bid, self.uid, self.mate))
@@ -411,6 +411,9 @@ class MetadataEndpointTests(unittest.TestCase):
         with self.assertRaises(ForbiddenError):
             asyncio.run(main.remetadata_book(
                 self.bid, main.RemetaReq(query="Q"), user={"id": self.mate, "role": "user"}))
+        # Once mate holds an active user_books row (Shelf Owner per ADR 0001), edits succeed
+        own_book(self.mate, self.bid)
+        self.assertEqual(self._patch({"title": "Co-owner Edit"}, user=self.mate)["title"], "Co-owner Edit")
 
     def test_invisible_book_404(self):
         from app.errors import NotFoundError

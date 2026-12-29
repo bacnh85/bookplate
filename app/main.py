@@ -730,9 +730,9 @@ async def _stage_upload(file: UploadFile, ext: str):
 async def upload(file: UploadFile = File(...), user=UserDep):
     ext = ingestion.validate_extension(file.filename or "")
     async with _stage_upload(file, ext) as tmp:
-        book, dup = await ingestion.ingest_path(tmp, file.filename or "", "upload", user["id"])
+        book, dup, restored = await ingestion.ingest_path_with_status(tmp, file.filename or "", "upload", user["id"])
         similar = [] if dup else ingestion.find_similar_books(user["id"], book["id"], book["title"])
-        return {"book": book, "duplicate": dup, "similar": similar}
+        return {"book": book, "duplicate": dup, "restored": restored, "similar": similar}
 
 
 @app.post("/api/books/{book_id}/replace")
@@ -933,7 +933,7 @@ def bulk_books(
             elif req.action == "delete":
                 try:
                     unlink_targets.extend(
-                        services.soft_or_hard_remove_book(con, bid, user["id"], trash=False)
+                        services.soft_or_hard_remove_book(con, bid, user["id"], trash=True)
                     )
                 except errors.NotFoundError:
                     continue

@@ -213,20 +213,32 @@ class Phase3Tests(unittest.TestCase):
         out_col = main.bulk_books(main.BulkBooksReq(book_ids=bids[:3], action="collection_add", collection_id=cid), user=self.u1)
         self.assertEqual(out_col["affected"], 3)
 
-        # Bulk delete prunes collections, skips invisible, and unlinks sole-owner files after commit
+        # Bulk delete soft-deletes to Trash, preserves collection_books, skips invisible, keeps files on disk
         out_del = main.bulk_books(main.BulkBooksReq(book_ids=[*bids[:2], other_bid], action="delete"), user=self.u1)
         self.assertEqual(out_del, {"ok": True, "affected": 2})
-        self.assertFalse(storage.book_path("0" * 64, "epub", mkdir=False).exists())
-        self.assertFalse(storage.book_path("1" * 64, "epub", mkdir=False).exists())
+        self.assertTrue(storage.book_path("0" * 64, "epub", mkdir=False).exists())
+        self.assertTrue(storage.book_path("1" * 64, "epub", mkdir=False).exists())
         with db.conn() as con:
             col_bids = [
                 r["book_id"]
                 for r in con.execute("SELECT book_id FROM collection_books WHERE collection_id=?", (cid,))
             ]
-            self.assertEqual(col_bids, [bids[2]])
+            self.assertEqual(set(col_bids), set(bids[:3]))
+            trashed = {
+                r["book_id"]
+                for r in con.execute(
+                    "SELECT book_id FROM user_books WHERE user_id=? AND deleted_at IS NOT NULL",
+                    (self.u1["id"],),
+                )
+            }
+            self.assertTrue(set(bids[:2]).issubset(trashed))
+            self.assertNotIn(bids[2], trashed)
             self.assertIsNotNone(
                 con.execute("SELECT 1 FROM user_books WHERE user_id=? AND book_id=?", (self.u2["id"], other_bid)).fetchone()
             )
+        # Trashed books are hidden from collection listing
+        col_view = main.get_collection(cid, user=self.u1)
+        self.assertEqual([b["id"] for b in col_view["books"]], [bids[2]])
 
     def test_ai_chat_stream_sse_and_fallback(self):
         settings.set("ai.api_key", "sk-test-phase3")
@@ -351,8 +363,8 @@ class Phase3Tests(unittest.TestCase):
             self.assertEqual(res["meanings"], [{"part": "noun", "definition": "A test."}])
 
     def test_bulk_delete_skips_invisible_and_missing_books(self):
-        sha_own = "e" * 64
-        sha_other = "f" * 64
+        sha_own = os.urandom(32).hex()
+        sha_other = os.urandom(32).hex()
         with db.conn() as con:
             owned_bid = con.execute(
                 "INSERT INTO books(sha256, ext, size, title, added_by) VALUES(?,?,?,?,?)",
@@ -371,7 +383,12 @@ class Phase3Tests(unittest.TestCase):
         )
         self.assertEqual(res, {"ok": True, "affected": 1})
         with db.conn() as con:
-            self.assertIsNone(con.execute("SELECT 1 FROM books WHERE id=?", (owned_bid,)).fetchone())
+            owned_ub = con.execute(
+                "SELECT deleted_at FROM user_books WHERE user_id=? AND book_id=?",
+                (self.u1["id"], owned_bid),
+            ).fetchone()
+            self.assertIsNotNone(owned_ub["deleted_at"])
+            self.assertIsNotNone(con.execute("SELECT 1 FROM books WHERE id=?", (owned_bid,)).fetchone())
             self.assertIsNotNone(con.execute("SELECT 1 FROM books WHERE id=?", (other_bid,)).fetchone())
 
 

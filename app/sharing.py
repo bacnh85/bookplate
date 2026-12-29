@@ -41,11 +41,13 @@ def share_book(user_id: int, book_id: int, username: str) -> dict:
         ).fetchone():
             raise NotFoundError("not found")
         to = con.execute(
-            "SELECT id FROM users WHERE username=?",
+            "SELECT id, status FROM users WHERE username=?",
             (username.strip().lower(),),
         ).fetchone()
-        if not to:
+        if not to or to["status"] != "active":
             raise NotFoundError(f"no user {username}")
+        if to["id"] == user_id:
+            raise ValidationError("cannot share book with yourself")
         con.execute(
             "INSERT OR IGNORE INTO shares(book_id, from_user, to_user) VALUES(?,?,?)",
             (book_id, user_id, to["id"]),
@@ -167,6 +169,31 @@ def revoke_collection_share(user_id: int, collection_id: int, target_user_id: in
         cur = con.execute(
             "DELETE FROM collection_shares WHERE collection_id=? AND to_user=?",
             (collection_id, target_user_id),
+        )
+        if cur.rowcount == 0:
+            raise NotFoundError("not found")
+        for bid in cand_ids:
+            services.prune_orphan_collection_memberships(con, bid)
+        unlink_targets = services.cleanup_unreferenced_books(con, cand_ids)
+    for p in unlink_targets:
+        p.unlink(missing_ok=True)
+    return {"ok": True}
+
+
+def leave_collection_share(user_id: int, collection_id: int) -> dict:
+    """Allow a shared-collection recipient to leave/hide the shared collection."""
+    unlink_targets: list[Path] = []
+    with db.conn() as con:
+        cand_ids = [
+            r["book_id"]
+            for r in con.execute(
+                "SELECT book_id FROM collection_books WHERE collection_id=?",
+                (collection_id,),
+            ).fetchall()
+        ]
+        cur = con.execute(
+            "DELETE FROM collection_shares WHERE collection_id=? AND to_user=?",
+            (collection_id, user_id),
         )
         if cur.rowcount == 0:
             raise NotFoundError("not found")

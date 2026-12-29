@@ -142,7 +142,7 @@ CREATE TABLE IF NOT EXISTS public_links(
 CREATE TABLE IF NOT EXISTS annotations(
   id INTEGER PRIMARY KEY,
   user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  book_id INTEGER REFERENCES books(id) ON DELETE CASCADE,
+  book_id INTEGER REFERENCES books(id) ON DELETE SET NULL,
   cfi TEXT NOT NULL,
   text TEXT NOT NULL DEFAULT '',
   note TEXT NOT NULL DEFAULT '',
@@ -621,7 +621,12 @@ def init() -> None:
             c.execute("ALTER TABLE annotations ADD COLUMN shared INTEGER NOT NULL DEFAULT 0")
             acols.add("shared")
         book_id_col = next((r for r in ainfo if r["name"] == "book_id"), None)
-        needs_anno_rebuild = bool(book_id_col and book_id_col["notnull"] == 1)
+        afks = list(c.execute("PRAGMA foreign_key_list(annotations)")) if acols else []
+        has_cascade_book_fk = any(
+            fk["table"] == "books" and fk["from"] == "book_id" and (fk["on_delete"] or "").upper() == "CASCADE"
+            for fk in afks
+        )
+        needs_anno_rebuild = bool((book_id_col and book_id_col["notnull"] == 1) or has_cascade_book_fk)
         new_anno_cols = {
             "tags": "TEXT NOT NULL DEFAULT ''",
             "source_title": "TEXT NOT NULL DEFAULT ''",
@@ -649,7 +654,7 @@ def init() -> None:
                 c.execute("""CREATE TABLE annotations_new(
                   id INTEGER PRIMARY KEY,
                   user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-                  book_id INTEGER REFERENCES books(id) ON DELETE CASCADE,
+                  book_id INTEGER REFERENCES books(id) ON DELETE SET NULL,
                   cfi TEXT NOT NULL,
                   text TEXT NOT NULL DEFAULT '',
                   note TEXT NOT NULL DEFAULT '',
@@ -670,17 +675,20 @@ def init() -> None:
                   last_reviewed_at TEXT,
                   created_at TEXT DEFAULT (datetime('now'))
                 )""")
-                shared_expr = "shared" if "shared" in acols else "0"
-                c.execute(f"""INSERT INTO annotations_new(
-                    id, user_id, book_id, cfi, text, note, color, kind, shared, created_at
-                  )
-                  SELECT id, user_id, book_id, cfi, text, note, color, kind, {shared_expr}, created_at
-                  FROM annotations""")
+                all_anno_cols = (
+                    "id", "user_id", "book_id", "cfi", "text", "note", "color", "kind", "shared",
+                    "tags", "source_title", "source_authors", "source_kind", "source_location",
+                    "dedup_hash", "favorited", "review_state", "review_count", "review_interval_days",
+                    "next_review_at", "last_reviewed_at", "created_at",
+                )
+                copy_cols = [col for col in all_anno_cols if col in acols]
+                cols_sql = ", ".join(copy_cols)
+                c.execute(f"INSERT INTO annotations_new({cols_sql}) SELECT {cols_sql} FROM annotations")
                 c.execute("DROP TABLE annotations")
                 c.execute("ALTER TABLE annotations_new RENAME TO annotations")
                 c.commit()
                 rebuild_anno_fts = True
-                acols = set(new_anno_cols) | {"id", "user_id", "book_id", "cfi", "text", "note", "color", "kind", "shared", "created_at"}
+                acols = set(all_anno_cols)
             except Exception:
                 c.rollback()
                 raise
