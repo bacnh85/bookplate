@@ -394,10 +394,13 @@ def find_similar_books(user_id: int, book_id: int, title: str) -> list[dict]:
         return [
             dict(r)
             for r in con.execute(
-                f"""SELECT id, title, ext FROM books
+                f"""SELECT id, title, authors, year, ext, size,
+                           EXISTS(SELECT 1 FROM user_books ub
+                                  WHERE ub.user_id=? AND ub.book_id=books.id AND ub.deleted_at IS NULL) AS own
+                    FROM books
                     WHERE id != ? AND norm_title=? AND norm_title != ''
                       AND id IN ({services.visible_book_ids_sql('?')})""",
-                (book_id, nt, user_id, user_id, user_id),
+                (user_id, book_id, nt, user_id, user_id, user_id),
             )
         ]
 

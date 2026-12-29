@@ -194,10 +194,27 @@ class JournalAndImportTests(unittest.TestCase):
         self.assertEqual(rl_post.json()["rating"], 5)
         self.assertEqual(rl_post.json()["reread_count"], 1)
 
+        # PATCH updates read log entry and validates bounds
+        rl_bad = self.client.patch(f"/api/books/{bid}/reads/{log_id}", headers=self.h1, json={"rating": 4.2})
+        self.assertEqual(rl_bad.status_code, 422)
+        rl_patch = self.client.patch(
+            f"/api/books/{bid}/reads/{log_id}",
+            headers=self.h1,
+            json={"finished_at": "2026-01-14", "rating": 4.5, "notes": "2nd pass edited"},
+        )
+        self.assertEqual(rl_patch.status_code, 200)
+        self.assertEqual(rl_patch.json()["finished_at"], "2026-01-14")
+        self.assertEqual(rl_patch.json()["rating"], 4.5)
+        self.assertEqual(rl_patch.json()["notes"], "2nd pass edited")
+        self.assertEqual(
+            self.client.patch(f"/api/books/{bid}/reads/{log_id}", headers=self.h2, json={"notes": "nope"}).status_code,
+            404,
+        )
+
         rl_list = self.client.get(f"/api/books/{bid}/reads", headers=self.h1)
         self.assertEqual(rl_list.status_code, 200)
         self.assertEqual(len(rl_list.json()), 1)
-        self.assertEqual(rl_list.json()[0]["notes"], "2nd pass")
+        self.assertEqual(rl_list.json()[0]["notes"], "2nd pass edited")
 
         # Non-visible user gets 404 on list and create
         self.assertEqual(self.client.get(f"/api/books/{bid}/reads", headers=self.h2).status_code, 404)
@@ -322,6 +339,9 @@ class JournalAndImportTests(unittest.TestCase):
 
     def test_goodreads_and_storygraph_csv_imports(self):
         b1 = _seed_book(self.u1["id"], "sha-gr-1", title="Dune", authors="Frank Herbert", isbn="9780441172719")
+        b1_pdf = _seed_book(self.u1["id"], "sha-gr-1-pdf", title="Dune", ext="pdf", authors="Frank Herbert")
+        with db.conn() as con:
+            con.execute("UPDATE books SET work_group_id='wg-gr-dune' WHERE id IN (?,?)", (b1, b1_pdf))
         b2 = _seed_book(self.u1["id"], "sha-sg-2", title="Neuromancer", authors="William Gibson")
 
         gr_csv = (
@@ -351,16 +371,22 @@ class JournalAndImportTests(unittest.TestCase):
         self.assertEqual(d1["tags"], "sci-fi, favorites")
         self.assertEqual(d1["review"], "Incredible worldbuilding")
         self.assertEqual(d1["reread_count"], 1)
+        # Linked Edition in Work Group receives imported journal via fan-out
+        d1_pdf = self.client.get(f"/api/books/{b1_pdf}", headers=self.h1).json()
+        self.assertEqual(d1_pdf["status"], "read")
+        self.assertEqual(d1_pdf["rating"], 5)
+        self.assertEqual(d1_pdf["tags"], "sci-fi, favorites")
+        self.assertEqual(d1_pdf["reread_count"], 1)
 
         wl = self.client.get("/api/wishlist", headers=self.h1).json()
         self.assertEqual(len(wl), 1)
         self.assertEqual(wl[0]["title"], "The Dispossessed")
         self.assertEqual(wl[0]["source"], "goodreads")
 
-        # StoryGraph CSV
+        # StoryGraph CSV with multiple Read Dates ranges (implies 1 re-read)
         sg_csv = (
             "Title,Authors,ISBN/UID,Read Status,Read Dates,Last Date Read,Star Rating,Review,Tags\n"
-            'Neuromancer,William Gibson,,read,"2025-01-02 - 2025-01-12",2025-01-12,4.5,"Classic cyberpunk","cyberpunk, classic"\n'
+            'Neuromancer,William Gibson,,read,"2023-04-01 - 2023-04-10, 2025-01-02 - 2025-01-12",2025-01-12,4.5,"Classic cyberpunk","cyberpunk, classic"\n'
         ).encode("utf-8")
         res_sg = self.client.post(
             "/api/import/goodreads",
@@ -378,6 +404,7 @@ class JournalAndImportTests(unittest.TestCase):
         self.assertEqual(d2["started_at"], "2025-01-02")
         self.assertEqual(d2["finished_at"], "2025-01-12")
         self.assertEqual(d2["tags"], "cyberpunk, classic")
+        self.assertEqual(d2["reread_count"], 1)
 
         # Malformed / unrecognized CSV rejected 400
         bad_csv = self.client.post(
@@ -459,7 +486,7 @@ class JournalAndImportTests(unittest.TestCase):
         c = sqlite3.connect(cal_path)
         c.executescript(
             """
-            CREATE TABLE books(id INTEGER PRIMARY KEY, title TEXT, series_index REAL DEFAULT 1.0, isbn TEXT DEFAULT '');
+            CREATE TABLE books(id INTEGER PRIMARY KEY, title TEXT, series_index REAL DEFAULT 1.0, isbn TEXT DEFAULT '', pubdate TEXT DEFAULT '');
             CREATE TABLE authors(id INTEGER PRIMARY KEY, name TEXT);
             CREATE TABLE books_authors_link(id INTEGER PRIMARY KEY, book INTEGER, author INTEGER);
             CREATE TABLE tags(id INTEGER PRIMARY KEY, name TEXT);
@@ -468,12 +495,14 @@ class JournalAndImportTests(unittest.TestCase):
             CREATE TABLE books_series_link(id INTEGER PRIMARY KEY, book INTEGER, series INTEGER);
             CREATE TABLE ratings(id INTEGER PRIMARY KEY, rating INTEGER);
             CREATE TABLE books_ratings_link(id INTEGER PRIMARY KEY, book INTEGER, rating INTEGER);
+            CREATE TABLE languages(id INTEGER PRIMARY KEY, lang_code TEXT);
+            CREATE TABLE books_languages_link(id INTEGER PRIMARY KEY, book INTEGER, lang_code INTEGER);
             CREATE TABLE identifiers(id INTEGER PRIMARY KEY, book INTEGER, type TEXT, val TEXT);
             CREATE TABLE comments(id INTEGER PRIMARY KEY, book INTEGER, text TEXT);
             """
         )
-        c.execute("INSERT INTO books(id, title, series_index) VALUES(1, 'Foundation', 1.0)")
-        c.execute("INSERT INTO books(id, title, series_index) VALUES(2, 'Second Foundation', 3.0)")
+        c.execute("INSERT INTO books(id, title, series_index, pubdate) VALUES(1, 'Foundation', 1.0, '1951-06-01 00:00:00+00:00')")
+        c.execute("INSERT INTO books(id, title, series_index, pubdate) VALUES(2, 'Second Foundation', 3.0, '0101-01-01 00:00:00+00:00')")
         c.execute("INSERT INTO authors(id, name) VALUES(1, 'Isaac Asimov')")
         c.execute("INSERT INTO books_authors_link(id, book, author) VALUES(1, 1, 1), (2, 2, 1)")
         c.execute("INSERT INTO series(id, name) VALUES(1, 'Foundation Series')")
@@ -482,6 +511,8 @@ class JournalAndImportTests(unittest.TestCase):
         c.execute("INSERT INTO books_tags_link(id, book, tag) VALUES(1, 1, 1), (2, 1, 2)")
         c.execute("INSERT INTO ratings(id, rating) VALUES(1, 9)")  # 9/2 = 4.5 stars
         c.execute("INSERT INTO books_ratings_link(id, book, rating) VALUES(1, 1, 1)")
+        c.execute("INSERT INTO languages(id, lang_code) VALUES(1, 'eng')")
+        c.execute("INSERT INTO books_languages_link(id, book, lang_code) VALUES(1, 1, 1)")
         c.execute("INSERT INTO identifiers(id, book, type, val) VALUES(1, 1, 'isbn', '9780553293357')")
         c.execute("INSERT INTO comments(id, book, text) VALUES(1, 1, '<p>Psychohistory saga.</p>')")
         c.commit()
@@ -507,7 +538,10 @@ class JournalAndImportTests(unittest.TestCase):
         self.assertEqual(d["series"], "Foundation Series")
         self.assertEqual(d["series_index"], 1.0)
         self.assertEqual(d["isbn"], "")  # locked field preserved!
-        self.assertEqual(d["review"], "Psychohistory saga.")
+        self.assertEqual(d["description"], "Psychohistory saga.")
+        self.assertEqual(d["review"], "")
+        self.assertEqual(d["year"], 1951)
+        self.assertEqual(d["language"], "eng")
 
         wl = self.client.get("/api/wishlist", headers=self.h1).json()
         self.assertEqual(len(wl), 1)

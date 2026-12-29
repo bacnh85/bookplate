@@ -18,6 +18,7 @@ from typing import Any, Iterator
 from . import db, errors
 
 VALID_STATUSES = ("want", "reading", "read", "dnf")
+STATUS_ORDER = {None: 0, "want": 1, "dnf": 2, "reading": 3, "read": 4}
 VALID_LOCATOR_MODES = ("replace", "preserve_epub_cfi", "keep_existing")
 VALID_STATUS_HINTS = ("ReadyToRead", "Reading", "Finished")
 META_FIELDS = (
@@ -144,6 +145,21 @@ def _use_conn(con: sqlite3.Connection | None) -> Iterator[sqlite3.Connection]:
         yield managed
 
 
+def _visible_ids_sql(uid_param: str = "?") -> str:
+    return (
+        f"SELECT book_id FROM user_books WHERE user_id={uid_param} AND deleted_at IS NULL "
+        f"UNION SELECT s.book_id FROM shares s WHERE s.to_user={uid_param} "
+        f"AND NOT EXISTS (SELECT 1 FROM user_books ub_s "
+        f"WHERE ub_s.user_id=s.from_user AND ub_s.book_id=s.book_id AND ub_s.deleted_at IS NOT NULL) "
+        f"UNION SELECT cb.book_id FROM collection_books cb "
+        f"JOIN collection_shares cs ON cs.collection_id=cb.collection_id "
+        f"JOIN collections c_s ON c_s.id=cb.collection_id "
+        f"WHERE cs.to_user={uid_param} "
+        f"AND NOT EXISTS (SELECT 1 FROM user_books ub_c "
+        f"WHERE ub_c.user_id=c_s.user_id AND ub_c.book_id=cb.book_id AND ub_c.deleted_at IS NOT NULL)"
+    )
+
+
 def book_visible(con: sqlite3.Connection, user_id: int, book_id: int) -> sqlite3.Row | None:
     """Return a row if book_id is visible to user_id via shelf, direct share, or shared collection,
     excluding books the sharer or collection owner currently holds in Trash."""
@@ -160,6 +176,25 @@ def book_visible(con: sqlite3.Connection, user_id: int, book_id: int) -> sqlite3
         "WHERE ub_c.user_id=c_s.user_id AND ub_c.book_id=cb.book_id AND ub_c.deleted_at IS NOT NULL)",
         (user_id, book_id, user_id, book_id, user_id, book_id),
     ).fetchone()
+
+
+def _visible_work_group_ids(con: sqlite3.Connection, user_id: int, book_id: int) -> list[int]:
+    """Return visible book IDs belonging to the same Work Group as book_id (always includes book_id)."""
+    row = con.execute("SELECT work_group_id FROM books WHERE id=?", (book_id,)).fetchone()
+    gid = (row["work_group_id"] or "").strip() if row else ""
+    if not gid:
+        return [book_id]
+    sibs = con.execute(
+        f"""SELECT b.id FROM books b
+            WHERE b.work_group_id=?
+              AND b.id IN ({_visible_ids_sql('?')})
+            ORDER BY b.id ASC""",
+        (gid, user_id, user_id, user_id),
+    ).fetchall()
+    ids = [r["id"] for r in sibs]
+    if book_id not in ids:
+        ids.insert(0, book_id)
+    return ids
 
 
 def _read_meta_row(
@@ -224,6 +259,195 @@ def _upsert_meta_row(
             reread_count,
         ),
     )
+
+
+def _fan_out_meta(
+    con: sqlite3.Connection,
+    user_id: int,
+    book_id: int,
+    *,
+    status: str | None,
+    rating: float | int | None,
+    started_at: str | None,
+    finished_at: str | None,
+    review: str,
+    tags: str,
+    reread_count: int,
+) -> None:
+    for target_id in _visible_work_group_ids(con, user_id, book_id):
+        _upsert_meta_row(
+            con,
+            user_id,
+            target_id,
+            status=status,
+            rating=rating,
+            started_at=started_at,
+            finished_at=finished_at,
+            review=review,
+            tags=tags,
+            reread_count=reread_count,
+        )
+
+
+def _read_log_sig(
+    started_at: str | None,
+    finished_at: str | None,
+    rating: float | int | None,
+    notes: str | None,
+) -> tuple[str, str, float | int | None, str]:
+    return (
+        started_at or "",
+        finished_at or "",
+        normalize_rating(rating),
+        (notes or "").strip(),
+    )
+
+
+def _find_matching_sibling_log(
+    con: sqlite3.Connection,
+    user_id: int,
+    sibling_book_id: int,
+    sig: tuple[str, str, float | int | None, str],
+) -> int | None:
+    rows = con.execute(
+        """SELECT id, started_at, finished_at, rating, notes
+           FROM reading_log WHERE user_id=? AND book_id=?
+           ORDER BY id DESC""",
+        (user_id, sibling_book_id),
+    ).fetchall()
+    for r in rows:
+        if _read_log_sig(r["started_at"], r["finished_at"], r["rating"], r["notes"]) == sig:
+            return r["id"]
+    return None
+
+
+def merge_work_group_journals(
+    con: sqlite3.Connection,
+    user_id: int,
+    book_ids: list[int],
+) -> dict[str, Any] | None:
+    """Merge Reading Status, Reading Journal, and Read Entries across linked Editions
+    for a single user (ADR 0002), writing the unified snapshot to every edition."""
+    unique_ids = list(dict.fromkeys(book_ids))
+    if len(unique_ids) < 2:
+        return None
+    ph = ",".join("?" for _ in unique_ids)
+    meta_rows = con.execute(
+        f"""SELECT book_id, status, rating, started_at, finished_at, review, tags, reread_count, updated_at
+            FROM user_book_meta
+            WHERE user_id=? AND book_id IN ({ph})
+            ORDER BY updated_at DESC, book_id DESC""",
+        (user_id, *unique_ids),
+    ).fetchall()
+    log_rows = con.execute(
+        f"""SELECT id, book_id, started_at, finished_at, rating, notes, created_at
+            FROM reading_log
+            WHERE user_id=? AND book_id IN ({ph})
+            ORDER BY created_at ASC, id ASC""",
+        (user_id, *unique_ids),
+    ).fetchall()
+    if not meta_rows and not log_rows:
+        return None
+
+    # Union read-log multiset by signature: take max count per signature across editions
+    per_book_counts: dict[int, dict[tuple, int]] = {bid: {} for bid in unique_ids}
+    sig_sample: dict[tuple, dict[str, Any]] = {}
+    max_counts: dict[tuple, int] = {}
+    sig_order: list[tuple] = []
+    for lr in log_rows:
+        sig = _read_log_sig(lr["started_at"], lr["finished_at"], lr["rating"], lr["notes"])
+        if sig not in sig_sample:
+            sig_sample[sig] = {
+                "started_at": lr["started_at"],
+                "finished_at": lr["finished_at"],
+                "rating": normalize_rating(lr["rating"]),
+                "notes": (lr["notes"] or "").strip(),
+                "created_at": lr["created_at"],
+            }
+            sig_order.append(sig)
+        bc = per_book_counts[lr["book_id"]]
+        bc[sig] = bc.get(sig, 0) + 1
+        if bc[sig] > max_counts.get(sig, 0):
+            max_counts[sig] = bc[sig]
+
+    for bid in unique_ids:
+        bc = per_book_counts[bid]
+        for sig in sig_order:
+            missing = max_counts[sig] - bc.get(sig, 0)
+            sample = sig_sample[sig]
+            for _ in range(missing):
+                con.execute(
+                    """INSERT INTO reading_log(user_id, book_id, started_at, finished_at, rating, notes, created_at)
+                       VALUES(?,?,?,?,?,?,COALESCE(?, datetime('now')))""",
+                    (
+                        user_id,
+                        bid,
+                        sample["started_at"],
+                        sample["finished_at"],
+                        sample["rating"],
+                        sample["notes"],
+                        sample["created_at"],
+                    ),
+                )
+
+    total_unioned_logs = sum(max_counts.values())
+
+    best_status: str | None = None
+    best_rating: float | int | None = None
+    started_candidates: list[str] = []
+    finished_candidates: list[str] = []
+    best_review = ""
+    all_tags: list[str] = []
+    max_reread = 0
+
+    for mr in meta_rows:
+        st = mr["status"]
+        if STATUS_ORDER.get(st, 0) > STATUS_ORDER.get(best_status, 0):
+            best_status = st
+        if best_rating is None:
+            nr = normalize_rating(mr["rating"])
+            if nr is not None:
+                best_rating = nr
+        if mr["started_at"]:
+            started_candidates.append(mr["started_at"])
+        if mr["finished_at"]:
+            finished_candidates.append(mr["finished_at"])
+        rev = (mr["review"] or "").strip()
+        if not best_review and rev:
+            best_review = mr["review"] or ""
+        if mr["tags"]:
+            all_tags.append(mr["tags"])
+        rc = mr["reread_count"] or 0
+        if rc > max_reread:
+            max_reread = rc
+
+    merged_started = min(started_candidates) if started_candidates else None
+    merged_finished = max(finished_candidates) if finished_candidates else None
+    merged_tags = normalize_tags(", ".join(all_tags))
+    merged_reread = max(max_reread, max(0, total_unioned_logs - 1))
+
+    for bid in unique_ids:
+        _upsert_meta_row(
+            con,
+            user_id,
+            bid,
+            status=best_status,
+            rating=best_rating,
+            started_at=merged_started,
+            finished_at=merged_finished,
+            review=best_review,
+            tags=merged_tags,
+            reread_count=merged_reread,
+        )
+    return {
+        "status": best_status,
+        "rating": best_rating,
+        "started_at": merged_started,
+        "finished_at": merged_finished,
+        "review": best_review,
+        "tags": merged_tags,
+        "reread_count": merged_reread,
+    }
 
 
 def _validate_reread_count(val: Any) -> int:
@@ -404,7 +628,7 @@ def record_progress(
 
         scrobble: ScrobblePayload | None = None
         if new_status != cur_status or new_started != cur_started or new_finished != cur_finished:
-            _upsert_meta_row(
+            _fan_out_meta(
                 active_con,
                 user_id,
                 book_id,
@@ -563,7 +787,7 @@ def update_book_meta(
             or new_reread != old_reread
         )
         if changed:
-            _upsert_meta_row(
+            _fan_out_meta(
                 active_con,
                 user_id,
                 book_id,
@@ -664,7 +888,7 @@ def merge_imported_meta(
             or new_reread != old_reread
         )
         if changed:
-            _upsert_meta_row(
+            _fan_out_meta(
                 active_con,
                 user_id,
                 book_id,
@@ -742,28 +966,171 @@ def create_read_log(
                VALUES(?,?,?,?,?,?)""",
             (user_id, book_id, val_started, val_finished, norm_rating, cleaned_notes),
         )
+        created_id = cur.lastrowid
+        row = active_con.execute(
+            """SELECT id, user_id, book_id, started_at, finished_at, rating, notes, created_at
+               FROM reading_log WHERE id=?""",
+            (created_id,),
+        ).fetchone()
+        siblings = _visible_work_group_ids(active_con, user_id, book_id)
+        for sib_id in siblings:
+            if sib_id == book_id:
+                continue
+            active_con.execute(
+                """INSERT INTO reading_log(user_id, book_id, started_at, finished_at, rating, notes, created_at)
+                   VALUES(?,?,?,?,?,?,?)""",
+                (user_id, sib_id, val_started, val_finished, norm_rating, cleaned_notes, row["created_at"]),
+            )
         cur_status = meta_row["status"] if meta_row else None
         cur_reread = (meta_row["reread_count"] or 0) if meta_row else 0
         if existing_count >= 1 or cur_status == "read":
             new_reread = cur_reread + 1
-            active_con.execute(
-                """INSERT INTO user_book_meta(user_id, book_id, reread_count, updated_at)
-                   VALUES(?,?,?,datetime('now'))
-                   ON CONFLICT(user_id, book_id) DO UPDATE SET
-                     reread_count=excluded.reread_count,
-                     updated_at=datetime('now')""",
-                (user_id, book_id, new_reread),
-            )
         else:
             new_reread = cur_reread
-        row = active_con.execute(
-            """SELECT id, user_id, book_id, started_at, finished_at, rating, notes, created_at
-               FROM reading_log WHERE id=?""",
-            (cur.lastrowid,),
-        ).fetchone()
+        if meta_row is not None or existing_count >= 1:
+            _, old_meta = _read_meta_row(active_con, user_id, book_id)
+            new_status = old_meta["status"]
+            new_started = old_meta["started_at"]
+            new_finished = old_meta["finished_at"]
+            if val_finished is not None and new_status in (None, "want", "reading"):
+                new_status = "read"
+            if val_finished is not None and not new_finished:
+                new_finished = val_finished
+            if val_started is not None and not new_started:
+                new_started = val_started
+            _fan_out_meta(
+                active_con,
+                user_id,
+                book_id,
+                status=new_status,
+                rating=old_meta["rating"],
+                started_at=new_started,
+                finished_at=new_finished,
+                review=old_meta["review"],
+                tags=old_meta["tags"],
+                reread_count=new_reread,
+            )
     out = dict(row)
     out["rating"] = normalize_rating(out.get("rating"))
     out["reread_count"] = new_reread
+    return out
+
+
+def update_read_log(
+    user_id: int,
+    book_id: int,
+    log_id: int,
+    *,
+    started_at: Any = UNSET,
+    finished_at: Any = UNSET,
+    rating: Any = UNSET,
+    notes: Any = UNSET,
+    con: sqlite3.Connection | None = None,
+) -> dict[str, Any]:
+    """Update a read-log entry, propagate to sibling Editions, and sync summary dates/status."""
+    provided: set[str] = set()
+    val_started: str | None = None
+    val_finished: str | None = None
+    norm_rating: float | int | None = None
+    cleaned_notes = ""
+
+    if started_at is not UNSET:
+        try:
+            val_started = validate_iso_date(started_at)
+        except ValueError as exc:
+            raise errors.ValidationError(str(exc)) from exc
+        provided.add("started_at")
+    if finished_at is not UNSET:
+        try:
+            val_finished = validate_iso_date(finished_at)
+        except ValueError as exc:
+            raise errors.ValidationError(str(exc)) from exc
+        provided.add("finished_at")
+    if rating is not UNSET:
+        try:
+            val_rating = validate_half_star(rating)
+        except ValueError as exc:
+            raise errors.ValidationError(str(exc)) from exc
+        norm_rating = normalize_rating(val_rating)
+        provided.add("rating")
+    if notes is not UNSET:
+        cleaned_notes = "" if notes is None else str(notes).strip()
+        if len(cleaned_notes) > 4000:
+            raise errors.ValidationError("notes must be at most 4000 characters")
+        provided.add("notes")
+
+    if not provided:
+        raise EmptyUpdateError("nothing to update")
+
+    with _use_conn(con) as active_con:
+        old_row = active_con.execute(
+            """SELECT id, user_id, book_id, started_at, finished_at, rating, notes, created_at
+               FROM reading_log WHERE id=? AND book_id=? AND user_id=?""",
+            (log_id, book_id, user_id),
+        ).fetchone()
+        if not old_row:
+            raise ReadLogNotFoundError(f"read log {log_id} not found for book {book_id}")
+        old_sig = _read_log_sig(
+            old_row["started_at"], old_row["finished_at"], old_row["rating"], old_row["notes"]
+        )
+        new_started = val_started if "started_at" in provided else old_row["started_at"]
+        new_finished = val_finished if "finished_at" in provided else old_row["finished_at"]
+        new_rating = norm_rating if "rating" in provided else normalize_rating(old_row["rating"])
+        new_notes = cleaned_notes if "notes" in provided else (old_row["notes"] or "")
+
+        active_con.execute(
+            """UPDATE reading_log
+               SET started_at=?, finished_at=?, rating=?, notes=?
+               WHERE id=?""",
+            (new_started, new_finished, new_rating, new_notes, log_id),
+        )
+        for sib_id in _visible_work_group_ids(active_con, user_id, book_id):
+            if sib_id == book_id:
+                continue
+            sib_log_id = _find_matching_sibling_log(active_con, user_id, sib_id, old_sig)
+            if sib_log_id is not None:
+                active_con.execute(
+                    """UPDATE reading_log
+                       SET started_at=?, finished_at=?, rating=?, notes=?
+                       WHERE id=?""",
+                    (new_started, new_finished, new_rating, new_notes, sib_log_id),
+                )
+
+        meta_row, old_meta = _read_meta_row(active_con, user_id, book_id)
+        if meta_row is not None:
+            m_status = old_meta["status"]
+            m_started = old_meta["started_at"]
+            m_finished = old_meta["finished_at"]
+            if new_finished is not None and m_status in (None, "want", "reading"):
+                m_status = "read"
+            if "finished_at" in provided and (not m_finished or m_finished == old_row["finished_at"]):
+                m_finished = new_finished
+            if "started_at" in provided and (not m_started or m_started == old_row["started_at"]):
+                m_started = new_started
+            _fan_out_meta(
+                active_con,
+                user_id,
+                book_id,
+                status=m_status,
+                rating=old_meta["rating"],
+                started_at=m_started,
+                finished_at=m_finished,
+                review=old_meta["review"],
+                tags=old_meta["tags"],
+                reread_count=old_meta["reread_count"],
+            )
+            reread_out = old_meta["reread_count"]
+        else:
+            reread_out = 0
+
+        updated = active_con.execute(
+            """SELECT id, user_id, book_id, started_at, finished_at, rating, notes, created_at
+               FROM reading_log WHERE id=?""",
+            (log_id,),
+        ).fetchone()
+    out = dict(updated)
+    out["rating"] = normalize_rating(out.get("rating"))
+    out["reread_count"] = reread_out
     return out
 
 
@@ -774,44 +1141,112 @@ def delete_read_log(
     *,
     con: sqlite3.Connection | None = None,
 ) -> None:
-    """Delete a read-log entry and decrement user_book_meta.reread_count when appropriate."""
+    """Delete a read-log entry across sibling Editions and decrement reread_count when appropriate."""
     with _use_conn(con) as active_con:
         row = active_con.execute(
-            "SELECT id FROM reading_log WHERE id=? AND book_id=? AND user_id=?",
+            "SELECT id, started_at, finished_at, rating, notes FROM reading_log "
+            "WHERE id=? AND book_id=? AND user_id=?",
             (log_id, book_id, user_id),
         ).fetchone()
         if not row:
             raise ReadLogNotFoundError(f"read log {log_id} not found for book {book_id}")
+        old_sig = _read_log_sig(row["started_at"], row["finished_at"], row["rating"], row["notes"])
         active_con.execute("DELETE FROM reading_log WHERE id=?", (log_id,))
-        meta_row = active_con.execute(
-            "SELECT reread_count FROM user_book_meta WHERE user_id=? AND book_id=?",
-            (user_id, book_id),
-        ).fetchone()
-        if meta_row and (meta_row["reread_count"] or 0) > 0:
-            new_reread = meta_row["reread_count"] - 1
-            active_con.execute(
-                "UPDATE user_book_meta SET reread_count=?, updated_at=datetime('now') WHERE user_id=? AND book_id=?",
-                (new_reread, user_id, book_id),
+        for sib_id in _visible_work_group_ids(active_con, user_id, book_id):
+            if sib_id == book_id:
+                continue
+            sib_log_id = _find_matching_sibling_log(active_con, user_id, sib_id, old_sig)
+            if sib_log_id is not None:
+                active_con.execute("DELETE FROM reading_log WHERE id=?", (sib_log_id,))
+        meta_row, old_meta = _read_meta_row(active_con, user_id, book_id)
+        if meta_row is not None and (old_meta["reread_count"] or 0) > 0:
+            new_reread = old_meta["reread_count"] - 1
+            _fan_out_meta(
+                active_con,
+                user_id,
+                book_id,
+                status=old_meta["status"],
+                rating=old_meta["rating"],
+                started_at=old_meta["started_at"],
+                finished_at=old_meta["finished_at"],
+                review=old_meta["review"],
+                tags=old_meta["tags"],
+                reread_count=new_reread,
             )
 
 
 def _finished_this_year(con: sqlite3.Connection, user_id: int) -> int:
-    """Count distinct books finished this UTC year via 100% progress OR read status + finished_at."""
-    return con.execute(
-        """SELECT COUNT(*) c FROM (
-             SELECT rp.book_id
-             FROM reading_progress rp
-             WHERE rp.user_id=? AND rp.pct>=100 AND rp.updated_at >= datetime('now', 'start of year')
-             UNION
-             SELECT m.book_id
-             FROM user_book_meta m
-             WHERE m.user_id=? AND m.status='read'
-               AND m.finished_at IS NOT NULL
-               AND m.finished_at >= strftime('%Y-01-01', 'now')
-               AND m.finished_at < strftime('%Y-01-01', 'now', '+1 year')
-           )""",
-        (user_id, user_id),
-    ).fetchone()["c"]
+    """Count reads finished this UTC year across 100% progress, read status + finished_at,
+    and Read Entries (re-reads), deduplicating synced sibling Editions by Work Group."""
+    prog_groups = {
+        r["gkey"]
+        for r in con.execute(
+            """SELECT COALESCE(NULLIF(TRIM(b.work_group_id), ''), 'book:' || b.id) AS gkey
+               FROM reading_progress rp
+               JOIN books b ON b.id=rp.book_id
+               WHERE rp.user_id=? AND rp.pct>=100
+                 AND rp.updated_at >= datetime('now', 'start of year')""",
+            (user_id,),
+        )
+    }
+    meta_fin_by_group: dict[str, str] = {}
+    for r in con.execute(
+        """SELECT COALESCE(NULLIF(TRIM(b.work_group_id), ''), 'book:' || b.id) AS gkey,
+                  MAX(m.finished_at) AS fin
+           FROM user_book_meta m
+           JOIN books b ON b.id=m.book_id
+           WHERE m.user_id=? AND m.status='read'
+             AND m.finished_at IS NOT NULL
+             AND m.finished_at >= strftime('%Y-01-01', 'now')
+             AND m.finished_at < strftime('%Y-01-01', 'now', '+1 year')
+           GROUP BY gkey""",
+        (user_id,),
+    ):
+        meta_fin_by_group[r["gkey"]] = r["fin"]
+
+    # Deduplicate reading_log entries within each Work Group using max multiplicity per signature
+    per_group_book_counts: dict[str, dict[int, dict[tuple, int]]] = {}
+    for r in con.execute(
+        """SELECT COALESCE(NULLIF(TRIM(b.work_group_id), ''), 'book:' || b.id) AS gkey,
+                  rl.book_id, rl.started_at, rl.finished_at, rl.rating, rl.notes
+           FROM reading_log rl
+           JOIN books b ON b.id=rl.book_id
+           WHERE rl.user_id=?
+             AND rl.finished_at IS NOT NULL
+             AND rl.finished_at >= strftime('%Y-01-01', 'now')
+             AND rl.finished_at < strftime('%Y-01-01', 'now', '+1 year')""",
+        (user_id,),
+    ):
+        sig = _read_log_sig(r["started_at"], r["finished_at"], r["rating"], r["notes"])
+        by_book = per_group_book_counts.setdefault(r["gkey"], {})
+        by_sig = by_book.setdefault(r["book_id"], {})
+        by_sig[sig] = by_sig.get(sig, 0) + 1
+
+    all_groups = prog_groups | set(meta_fin_by_group.keys()) | set(per_group_book_counts.keys())
+    total = 0
+    for gkey in all_groups:
+        has_prog = gkey in prog_groups
+        meta_fin = meta_fin_by_group.get(gkey)
+        by_book = per_group_book_counts.get(gkey)
+        if not by_book:
+            total += 1
+            continue
+        max_per_sig: dict[tuple, int] = {}
+        for by_sig in by_book.values():
+            for sig, cnt in by_sig.items():
+                if cnt > max_per_sig.get(sig, 0):
+                    max_per_sig[sig] = cnt
+        log_count = sum(max_per_sig.values())
+        if (has_prog or meta_fin) and log_count == 1:
+            only_sig = next(iter(max_per_sig))
+            entry_fin = only_sig[1]
+            if meta_fin and meta_fin != entry_fin:
+                total += 2
+            else:
+                total += 1
+        else:
+            total += log_count
+    return total
 
 
 def get_reading_stats(
