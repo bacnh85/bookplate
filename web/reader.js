@@ -6,7 +6,7 @@ if ("serviceWorker" in navigator) addEventListener("load", () =>
 import { lsGet, lsSet } from "/js/utils.js";
 import { createClientTransport } from "/js/client_transport.js";
 import { clearOfflineApiCache, offlineFileUrl } from "/js/offline_book_cache.js";
-import { createNoopFormat, createReaderFormat } from "/js/reader_format.js";
+import { createNoopFormat, createReaderFormat, parseCbzPageIndex } from "/js/reader_format.js";
 import { createReaderProgress } from "/js/reader_progress.js";
 import { renderQuoteCard } from "/js/quote_card.js";
 const $ = (s) => document.querySelector(s);
@@ -340,7 +340,7 @@ let selTimer = null, selRange = null, selCfi = "", selText = "", selIndex = -1;
 let readerFormat = createNoopFormat({ isPdf: book.ext === "pdf" });
 
 async function loadAnnotations() {
-  if (!readerFormat.supportsAnnotations) return;
+  if (!readerFormat.supportsAnnotations && !readerFormat.supportsBookmarks) return;
   const prev = [...annos.values()];
   annos.clear();
   annosByValue.clear();
@@ -511,8 +511,21 @@ async function saveVocabEntry(payload, btn) {
   }
 }
 
+function cleanLookupWord(text) {
+  const first = String(text || "").trim().split(/\s+/)[0] || "";
+  return first.replace(/^[^\p{L}\p{M}-]+|[^\p{L}\p{M}-]+$/gu, "").slice(0, 64);
+}
+
+function defaultVocabPhrase(text) {
+  const trimmed = String(text || "").trim().replace(/\s+/g, " ");
+  if (trimmed.length <= 60) return trimmed;
+  const cut = trimmed.slice(0, 60);
+  const lastSpace = cut.lastIndexOf(" ");
+  return (lastSpace >= 20 ? cut.slice(0, lastSpace) : cut).trim();
+}
+
 $("#sel-define").onclick = async () => {
-  const word = (selText || "").trim().replace(/^[^A-Za-z-]+|[^A-Za-z-]+$/g, "").split(/\s+/)[0];
+  const word = cleanLookupWord(selText);
   if (!word) return;
   const gen = ++defineGen;
   defineAbort?.abort();
@@ -521,7 +534,7 @@ $("#sel-define").onclick = async () => {
   $("#dict-word").textContent = word;
   $("#dict-body").textContent = "Looking up…";
   const saveBtn = $("#dict-save-vocab");
-  if (saveBtn) { saveBtn.hidden = true; saveBtn.disabled = false; saveBtn.textContent = "+ Save to Vocab"; }
+  if (saveBtn) { saveBtn.hidden = false; saveBtn.disabled = false; saveBtn.textContent = "+ Save to Vocab"; }
   lastDefine = { word, definition: "", context_sentence: selContext || selText, cfi: selCfi || "" };
   $("#dict-pop").hidden = false;
   try {
@@ -530,24 +543,23 @@ $("#sel-define").onclick = async () => {
     });
     if (gen !== defineGen) return;
     const lines = (data.meanings || []).map((m) => `${m.part ? m.part + ": " : ""}${m.definition}`);
-    const defText = lines.length ? lines.join("\n\n") : "No definition found.";
+    const defText = lines.length ? lines.join("\n\n") : "No definition found. You can still save this word to Vocab.";
     $("#dict-body").textContent = defText;
-    if (lines.length && lastDefine) {
-      lastDefine.definition = defText;
-      if (saveBtn) saveBtn.hidden = false;
-    }
+    if (lines.length && lastDefine) lastDefine.definition = lines.join("\n\n");
+    if (saveBtn) saveBtn.hidden = false;
   } catch (e) {
     if (e?.name === "AbortError" || e?.status === 401 || gen !== defineGen) return;
     $("#dict-body").textContent = typeof e?.status === "number"
-      ? "No definition found."
-      : "Dictionary lookup unavailable (offline?).";
+      ? "No definition found. You can still save this word to Vocab."
+      : "Dictionary lookup unavailable (offline?). You can still save this word to Vocab.";
+    if (saveBtn) saveBtn.hidden = false;
   }
 };
 $("#dict-save-vocab")?.addEventListener("click", () => {
-  if (!lastDefine || !lastDefine.definition) return;
+  if (!lastDefine || !lastDefine.word) return;
   saveVocabEntry({
     word: lastDefine.word,
-    definition: lastDefine.definition,
+    definition: lastDefine.definition || "",
     context_sentence: lastDefine.context_sentence,
     book_id: Number(rawId),
     cfi: lastDefine.cfi,
@@ -595,7 +607,7 @@ async function runTranslate(text) {
   translateAbort?.abort();
   const ac = translateAbort = new AbortController();
   const saveBtn = $("#translate-save-vocab");
-  if (saveBtn) { saveBtn.hidden = true; saveBtn.disabled = false; saveBtn.textContent = "+ Save to Vocab"; }
+  if (saveBtn) { saveBtn.hidden = false; saveBtn.disabled = false; saveBtn.textContent = "+ Save to Vocab"; }
   lastTranslateResult = "";
   $("#translate-body").textContent = "Translating…";
   try {
@@ -611,11 +623,14 @@ async function runTranslate(text) {
     if (translateAbort === ac) {
       lastTranslateResult = out.translation || "";
       $("#translate-body").textContent = lastTranslateResult || "(empty translation)";
-      if (lastTranslateResult && saveBtn) saveBtn.hidden = false;
+      if (saveBtn) saveBtn.hidden = false;
     }
   } catch (e) {
     if (e?.name === "AbortError" || e?.status === 401) return;
-    if (translateAbort === ac) $("#translate-body").textContent = `Translation error: ${e.message}`;
+    if (translateAbort === ac) {
+      $("#translate-body").textContent = `Translation error: ${e.message}`;
+      if (saveBtn) saveBtn.hidden = false;
+    }
   }
 }
 $("#sel-translate").onclick = () => {
@@ -624,15 +639,19 @@ $("#sel-translate").onclick = () => {
   lastTranslateText = excerpt;
   lastTranslateContext = selContext || excerpt;
   lastTranslateCfi = selCfi || "";
+  const wordInput = $("#translate-vocab-word");
+  if (wordInput) wordInput.value = defaultVocabPhrase(excerpt);
   hideSelPop(); hideNotePop(); $("#dict-pop").hidden = true; $("#ai-passage-pop").hidden = true; $("#quote-pop").hidden = true;
   $("#translate-pop").hidden = false;
   runTranslate(lastTranslateText);
 };
 $("#translate-save-vocab")?.addEventListener("click", () => {
-  if (!lastTranslateText || !lastTranslateResult) return;
+  const wordInput = $("#translate-vocab-word");
+  const word = (wordInput ? wordInput.value : defaultVocabPhrase(lastTranslateText)).trim().slice(0, 200);
+  if (!word) { wordInput?.focus(); return; }
   saveVocabEntry({
-    word: lastTranslateText.slice(0, 200),
-    translation: lastTranslateResult,
+    word,
+    translation: lastTranslateResult || "",
     target_lang: $("#translate-lang").value,
     context_sentence: lastTranslateContext,
     book_id: Number(rawId),
@@ -781,7 +800,12 @@ function renderAnnoList() {
   const items = [...annos.values()].sort((a, b) => a.id - b.id);
   const hasOwn = items.some((a) => a.is_own !== false);
   $("#anno-export").hidden = $("#anno-export-obsidian").hidden = !hasOwn;
-  if (!items.length) { list.append(Object.assign(document.createElement("div"), { className: "anno-empty", textContent: "No highlights yet." })); return; }
+  if (!items.length) {
+    const emptyMsg = !readerFormat.supportsAnnotations && readerFormat.supportsBookmarks
+      ? "No bookmarks yet." : "No highlights yet.";
+    list.append(Object.assign(document.createElement("div"), { className: "anno-empty", textContent: emptyMsg }));
+    return;
+  }
   for (const a of items) {
     const row = document.createElement("div");
     row.className = "anno-row";
@@ -791,7 +815,13 @@ function renderAnnoList() {
     wrap.className = "anno-label-wrap";
     const label = document.createElement("span");
     label.className = "anno-label";
-    let txt = a.kind === "bookmark" ? "🔖 Bookmark" : (a.text || a.note || "Highlight");
+    let txt;
+    if (a.kind === "bookmark") {
+      const cbzIdx = !readerFormat.supportsAnnotations ? parseCbzPageIndex(a.cfi) : null;
+      txt = cbzIdx != null ? `🔖 Page ${cbzIdx + 1}` : "🔖 Bookmark";
+    } else {
+      txt = a.text || a.note || "Highlight";
+    }
     if (a.note && a.text) txt = `${a.text.slice(0, 60)} — ${a.note.slice(0, 60)}`;
     label.textContent = txt;
     wrap.append(label);
@@ -927,10 +957,69 @@ $("#search-input").onkeydown = (e) => {
 };
 $("#search-go").onclick = runSearch;
 
-/* ---- read aloud (TTS, reflow formats; speak per sentence fragment) ---- */
+/* ---- read aloud (TTS: reflow + PDF; speak per sentence with Neural lookahead) ---- */
+const NEURAL_LOOKAHEAD = 2;
 let tts = null, ttsOn = false, ttsVoice = null, ttsGen = 0, ttsLastDoc = null;
 let neuralTtsAvailable = false, ttsAudio = null, ttsAbort = null, ttsObjectUrl = null, ttsPaused = false, ttsLastSsml = "";
+let neuralQueue = [], neuralSectionDone = false, neuralPrefetching = false;
+let pdfTts = null;  // { pageIndex, chunks, chunkIdx }
 const neuralTtsActive = () => neuralTtsAvailable && !!$("#tts-neural")?.checked;
+
+function splitTextIntoSentences(text, maxLen = 400) {
+  const clean = String(text || "").replace(/\s+/g, " ").trim();
+  if (!clean) return [];
+  const raw = clean.split(/(?<=[.!?…])\s+/).map((s) => s.trim()).filter(Boolean);
+  const out = [];
+  for (const part of raw) {
+    if (part.length <= maxLen) { out.push(part); continue; }
+    let rest = part;
+    while (rest.length > maxLen) {
+      const slice = rest.slice(0, maxLen);
+      const sp = slice.lastIndexOf(" ");
+      const cut = sp >= Math.floor(maxLen * 0.4) ? sp : maxLen;
+      out.push(rest.slice(0, cut).trim());
+      rest = rest.slice(cut).trim();
+    }
+    if (rest) out.push(rest);
+  }
+  return out;
+}
+
+function ssmlToText(ssml) {
+  if (!ssml) return "";
+  return new DOMParser().parseFromString(ssml, "application/xml")
+    .documentElement.textContent.replace(/\s+/g, " ").trim();
+}
+
+function currentPdfPageIndex() {
+  const idx = view?.renderer?.index;
+  if (typeof idx === "number" && idx >= 0) return idx;
+  const parsed = parseInt($("#page-jump")?.value || "1", 10);
+  return Number.isFinite(parsed) && parsed >= 1 ? parsed - 1 : 0;
+}
+
+function clearNeuralQueue() {
+  for (const item of neuralQueue) {
+    try { item.controller?.abort(); } catch {}
+  }
+  neuralQueue = [];
+  neuralSectionDone = false;
+  neuralPrefetching = false;
+}
+
+function refreshNeuralQueueAudio() {
+  const pending = neuralQueue.splice(0);
+  for (const item of pending) {
+    try { item.controller?.abort(); } catch {}
+    enqueueNeuralItem({
+      text: item.text,
+      ssml: item.ssml,
+      range: item.range,
+      pageIndex: item.pageIndex,
+      alreadyHighlighted: item.alreadyHighlighted,
+    });
+  }
+}
 
 async function initNeuralTts() {
   try {
@@ -961,6 +1050,7 @@ $("#tts-neural")?.addEventListener("change", (e) => {
 });
 $("#tts-neural-voice")?.addEventListener("change", (e) => {
   lsSet("reader-tts-neural-voice", e.target.value);
+  if (ttsOn && neuralTtsActive()) refreshNeuralQueueAudio();
 });
 
 function populateVoices() {
@@ -988,6 +1078,8 @@ if (typeof speechSynthesis !== "undefined") {
 function ttsStop() {
   ttsGen++; ttsLastDoc = null; ttsPaused = false; ttsLastSsml = "";
   ttsAbort?.abort(); ttsAbort = null;
+  clearNeuralQueue();
+  pdfTts = null;
   if (ttsAudio) {
     ttsAudio.pause();
     ttsAudio.onended = null;
@@ -1019,22 +1111,101 @@ function ttsHighlight(range) {  // sentence-level outline via the section overla
   } catch {}
 }
 
-async function speakSSMLNeural(text, gen) {
-  ttsAbort?.abort();
-  ttsAbort = new AbortController();
+async function fetchNeuralBlob(text, signal) {
   const rate = +(lsGet("reader-tts-rate") || 1);
   const voice = $("#tts-neural-voice")?.value || "";
-  try {
-    const r = await transport.fetchRaw("/api/tts", {
-      method: "POST",
-      signal: ttsAbort.signal,
-      json: { text: text.slice(0, 2000), voice, speed: Math.min(2, Math.max(0.5, rate)) },
-    });
-    if (!r.ok) {
-      const err = await r.json().catch(() => ({}));
-      throw new Error(err.detail || `HTTP ${r.status}`);
+  const r = await transport.fetchRaw("/api/tts", {
+    method: "POST",
+    signal,
+    json: { text: text.slice(0, 2000), voice, speed: Math.min(2, Math.max(0.5, rate)) },
+  });
+  if (!r.ok) {
+    const err = await r.json().catch(() => ({}));
+    throw new Error(err.detail || `HTTP ${r.status}`);
+  }
+  return r.blob();
+}
+
+function enqueueNeuralItem(item) {
+  const controller = new AbortController();
+  const entry = {
+    ...item,
+    controller,
+    blobPromise: fetchNeuralBlob(item.text, controller.signal),
+  };
+  // Prevent unhandled rejection if aborted or failed before play() awaits it
+  entry.blobPromise.catch(() => {});
+  neuralQueue.push(entry);
+  return entry;
+}
+
+async function pullNextPdfItem(gen) {
+  if (!pdfTts || !view?.book?.getPageText) return null;
+  const total = view.book.sections?.length || 0;
+  while (pdfTts && pdfTts.pageIndex < total) {
+    if (gen !== ttsGen) return null;
+    if (pdfTts.chunkIdx < pdfTts.chunks.length) {
+      const text = pdfTts.chunks[pdfTts.chunkIdx++];
+      return { text, range: null, pageIndex: pdfTts.pageIndex, alreadyHighlighted: false };
     }
-    const blob = await r.blob();
+    const raw = await view.book.getPageText(pdfTts.pageIndex).catch(() => "");
+    if (!pdfTts || gen !== ttsGen) return null;
+    const chunks = splitTextIntoSentences(raw);
+    if (chunks.length) {
+      pdfTts.chunks = chunks;
+      pdfTts.chunkIdx = 1;
+      return { text: chunks[0], range: null, pageIndex: pdfTts.pageIndex, alreadyHighlighted: false };
+    }
+    pdfTts.pageIndex++;
+    pdfTts.chunks = [];
+    pdfTts.chunkIdx = 0;
+  }
+  return null;
+}
+
+function pullNextReflowItem(shouldHighlight) {
+  if (!tts) return null;
+  for (let i = 0; i < 16; i++) {
+    const ssml = tts.next(false, shouldHighlight);
+    if (!ssml) return null;
+    const text = ssmlToText(ssml);
+    if (text) return { text, ssml, range: tts.currentRange, pageIndex: null, alreadyHighlighted: shouldHighlight };
+  }
+  return null;
+}
+
+async function fillNeuralPrefetch(gen) {
+  if (neuralPrefetching || !ttsOn || gen !== ttsGen || neuralSectionDone) return;
+  neuralPrefetching = true;
+  try {
+    while (ttsOn && gen === ttsGen && !neuralSectionDone && neuralQueue.length < NEURAL_LOOKAHEAD) {
+      const next = readerFormat.isPdf
+        ? await pullNextPdfItem(gen)
+        : pullNextReflowItem(false);
+      if (!ttsOn || gen !== ttsGen) return;
+      if (!next) {
+        neuralSectionDone = true;
+        break;
+      }
+      enqueueNeuralItem(next);
+    }
+  } finally {
+    neuralPrefetching = false;
+  }
+}
+
+async function playNeuralEntry(entry, gen) {
+  ttsAbort = entry.controller;
+  if (entry.range && !entry.alreadyHighlighted) {
+    try { tts?.highlight?.(entry.range.cloneRange()); } catch {}
+  }
+  if (entry.pageIndex != null && entry.pageIndex !== currentPdfPageIndex()) {
+    view?.goTo?.({ index: entry.pageIndex }).catch(() => {});
+  }
+  // Immediately start prefetching the next 1–2 sentences while current audio loads/plays
+  fillNeuralPrefetch(gen);
+  try {
+    const blob = await entry.blobPromise;
     if (!ttsOn || gen !== ttsGen) return;
     if (ttsObjectUrl) URL.revokeObjectURL(ttsObjectUrl);
     ttsObjectUrl = URL.createObjectURL(blob);
@@ -1044,7 +1215,7 @@ async function speakSSMLNeural(text, gen) {
     audio.onended = () => {
       if (ttsAudio === curAudio) ttsAudio = null;
       if (ttsObjectUrl) { URL.revokeObjectURL(ttsObjectUrl); ttsObjectUrl = null; }
-      if (ttsOn && ttsAudio === null) ttsUtterNext();
+      if (ttsOn && gen === ttsGen && ttsAudio === null) ttsUtterNext();
     };
     audio.onerror = () => {
       if (ttsAudio === curAudio) ttsShowError("Neural TTS audio playback failed.");
@@ -1056,15 +1227,17 @@ async function speakSSMLNeural(text, gen) {
   }
 }
 
-function speakSSML(ssml) {
-  if (!ttsOn || !ssml) return;  // section done — onend chain advances the book
-  ttsLastSsml = ssml;
-  const text = new DOMParser().parseFromString(ssml, "application/xml")
-    .documentElement.textContent.replace(/\s+/g, " ").trim();
-  if (!text) { ttsUtterNext(); return; }
-  if (neuralTtsActive()) {
-    speakSSMLNeural(text, ttsGen);
-    return;
+async function speakSSMLNeural(text, gen, { range = null, pageIndex = null, alreadyHighlighted = false } = {}) {
+  clearNeuralQueue();
+  const entry = enqueueNeuralItem({ text, range, pageIndex, alreadyHighlighted });
+  neuralQueue.shift();
+  await playNeuralEntry(entry, gen);
+}
+
+function speakTextWebSpeech(text, { pageIndex = null } = {}) {
+  if (!ttsOn || !text) { ttsUtterNext(); return; }
+  if (pageIndex != null && pageIndex !== currentPdfPageIndex()) {
+    view?.goTo?.({ index: pageIndex }).catch(() => {});
   }
   const u = new SpeechSynthesisUtterance(text);
   u.rate = +(lsGet("reader-tts-rate") || 1);
@@ -1091,6 +1264,18 @@ function speakSSML(ssml) {
   speechSynthesis.speak(u);
 }
 
+function speakSSML(ssml, { range = null, alreadyHighlighted = false } = {}) {
+  if (!ttsOn || !ssml) return;  // section done — onend chain advances the book
+  ttsLastSsml = ssml;
+  const text = ssmlToText(ssml);
+  if (!text) { ttsUtterNext(); return; }
+  if (neuralTtsActive()) {
+    speakSSMLNeural(text, ttsGen, { range: range ?? tts?.currentRange ?? null, alreadyHighlighted });
+    return;
+  }
+  speakTextWebSpeech(text);
+}
+
 function ttsShowError(msg) {
   ttsStop();
   clearTimeout(speakSSML.watchdog);
@@ -1102,59 +1287,114 @@ function ttsShowError(msg) {
   setTimeout(() => el.remove(), 8000);
 }
 
-function ttsUtterNext() {
-  if (!ttsOn || !tts) return;
+async function ttsUtterNext() {
+  if (!ttsOn) return;
   clearTimeout(speakSSML.watchdog);  // section advance may take >5s — not a failure
-  const paused = neuralTtsActive() ? ttsPaused : (typeof speechSynthesis !== "undefined" && speechSynthesis.paused);
-  const ssml = tts.next(paused);
+  const gen = ttsGen;
+  if (neuralTtsActive()) {
+    ttsPaused = false;
+    if (neuralQueue.length) {
+      const entry = neuralQueue.shift();
+      await playNeuralEntry(entry, gen);
+      return;
+    }
+    if (readerFormat.isPdf) {
+      const next = await pullNextPdfItem(gen);
+      if (!ttsOn || gen !== ttsGen) return;
+      if (!next) { ttsStop(); return; }
+      const entry = enqueueNeuralItem(next);
+      neuralQueue.shift();
+      await playNeuralEntry(entry, gen);
+      return;
+    }
+    if (!tts) return;
+    if (neuralSectionDone) {
+      neuralSectionDone = false;
+      ttsLastDoc = view.renderer.getContents?.()[0]?.doc || null;
+      view.next().then(() => ttsReinit(gen)).catch(() => ttsStop());
+      return;
+    }
+    const next = pullNextReflowItem(true);
+    if (!next) {
+      ttsLastDoc = view.renderer.getContents?.()[0]?.doc || null;
+      view.next().then(() => ttsReinit(gen)).catch(() => ttsStop());
+      return;
+    }
+    ttsLastSsml = next.ssml || "";
+    const entry = enqueueNeuralItem(next);
+    neuralQueue.shift();
+    await playNeuralEntry(entry, gen);
+    return;
+  }
+  if (readerFormat.isPdf) {
+    const next = await pullNextPdfItem(gen);
+    if (!ttsOn || gen !== ttsGen) return;
+    if (!next) { ttsStop(); return; }
+    speakTextWebSpeech(next.text, { pageIndex: next.pageIndex });
+    return;
+  }
+  if (!tts) return;
+  const paused = typeof speechSynthesis !== "undefined" && speechSynthesis.paused;
+  const ssml = tts.next(paused, true);
   if (!ssml) {  // fragment list done — try the next section
     ttsLastDoc = view.renderer.getContents?.()[0]?.doc || null;
-    const gen = ttsGen;
     view.next().then(() => ttsReinit(gen)).catch(() => ttsStop());
     return;
   }
-  if (paused && !neuralTtsActive() && typeof speechSynthesis !== "undefined") speechSynthesis.resume();
+  if (paused && typeof speechSynthesis !== "undefined") speechSynthesis.resume();
   ttsPaused = false;
-  speakSSML(ssml);
+  speakSSML(ssml, { range: tts.currentRange, alreadyHighlighted: true });
 }
 
-async function ttsReinit(gen = ttsGen) {  // rebuild for the section that just opened
+async function ttsReinit(gen = ttsGen, { fromCurrent = false } = {}) {  // rebuild for the section that just opened
   if (!ttsOn || !view || gen !== ttsGen) return;
+  if (readerFormat.isPdf) {
+    clearNeuralQueue();
+    pdfTts = { pageIndex: currentPdfPageIndex(), chunks: [], chunkIdx: 0 };
+    await ttsUtterNext();
+    return;
+  }
   await new Promise(r => setTimeout(r, 300));  // let the renderer settle
   if (!ttsOn || !view || gen !== ttsGen) return;
   const curDoc = view.renderer.getContents?.()[0]?.doc || null;
   if (ttsLastDoc !== null && curDoc === ttsLastDoc) { ttsStop(); return; }  // end of book
   ttsLastDoc = null;
+  clearNeuralQueue();
   await view.initTTS("sentence", ttsHighlight).catch(() => {});
   if (!ttsOn || !view || gen !== ttsGen) return;
   tts = view.tts;
   if (tts && ttsOn) {
-    const ssml = tts.start();
-    if (ssml) speakSSML(ssml);
+    let ssml;
+    const locRange = fromCurrent ? view.lastLocation?.range : null;
+    if (locRange && curDoc && locRange.commonAncestorContainer?.ownerDocument === curDoc) {
+      try { ssml = tts.from(locRange); } catch { ssml = null; }
+    }
+    if (!ssml) ssml = tts.start();
+    if (ssml) speakSSML(ssml, { range: tts.currentRange, alreadyHighlighted: true });
     else ttsUtterNext();
   }
   else if (ttsOn) ttsStop();
 }
 
 $("#btn-tts").onclick = async () => {
-  if (view.isFixedLayout) return;
+  if (view.isFixedLayout && !readerFormat.isPdf) return;
   if (neuralTtsActive()) {
     if (ttsOn) {
       ttsGen++;
-      ttsAbort?.abort();
       if (ttsAudio && !ttsAudio.paused) ttsAudio.pause();
+      else ttsAbort?.abort();
       ttsPaused = true;
       ttsOn = false;
       $("#btn-tts").textContent = "▶";
       $("#btn-tts").setAttribute("aria-label", "Resume reading");
       return;
     }
-    if (ttsPaused && tts) {
+    if (ttsPaused && (tts || pdfTts)) {
       ttsPaused = false;
       ttsOn = true;
       $("#btn-tts").textContent = "⏸";
       $("#btn-tts").setAttribute("aria-label", "Pause reading");
-      if (ttsAudio) { ttsAudio.play().catch(() => ttsUtterNext()); }
+      if (ttsAudio) { ttsAudio.play().catch(() => ttsUtterNext()); fillNeuralPrefetch(ttsGen); }
       else if (ttsLastSsml) { speakSSML(ttsLastSsml); }
       else { ttsUtterNext(); }
       return;
@@ -1166,7 +1406,7 @@ $("#btn-tts").onclick = async () => {
     $("#btn-tts").textContent = "⏸";
     $("#btn-tts").setAttribute("aria-label", "Pause reading");
     $("#btn-tts-stop").hidden = false;
-    await ttsReinit(gen);
+    await ttsReinit(gen, { fromCurrent: true });
     return;
   }
   if (typeof speechSynthesis === "undefined") return;
@@ -1178,7 +1418,7 @@ $("#btn-tts").onclick = async () => {
     $("#btn-tts").setAttribute("aria-label", "Resume reading");
     return;
   }  // pause keeps the fragment position
-  if (speechSynthesis.paused && tts) {
+  if (speechSynthesis.paused && (tts || pdfTts)) {
     speechSynthesis.resume();
     ttsOn = true;
     $("#btn-tts").textContent = "⏸";
@@ -1196,7 +1436,7 @@ $("#btn-tts").onclick = async () => {
   $("#btn-tts").setAttribute("aria-label", "Pause reading");
   $("#btn-tts-stop").hidden = false;
   try { speechSynthesis.speak(new SpeechSynthesisUtterance(" ")); } catch {}
-  await ttsReinit(gen);
+  await ttsReinit(gen, { fromCurrent: true });
 };
 
 $("#btn-tts-stop").onclick = ttsStop;
@@ -1243,10 +1483,15 @@ async function openFoliate(file) {
   applyStyles();
   applyLayout();
   $("#zone-left").hidden = $("#zone-center").hidden = $("#zone-right").hidden = false;
-  $("#type-wrap").hidden = view.isFixedLayout;  // typography controls are reflow-only
+  $("#type-wrap").hidden = view.isFixedLayout && !readerFormat.isPdf;  // PDF keeps layout + TTS + profile status
+  document.querySelectorAll("#type-panel .reflow-only").forEach((el) => { el.hidden = view.isFixedLayout; });
   $("#btn-search").hidden = !readerFormat.supportsSearch;  // reflow + PDF text search (CBZ hidden)
-  $("#btn-tts").hidden = view.isFixedLayout;  // TTS reads text — reflow only
+  $("#btn-tts").hidden = view.isFixedLayout && !readerFormat.isPdf;  // TTS supports reflow + PDF (CBZ hidden)
   $("#btn-tts-stop").hidden = true;  // shown only while TTS is active
+  if (!readerFormat.supportsAnnotations && readerFormat.supportsBookmarks) {
+    const headLabel = $("#anno-head span");
+    if (headLabel) headLabel.textContent = "Bookmarks";
+  }
 
   // TOC (EPUB nav + PDF outline both land here; drawer + hidden synced select)
   const toc = view.book.toc || [];
@@ -1481,6 +1726,7 @@ $("#tts-rate-val").textContent = `${savedRate}×`;
 $("#tts-rate").oninput = (e) => {
   lsSet("reader-tts-rate", e.target.value);
   $("#tts-rate-val").textContent = `${e.target.value}×`;
+  if (ttsOn && neuralTtsActive()) refreshNeuralQueueAudio();
 };
 $("#tts-voice").onchange = (e) => {
   lsSet("reader-tts-voice", e.target.value);

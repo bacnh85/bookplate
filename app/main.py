@@ -8,6 +8,7 @@ import re
 import sqlite3
 import tempfile
 import time
+import unicodedata
 from contextlib import asynccontextmanager, suppress
 from datetime import datetime
 from pathlib import Path
@@ -1440,12 +1441,37 @@ def _build_ai_chat_inputs(req: ChatReq, user_id: int):
     return system, msgs, search_store, search_notebook
 
 
+def _clean_define_word(word: str) -> str:
+    raw = unicodedata.normalize("NFC", (word or "").strip())
+    if any(unicodedata.category(ch).startswith("C") for ch in raw):
+        return ""
+    chars = list(raw)
+    start = 0
+    while start < len(chars) and not (
+        unicodedata.category(chars[start]).startswith("L") or chars[start] == "-"
+    ):
+        start += 1
+    end = len(chars)
+    while end > start and not (
+        unicodedata.category(chars[end - 1]).startswith(("L", "M")) or chars[end - 1] == "-"
+    ):
+        end -= 1
+    clean = "".join(chars[start:end]).strip("-").lower()
+    if not clean or len(clean) > 64 or not any(unicodedata.category(ch).startswith("L") for ch in clean):
+        return ""
+    return clean
+
+
 @app.get("/api/define")
 async def define_word(word: str, user=UserDep):
-    """Server-proxied English dictionary lookup so reader CSP stays connect-src 'self'."""
-    clean = re.sub(r"^[^A-Za-z-]+|[^A-Za-z-]+$", "", word.strip()).lower()
-    if not clean or len(clean) > 64 or not re.fullmatch(r"[a-z-]+", clean):
+    """Server-proxied English dictionary lookup so reader CSP stays connect-src 'self'.
+    Non-ASCII words (Vietnamese, accented European, CJK, Cyrillic) return empty meanings
+    gracefully so the reader can still save them directly to Vocabulary."""
+    clean = _clean_define_word(word)
+    if not clean:
         raise HTTPException(400, "invalid word")
+    if not clean.isascii() or not re.fullmatch(r"[a-z-]+", clean):
+        return {"word": clean, "meanings": []}
     import json as _json
     raw = await fetch_bytes(f"https://api.dictionaryapi.dev/api/v2/entries/en/{quote(clean)}", max_bytes=262144)
     if not raw:

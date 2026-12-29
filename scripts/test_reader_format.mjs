@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import {
   parsePdfCfi,
+  parseCbzPageIndex,
   pdfHighlightClass,
   buildPdfSearchRegex,
   getPdfTextOffset,
@@ -245,18 +246,21 @@ assert.equal(buildPdfSearchRegex("   "), null);
   assert.equal(reflow.kind, "reflow");
   assert.equal(reflow.isPdf, false);
   assert.equal(reflow.supportsAnnotations, true);
+  assert.equal(reflow.supportsBookmarks, true);
   assert.equal(reflow.supportsSearch, true);
 
   const pdf = createReaderFormat({ ext: "pdf", isFixedLayout: true, view: {} });
   assert.equal(pdf.kind, "pdf");
   assert.equal(pdf.isPdf, true);
   assert.equal(pdf.supportsAnnotations, true);
+  assert.equal(pdf.supportsBookmarks, true);
   assert.equal(pdf.supportsSearch, true);
 
   const cbz = createReaderFormat({ ext: "cbz", isFixedLayout: true, view: {} });
   assert.equal(cbz.kind, "fixed-image");
   assert.equal(cbz.isPdf, false);
   assert.equal(cbz.supportsAnnotations, false);
+  assert.equal(cbz.supportsBookmarks, true);
   assert.equal(cbz.supportsSearch, false);
 }
 
@@ -694,6 +698,7 @@ assert.equal(buildPdfSearchRegex("   "), null);
   assert.equal(noopDefault.kind, "none");
   assert.equal(noopDefault.isPdf, false);
   assert.equal(noopDefault.supportsAnnotations, false);
+  assert.equal(noopDefault.supportsBookmarks, false);
   assert.equal(noopDefault.supportsSearch, false);
   assert.equal(noopDefault.captureSelection({}, {}), null);
   assert.deepEqual(await noopDefault.openAtDeepLink("t", "fb"), { jumped: false });
@@ -702,11 +707,24 @@ assert.equal(buildPdfSearchRegex("   "), null);
   assert.equal(noopPdf.isPdf, true);
 
   const inits = [];
+  const went = [];
   const fmt = createReaderFormat({
     ext: "cbz",
     isFixedLayout: true,
-    view: { init: async (opts) => inits.push(opts) },
+    view: {
+      book: { sections: [{}, {}, {}, {}] },
+      init: async (opts) => inits.push(opts),
+      goTo: async (target) => went.push(target),
+      resolveNavigation: (t) => (t === "epubcfi(/6/6!)" ? { index: 2 } : null),
+    },
   });
+  assert.equal(parseCbzPageIndex("cbz:p0"), 0);
+  assert.equal(parseCbzPageIndex("cbz:p3"), 3);
+  assert.equal(parseCbzPageIndex("epubcfi(/6/2!)"), 0);
+  assert.equal(parseCbzPageIndex("epubcfi(/6/6!)"), 2);
+  assert.equal(parseCbzPageIndex("epubcfi(/6/3!)"), null);
+  assert.equal(parseCbzPageIndex("invalid"), null);
+
   fmt.drawAnnotation({ cfi: "x", kind: "highlight" });
   fmt.removeAnnotation("x");
   fmt.redrawAnnotation({ cfi: "x" });
@@ -719,6 +737,15 @@ assert.equal(buildPdfSearchRegex("   "), null);
   assert.equal(fmt.captureSelection({ index: 0 }, {}), null);
   assert.deepEqual(await fmt.openAtDeepLink("target", "fallback"), { jumped: false });
   assert.deepEqual(inits, [{ lastLocation: "fallback" }]);
+  assert.deepEqual(await fmt.openAtDeepLink("cbz:p2", "fallback"), { jumped: true });
+  assert.deepEqual(went.at(-1), { index: 2 });
+  assert.deepEqual(await fmt.openAtDeepLink("cbz:p99", "fallback"), { jumped: false });
+  assert.deepEqual(await fmt.openAtDeepLink("epubcfi(/6/6!)", "fallback"), { jumped: true });
+  assert.deepEqual(went.at(-1), { index: 2 });
+  await fmt.jumpToAnnotation("cbz:p1");
+  assert.deepEqual(went.at(-1), { index: 1 });
+  await fmt.jumpToAnnotation("epubcfi(/6/8!)");
+  assert.deepEqual(went.at(-1), { index: 3 });
   assert.deepEqual(await fmt.search("anything"), { count: 0, capped: false });
   fmt.clearSearch();
 }

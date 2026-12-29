@@ -155,12 +155,12 @@ body:not(.chrome-hidden) #peek { visibility: hidden; }
   #translate-lang { font-size: var(--fs-sm); }
   #cbz-rtl-wrap { display: inline-flex; align-items: center; gap: 4px; cursor: pointer; }
   #profile-status { font-size: var(--fs-sm); color: var(--ink-soft); text-align: right; }
-  #note-text, #note-tags {
+  #note-text, #note-tags, #translate-vocab-word {
     width: 100%; box-sizing: border-box; font: inherit; color: var(--ink); background: var(--paper);
     border: 1px solid var(--line); border-radius: var(--r-sm); padding: 8px;
   }
   #note-text { resize: vertical; }
-  #note-tags { font-size: var(--fs-sm); padding: 6px 8px; }
+  #note-tags, #translate-vocab-word { font-size: var(--fs-sm); padding: 6px 8px; }
   .anno-tags { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 2px; }
   .anno-tag { font-size: 0.7rem; color: var(--ink-soft); background: var(--paper); border: 1px solid var(--line);
     border-radius: 999px; padding: 1px 6px; }
@@ -306,8 +306,9 @@ body:not(.chrome-hidden) #peek { visibility: hidden; }
       <button id="translate-close" type="button" aria-label="Close">×</button>
     </div>
     <div class="pop-body" id="translate-body"></div>
+    <input id="translate-vocab-word" type="text" maxlength="200" placeholder="Word or phrase to save…" aria-label="Word or phrase to save to vocabulary">
     <div class="pop-row">
-      <button id="translate-save-vocab" type="button" hidden>+ Save to Vocab</button>
+      <button id="translate-save-vocab" type="button">+ Save to Vocab</button>
       <button id="translate-retry" type="button">Retry</button>
     </div>
   </div>
@@ -355,25 +356,25 @@ body:not(.chrome-hidden) #peek { visibility: hidden; }
   <span id="type-wrap">
     <button id="type-btn" type="button" aria-label="Typography">Aa</button>
     <div id="type-panel" hidden>
-      <label>Font <select id="font-family">
+      <label class="reflow-only">Font <select id="font-family">
         <option value="literata">Literata</option>
         <option value="georgia">Georgia</option>
         <option value="sans">Sans</option>
       </select></label>
-      <label>Size <span class="row">
+      <label class="reflow-only">Size <span class="row">
         <button class="btn-ghost" id="font-dec" type="button" aria-label="Smaller text">A−</button>
         <button class="btn-ghost" id="font-inc" type="button" aria-label="Larger text">A+</button>
       </span></label>
-      <label>Leading <select id="line-height">
+      <label class="reflow-only">Leading <select id="line-height">
         <option value="1.5">Tight</option>
         <option value="1.6">Normal</option>
         <option value="1.8">Loose</option>
       </select></label>
-      <label>Alignment <select id="align">
+      <label class="reflow-only">Alignment <select id="align">
         <option value="justify">Justified</option>
         <option value="left">Left</option>
       </select></label>
-      <label>Margin <select id="page-margin">
+      <label class="reflow-only">Margin <select id="page-margin">
       <option value="16px">Narrow</option>
       <option value="32px">Normal</option>
       <option value="64px">Wide</option>

@@ -165,6 +165,10 @@ class TtsReq(BaseModel):
     speed: float = Field(default=1.0, ge=0.5, le=2.0)
 
 
+TTS_RATE_LIMIT = 240
+TTS_RATE_WINDOW = 60
+
+
 @router.post("/tts")
 async def synthesize_tts(req: TtsReq, user=UserDep):
     text = req.text.strip()
@@ -172,8 +176,8 @@ async def synthesize_tts(req: TtsReq, user=UserDep):
         raise HTTPException(422, "text must not be blank")
 
     rl_key = str(user["id"])
-    auth.check_rate_limit("tts", rl_key, 60, 60)
-    auth.record_attempt("tts", rl_key, 60)
+    auth.check_rate_limit("tts", rl_key, TTS_RATE_LIMIT, TTS_RATE_WINDOW)
+    auth.record_attempt("tts", rl_key, TTS_RATE_WINDOW)
 
     configured, base, key, model, default_voice = _tts_cfg()
     if not configured:
