@@ -1,7 +1,8 @@
 /* Headless AI Assistant & Action Card controller — zero-dependency vanilla ESM.
    Consumes streamed replies strictly through injected Client Transport, owns
-   bounded conversation history persistence, abort & generation guards,
-   Action Card state transitions across all 6 card types, and session reset. */
+   bounded conversation history persistence (including Action Cards), abort &
+   generation guards, live tool-status progress, error retry, Action Card state
+   transitions across all 9 card types, batch applyAll(), and session reset. */
 
 export const AI_HISTORY_STORAGE_KEY = "ai-history";
 export const AI_HISTORY_LIMIT = 20;
@@ -11,6 +12,9 @@ const KNOWN_ACTION_TYPES = new Set([
   "queue",
   "collection_create",
   "collection_add",
+  "collection_remove",
+  "wishlist_add",
+  "journal_update",
   "remetadata",
   "refetch_cover",
   "update_meta",
@@ -23,7 +27,13 @@ function loadHistory(storage) {
     if (!Array.isArray(saved)) return [];
     return saved
       .filter((m) => m && (m.role === "user" || m.role === "assistant") && typeof m.content === "string")
-      .slice(-AI_HISTORY_LIMIT);
+      .slice(-AI_HISTORY_LIMIT)
+      .map((m) => {
+        if (m.role === "assistant" && Array.isArray(m.actions) && m.actions.length) {
+          return { role: m.role, content: m.content, actions: m.actions };
+        }
+        return { role: m.role, content: m.content };
+      });
   } catch {
     return [];
   }
@@ -35,6 +45,7 @@ export function createAiAssistant({
   storage = null,
   onCollectionsChanged = null,
   onShelfChanged = null,
+  onWishlistChanged = null,
 } = {}) {
   if (!transport || typeof transport.request !== "function" || typeof transport.streamSSE !== "function") {
     throw new TypeError("createAiAssistant requires a transport with request() and streamSSE()");
@@ -46,48 +57,60 @@ export function createAiAssistant({
   let nextId = 1;
   const uid = (prefix) => `${prefix}-${nextId++}`;
 
-  let history = loadHistory(storage);
-  let messages = history.map((m) => ({
-    id: uid("msg"),
-    role: m.role,
-    content: m.content,
-    streaming: false,
-    stopped: false,
-    actions: [],
-  }));
-  let pending = false;
-  let typing = false;
-  let error = "";
-  let activeCtrl = null;
-  let streamGen = 0;
-  let sessionGen = 0;
   const actionMap = new Map();
-  const listeners = new Set();
 
-  function createActionCard(a) {
+  function createActionCard(a, persisted = null) {
     if (!a || !KNOWN_ACTION_TYPES.has(a.type)) return null;
     const id = uid("act");
     let label = "";
     let subtitle = "";
     let applyLabel = "Apply";
     let meta = null;
+    let source = "";
+    let inLibrary = false;
+    let bookId = null;
+
     if (a.type === "queue") {
       label = String(a.name || a.id || "");
       subtitle = [a.authors, String(a.extension || "").toUpperCase(), a.size].filter(Boolean).join(" · ");
       applyLabel = "Add to queue";
-    } else if (a.type === "collection_create" || a.type === "collection_add") {
+      source = String(a.source || "");
+      inLibrary = Boolean(a.in_library);
+      bookId = a.book_id ?? null;
+    } else if (a.type === "collection_create" || a.type === "collection_add" || a.type === "collection_remove") {
       const bookIds = Array.isArray(a.book_ids) ? [...a.book_ids] : [];
       const n = bookIds.length;
-      label = a.type === "collection_create"
-        ? `Create collection "${a.name}"${n ? ` with ${n} book${n === 1 ? "" : "s"}` : ""}`
-        : `Add ${n} book${n === 1 ? "" : "s"} to collection #${a.collection_id}`;
-      meta = {
-        cid: a.collection_id,
-        created: false,
-        reused: false,
-        failed: bookIds,
-        total: n,
-      };
+      if (a.type === "collection_create") {
+        label = `Create collection "${a.name}"${n ? ` with ${n} book${n === 1 ? "" : "s"}` : ""}`;
+      } else if (a.type === "collection_add") {
+        label = `Add ${n} book${n === 1 ? "" : "s"} to collection #${a.collection_id}`;
+      } else {
+        label = `Remove ${n} book${n === 1 ? "" : "s"} from collection #${a.collection_id}`;
+        applyLabel = "Remove";
+      }
+      meta = persisted?.meta
+        ? { ...persisted.meta, failed: Array.isArray(persisted.meta.failed) ? [...persisted.meta.failed] : bookIds }
+        : {
+            cid: a.collection_id,
+            created: false,
+            reused: false,
+            failed: bookIds,
+            total: n,
+          };
+    } else if (a.type === "wishlist_add") {
+      label = `Add "${a.title}" to Wishlist`;
+      const seriesPart = a.series ? `${a.series}${a.series_index != null ? ` #${a.series_index}` : ""}` : "";
+      subtitle = [a.authors, seriesPart, a.notes].filter(Boolean).join(" · ");
+      applyLabel = "Add to Wishlist";
+    } else if (a.type === "journal_update") {
+      label = `Update journal for #${a.book_id}`;
+      const parts = [];
+      if (a.status) parts.push(`status: ${a.status}`);
+      if (a.rating != null) parts.push(`rating: ${a.rating}★`);
+      if (a.tags) parts.push(`tags: ${a.tags}`);
+      if (a.review) parts.push("review");
+      subtitle = parts.join(" · ");
+      applyLabel = "Update journal";
     } else if (a.type === "remetadata") {
       label = `Re-fetch metadata for #${a.book_id}${a.query ? ` — hint: "${a.query}"` : ""}`;
     } else if (a.type === "refetch_cover") {
@@ -96,25 +119,29 @@ export function createAiAssistant({
     } else if (a.type === "update_meta") {
       label = "Correct book fields";
     }
+
     const card = {
       id,
       type: a.type,
       action: a,
+      source,
+      inLibrary,
+      bookId,
       label,
       subtitle,
-      applyLabel,
-      status: "idle",
-      resolved: false,
-      dismissed: false,
+      applyLabel: persisted?.applyLabel || applyLabel,
+      status: persisted?.status || "idle",
+      resolved: Boolean(persisted?.resolved),
+      dismissed: Boolean(persisted?.dismissed),
       busy: false,
-      detail: "",
-      reused: false,
+      detail: persisted?.detail || "",
+      reused: Boolean(persisted?.reused),
       diff: null,
-      metaResult: null,
+      metaResult: persisted?.metaResult || null,
     };
     const entry = { card, raw: a, meta };
     actionMap.set(id, entry);
-    if (a.type === "update_meta") {
+    if (a.type === "update_meta" && !card.resolved && !card.dismissed) {
       const sGen = sessionGen;
       const fields = Object.entries(a.fields || {});
       transport.request(`/api/books/${encodeURIComponent(a.book_id)}`).then((b) => {
@@ -140,6 +167,63 @@ export function createAiAssistant({
     return card;
   }
 
+  function serializeCard(card) {
+    const entry = actionMap.get(card.id);
+    const out = {
+      action: card.action,
+      status: card.status,
+      resolved: card.resolved,
+      dismissed: card.dismissed,
+      detail: card.detail,
+      reused: card.reused,
+      applyLabel: card.applyLabel,
+    };
+    if (card.metaResult) out.metaResult = card.metaResult;
+    if (entry?.meta) out.meta = entry.meta;
+    return out;
+  }
+
+  let history = loadHistory(storage);
+  let pending = false;
+  let typing = false;
+  let toolStatus = "";
+  let error = "";
+  let lastFailedPrompt = "";
+  let activeCtrl = null;
+  let streamGen = 0;
+  let sessionGen = 0;
+  const listeners = new Set();
+
+  let messages = history.map((m) => {
+    const cards = m.role === "assistant" && Array.isArray(m.actions)
+      ? m.actions.map((saved) => createActionCard(saved?.action || saved, saved?.action ? saved : null)).filter(Boolean)
+      : [];
+    return {
+      id: uid("msg"),
+      role: m.role,
+      content: m.content,
+      streaming: false,
+      stopped: false,
+      actions: cards,
+    };
+  });
+
+  function persistMessagesHistory() {
+    const next = [];
+    for (const m of messages) {
+      if (m.streaming) continue;
+      if (m.role === "user") {
+        next.push({ role: "user", content: m.content });
+      } else if (m.role === "assistant") {
+        const entry = { role: "assistant", content: m.content };
+        if (m.actions.length) entry.actions = m.actions.map(serializeCard);
+        next.push(entry);
+      }
+    }
+    history = next.slice(-AI_HISTORY_LIMIT);
+    saveHistory();
+  }
+
   async function applyAction(cardId) {
     const entry = actionMap.get(cardId);
     if (!entry) return;
@@ -163,6 +247,31 @@ export function createAiAssistant({
           card.detail = "Queued ✓ — see Downloads";
         }
         card.resolved = true;
+      } else if (a.type === "wishlist_add") {
+        const payload = { title: a.title, source: "ai" };
+        for (const k of ["authors", "isbn", "series", "series_index", "cover_url", "notes"]) {
+          if (a[k] != null && a[k] !== "") payload[k] = a[k];
+        }
+        await transport.request("/api/wishlist", { method: "POST", json: payload });
+        if (isStale()) return;
+        card.status = "done";
+        card.detail = "Added to Wishlist ✓";
+        card.resolved = true;
+        onWishlistChanged?.();
+      } else if (a.type === "journal_update") {
+        const payload = {};
+        for (const k of ["status", "rating", "tags", "review"]) {
+          if (a[k] != null && a[k] !== "") payload[k] = a[k];
+        }
+        await transport.request(`/api/books/${encodeURIComponent(a.book_id)}/meta`, {
+          method: "PUT",
+          json: payload,
+        });
+        if (isStale()) return;
+        card.status = "done";
+        card.detail = "Journal updated ✓";
+        card.resolved = true;
+        onShelfChanged?.();
       } else if (a.type === "collection_create" || a.type === "collection_add") {
         if (a.type === "collection_create" && !meta.created) {
           try {
@@ -205,6 +314,31 @@ export function createAiAssistant({
           card.status = "warn";
           card.applyLabel = "Retry missing";
           card.detail = `${meta.failed.length} of ${meta.total} couldn't be added — not on your shelf?`;
+          card.resolved = false;
+        }
+      } else if (a.type === "collection_remove") {
+        const still = [];
+        for (const bid of meta.failed) {
+          try {
+            await transport.request(
+              `/api/collections/${encodeURIComponent(meta.cid)}/books/${encodeURIComponent(bid)}`,
+              { method: "DELETE" },
+            );
+          } catch {
+            still.push(bid);
+          }
+          if (isStale()) return;
+        }
+        meta.failed = still;
+        onCollectionsChanged?.();
+        if (meta.failed.length === 0) {
+          card.status = "done";
+          card.detail = "Removed ✓";
+          card.resolved = true;
+        } else {
+          card.status = "warn";
+          card.applyLabel = "Retry missing";
+          card.detail = `${meta.failed.length} of ${meta.total} couldn't be removed`;
           card.resolved = false;
         }
       } else if (a.type === "remetadata") {
@@ -252,8 +386,20 @@ export function createAiAssistant({
     } finally {
       if (!isStale()) {
         card.busy = false;
+        persistMessagesHistory();
         notify();
       }
+    }
+  }
+
+  async function applyAll(msgId) {
+    const msg = messages.find((m) => m.id === msgId);
+    if (!msg) return;
+    const sGen = sessionGen;
+    const targets = msg.actions.filter((c) => !c.resolved && !c.dismissed && !c.busy).map((c) => c.id);
+    for (const cid of targets) {
+      if (sGen !== sessionGen) return;
+      await applyAction(cid);
     }
   }
 
@@ -261,6 +407,7 @@ export function createAiAssistant({
     const entry = actionMap.get(cardId);
     if (!entry || entry.card.dismissed) return;
     entry.card.dismissed = true;
+    persistMessagesHistory();
     notify();
   }
 
@@ -279,7 +426,9 @@ export function createAiAssistant({
       history: history.map((m) => ({ ...m })),
       pending,
       typing,
+      toolStatus,
       error,
+      canRetry: Boolean(error && lastFailedPrompt && !pending),
     };
   }
 
@@ -293,16 +442,17 @@ export function createAiAssistant({
     return () => listeners.delete(fn);
   }
 
-  async function send(rawText) {
-    const text = String(rawText ?? "").trim();
-    if (pending || !text) return;
+  async function runStream(text, { appendUser }) {
     const gen = ++streamGen;
     error = "";
-    const userMsg = { id: uid("msg"), role: "user", content: text, streaming: false, stopped: false, actions: [] };
-    messages.push(userMsg);
-    history.push({ role: "user", content: text });
-    history = history.slice(-AI_HISTORY_LIMIT);
-    saveHistory();
+    toolStatus = "";
+    if (appendUser) {
+      const userMsg = { id: uid("msg"), role: "user", content: text, streaming: false, stopped: false, actions: [] };
+      messages.push(userMsg);
+      history.push({ role: "user", content: text });
+      history = history.slice(-AI_HISTORY_LIMIT);
+      saveHistory();
+    }
     pending = true;
     typing = true;
     const ctrl = new AbortController();
@@ -313,9 +463,12 @@ export function createAiAssistant({
     let assistantMsg = null;
     let accText = "";
     try {
+      const outbound = history
+        .slice(-AI_SEND_LIMIT)
+        .map((m) => ({ role: m.role, content: m.content }));
       const stream = transport.streamSSE("/api/ai/chat/stream", {
         method: "POST",
-        json: { messages: history.slice(-AI_SEND_LIMIT) },
+        json: { messages: outbound },
         signal: ctrl.signal,
       });
       for await (const ev of stream) {
@@ -323,8 +476,15 @@ export function createAiAssistant({
         if (ev.type === "error") {
           throw new Error(ev.error || "AI error");
         }
+        if (ev.type === "tool") {
+          toolStatus = String(ev.status || "Running tool…");
+          typing = true;
+          notify();
+          continue;
+        }
         if (ev.type === "delta" && ev.delta) {
           typing = false;
+          toolStatus = "";
           if (!assistantMsg) {
             assistantMsg = {
               id: uid("msg"),
@@ -345,10 +505,13 @@ export function createAiAssistant({
       if (gen !== streamGen) return;
       const reply = finalDone?.reply || accText || "(empty reply)";
       const rawActions = Array.isArray(finalDone?.actions) ? finalDone.actions : [];
-      const cards = rawActions.map(createActionCard).filter(Boolean);
-      history.push({ role: "assistant", content: reply });
+      const cards = rawActions.map((a) => createActionCard(a)).filter(Boolean);
+      const histEntry = { role: "assistant", content: reply };
+      if (cards.length) histEntry.actions = cards.map(serializeCard);
+      history.push(histEntry);
       history = history.slice(-AI_HISTORY_LIMIT);
       saveHistory();
+      lastFailedPrompt = "";
       if (assistantMsg) {
         assistantMsg.content = reply;
         assistantMsg.streaming = false;
@@ -359,6 +522,7 @@ export function createAiAssistant({
     } catch (e) {
       if (gen !== streamGen) return;
       if (e?.name === "AbortError") {
+        lastFailedPrompt = "";
         if (assistantMsg && accText) {
           const stoppedReply = `${accText} (stopped)`;
           assistantMsg.content = stoppedReply;
@@ -375,15 +539,28 @@ export function createAiAssistant({
           messages = messages.filter((m) => m !== assistantMsg);
         }
         error = e?.message || String(e);
+        lastFailedPrompt = text;
       }
     } finally {
       if (gen === streamGen) {
         activeCtrl = null;
         pending = false;
         typing = false;
+        toolStatus = "";
         notify();
       }
     }
+  }
+
+  async function send(rawText) {
+    const text = String(rawText ?? "").trim();
+    if (pending || !text) return;
+    await runStream(text, { appendUser: true });
+  }
+
+  async function retry() {
+    if (pending || !lastFailedPrompt) return;
+    await runStream(lastFailedPrompt, { appendUser: false });
   }
 
   function stop() {
@@ -398,7 +575,9 @@ export function createAiAssistant({
     ctrl?.abort();
     pending = false;
     typing = false;
+    toolStatus = "";
     error = "";
+    lastFailedPrompt = "";
     messages = [];
     history = [];
     actionMap.clear();
@@ -422,10 +601,12 @@ export function createAiAssistant({
 
   return {
     send,
+    retry,
     stop,
     clear,
     resetSession,
     applyAction,
+    applyAll,
     dismissAction,
     getSnapshot,
     subscribe,

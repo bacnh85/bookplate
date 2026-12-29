@@ -580,6 +580,82 @@ def list_tags(user_id: int) -> list[dict]:
     ]
 
 
+def search_library_for_ai(
+    user_id: int,
+    query: str = "",
+    *,
+    status: str | None = None,
+    limit: int = 10,
+) -> list[dict]:
+    """Search across all visible Shelf books for AI Assistant grounding."""
+    clean_q = (query or "").strip()
+    clean_status = status if status in reading_activity.VALID_STATUSES else None
+    lim = max(1, min(25, int(limit or 10)))
+
+    where = [f"b.id IN ({services.visible_book_ids_sql(':uid')})"]
+    params: dict[str, Any] = {"uid": user_id, "lim": lim}
+    if clean_status:
+        where.append("m.status = :status")
+        params["status"] = clean_status
+    if clean_q:
+        terms = services.fts_query(clean_q)
+        like_pat = f"%{clean_q.lower()}%"
+        params["tag_like"] = like_pat
+        if terms:
+            where.append(
+                "(b.id IN (SELECT rowid FROM books_fts WHERE books_fts MATCH :q) "
+                "OR LOWER(COALESCE(m.tags, '')) LIKE :tag_like)"
+            )
+            params["q"] = terms
+        else:
+            where.append(
+                "(LOWER(b.title) LIKE :tag_like OR LOWER(b.authors) LIKE :tag_like "
+                "OR LOWER(COALESCE(b.series, '')) LIKE :tag_like "
+                "OR LOWER(COALESCE(m.tags, '')) LIKE :tag_like)"
+            )
+
+    sql = f"""SELECT b.id, b.title, b.authors, b.series, b.series_index,
+                     b.categories, b.year, b.ext,
+                     m.status AS status, rp.pct AS progress_pct,
+                     m.rating AS rating, COALESCE(m.tags, '') AS tags
+              FROM books b
+              LEFT JOIN reading_progress rp ON rp.book_id=b.id AND rp.user_id=:uid
+              LEFT JOIN user_book_meta m ON m.book_id=b.id AND m.user_id=:uid
+              WHERE {' AND '.join(where)}
+              ORDER BY b.created_at DESC, b.id DESC
+              LIMIT :lim"""
+    with db.conn() as con:
+        rows = con.execute(sql, params).fetchall()
+    out: list[dict] = []
+    for r in rows:
+        item: dict[str, Any] = {
+            "id": r["id"],
+            "title": r["title"],
+            "authors": r["authors"] or "",
+            "ext": r["ext"] or "",
+        }
+        if r["series"]:
+            item["series"] = r["series"]
+        if r["series_index"] is not None:
+            idx = r["series_index"]
+            item["series_index"] = int(idx) if float(idx).is_integer() else idx
+        if r["categories"]:
+            item["categories"] = r["categories"]
+        if r["year"]:
+            item["year"] = r["year"]
+        if r["status"]:
+            item["status"] = r["status"]
+        if r["progress_pct"] is not None:
+            item["progress_pct"] = r["progress_pct"]
+        rating = services.normalize_rating(r["rating"])
+        if rating is not None:
+            item["rating"] = rating
+        if r["tags"]:
+            item["tags"] = r["tags"]
+        out.append(item)
+    return out
+
+
 def list_wishlist(user_id: int) -> list[dict]:
     """List items on `user_id`'s reading wishlist."""
     with db.conn() as con:
