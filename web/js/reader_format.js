@@ -2,7 +2,21 @@
    Re-homes PDF-specific locator, highlight, search, and textLayer helpers. */
 
 const PDF_CFI_RE = /^pdf:p(\d+):o(\d+):(\d+)$/;
+const CBZ_CFI_RE = /^cbz:p(\d+)$/;
+const FAKE_CFI_RE = /^epubcfi\(\/6\/(\d+)!\)$/;
 const PDF_HL_COLORS = new Set(["yellow", "green", "blue", "red"]);
+
+export function parseCbzPageIndex(cfi) {
+  const s = String(cfi || "").trim();
+  const m = CBZ_CFI_RE.exec(s);
+  if (m) return Number(m[1]);
+  const f = FAKE_CFI_RE.exec(s);
+  if (f) {
+    const n = Number(f[1]);
+    return n >= 2 && n % 2 === 0 ? (n / 2) - 1 : null;
+  }
+  return null;
+}
 
 export function parsePdfCfi(cfi) {
   const m = PDF_CFI_RE.exec(String(cfi || ""));
@@ -232,6 +246,7 @@ export function createReflowFormat({
     kind: "reflow",
     isPdf: false,
     supportsAnnotations: true,
+    supportsBookmarks: true,
     supportsSearch: true,
     drawAnnotation,
     removeAnnotation,
@@ -413,6 +428,7 @@ export function createPdfFormat({
     kind: "pdf",
     isPdf: true,
     supportsAnnotations: true,
+    supportsBookmarks: true,
     supportsSearch: true,
     drawAnnotation: () => redrawVisible(),
     removeAnnotation: () => redrawVisible(),
@@ -436,6 +452,7 @@ export function createNoopFormat({ isPdf = false } = {}) {
     kind: "none",
     isPdf,
     supportsAnnotations: false,
+    supportsBookmarks: false,
     supportsSearch: false,
     drawAnnotation: () => {},
     removeAnnotation: () => {},
@@ -455,12 +472,43 @@ export function createNoopFormat({ isPdf = false } = {}) {
 }
 
 export function createFixedImageFormat({ view } = {}) {
+  const jumpToAnnotation = (cfi) => {
+    const idx = parseCbzPageIndex(cfi);
+    if (idx != null) return view?.goTo?.({ index: idx });
+    return view?.goTo?.(cfi);
+  };
   return {
     ...createNoopFormat(),
     kind: "fixed-image",
-    openAtDeepLink: async (_targetCfi, fallbackCfi) => {
-      try { await view?.init?.({ lastLocation: fallbackCfi }); } catch {}
-      return { jumped: false };
+    supportsBookmarks: true,
+    jumpToAnnotation,
+    openAtDeepLink: async (targetCfi, fallbackCfi) => {
+      try {
+        await view?.init?.({ lastLocation: fallbackCfi });
+      } catch {
+        return { jumped: false };
+      }
+      const totalPages = view?.book?.sections?.length || 0;
+      const idx = parseCbzPageIndex(targetCfi);
+      let canJump = false;
+      if (idx != null) {
+        canJump = idx >= 0 && (totalPages === 0 || idx < totalPages);
+      } else if (targetCfi && typeof view?.resolveNavigation === "function") {
+        let resolved = null;
+        try {
+          resolved = await Promise.resolve(view.resolveNavigation(targetCfi));
+        } catch {
+          resolved = null;
+        }
+        canJump = Boolean(resolved && resolved.index != null && resolved.index >= 0 && resolved.index < totalPages);
+      }
+      if (!canJump) return { jumped: false };
+      try {
+        await jumpToAnnotation(targetCfi);
+        return { jumped: true };
+      } catch {
+        return { jumped: false };
+      }
     },
   };
 }

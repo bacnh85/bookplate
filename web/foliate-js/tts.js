@@ -206,6 +206,7 @@ export class TTS {
     #list
     #ranges
     #lastMark
+    #currentRange = null
     #serializer = new XMLSerializer()
     constructor(doc, textWalker, highlight, granularity) {
         this.doc = doc
@@ -216,9 +217,12 @@ export class TTS {
             return [ssml, range]
         })
     }
+    get currentRange() {
+        return this.#currentRange?.cloneRange?.() ?? this.#currentRange ?? null
+    }
     #getMarkElement(doc, mark) {
         if (!mark) return null
-        return doc.querySelector(`mark[name="${CSS.escape(mark)}"`)
+        return doc.querySelector(`mark[name="${CSS.escape(mark)}"]`)
     }
     #speak(doc, getNode) {
         if (!doc) return
@@ -235,37 +239,53 @@ export class TTS {
     }
     start() {
         this.#lastMark = null
-        const [doc] = this.#list.first() ?? []
+        const [doc, range] = this.#list.first() ?? []
         if (!doc) return this.next()
+        this.#currentRange = range ?? null
+        if (range) this.highlight?.(range.cloneRange())
         return this.#speak(doc, ssml => this.#getMarkElement(ssml, this.#lastMark))
     }
     resume() {
-        const [doc] = this.#list.current() ?? []
+        const [doc, range] = this.#list.current() ?? []
         if (!doc) return this.next()
+        const activeRange = (this.#lastMark && this.#ranges?.get(this.#lastMark)) || range
+        this.#currentRange = activeRange ?? null
+        if (activeRange) this.highlight?.(activeRange.cloneRange())
         return this.#speak(doc, ssml => this.#getMarkElement(ssml, this.#lastMark))
     }
-    prev(paused) {
+    prev(paused, shouldHighlight = true) {
         this.#lastMark = null
         const [doc, range] = this.#list.prev() ?? []
-        if (paused && range) this.highlight(range.cloneRange())
+        this.#currentRange = range ?? null
+        if (shouldHighlight && range) this.highlight?.(range.cloneRange())
         return this.#speak(doc)
     }
-    next(paused) {
+    next(paused, shouldHighlight = true) {
         this.#lastMark = null
         const [doc, range] = this.#list.next() ?? []
-        if (paused && range) this.highlight(range.cloneRange())
+        this.#currentRange = range ?? null
+        if (shouldHighlight && range) this.highlight?.(range.cloneRange())
         return this.#speak(doc)
     }
     from(range) {
         this.#lastMark = null
-        const [doc] = this.#list.find(range_ =>
+        const found = this.#list.find(range_ =>
             range.compareBoundaryPoints(Range.END_TO_START, range_) <= 0)
+        if (!found) {
+            this.#currentRange = null
+            return
+        }
+        const [doc, blockRange] = found
         let mark
         for (const [name, range_] of this.#ranges.entries())
             if (range.compareBoundaryPoints(Range.START_TO_START, range_) <= 0) {
                 mark = name
                 break
             }
+        if (mark) this.#lastMark = mark
+        const activeRange = (mark && this.#ranges.get(mark)) || blockRange
+        this.#currentRange = activeRange ?? null
+        if (activeRange) this.highlight?.(activeRange.cloneRange())
         return this.#speak(doc, ssml => this.#getMarkElement(ssml, mark))
     }
     setMark(mark) {

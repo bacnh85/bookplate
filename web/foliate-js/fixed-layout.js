@@ -30,8 +30,9 @@ const getViewport = (doc, viewport) => {
 }
 
 export class FixedLayout extends HTMLElement {
-    static observedAttributes = ['zoom']
+    static observedAttributes = ['zoom', 'flow']
     #root = this.attachShadow({ mode: 'closed' })
+    #sheet
     #observer = new ResizeObserver(() => this.#render())
     #spreads
     #index = -1
@@ -43,21 +44,45 @@ export class FixedLayout extends HTMLElement {
     #center
     #side
     #zoom
+    #flow = 'paginated'
+    #scrollObserver = null
+    #scrollPages = []
+    #defaultAspect = 1.414
+    #onScrollBound = () => this.#onScroll()
+    #scrollRaf = 0
     constructor() {
         super()
 
-        const sheet = new CSSStyleSheet()
-        this.#root.adoptedStyleSheets = [sheet]
-        sheet.replaceSync(`:host {
-            width: 100%;
-            height: 100%;
-            display: flex;
-            justify-content: center;
-            align-items: center;
-            overflow: auto;
-        }`)
+        this.#sheet = new CSSStyleSheet()
+        this.#root.adoptedStyleSheets = [this.#sheet]
+        this.#applyHostStyle()
 
         this.#observer.observe(this)
+    }
+    #applyHostStyle() {
+        if (this.#flow === 'scrolled') {
+            this.#sheet.replaceSync(`:host {
+                width: 100%;
+                height: 100%;
+                display: flex;
+                flex-direction: column;
+                justify-content: flex-start;
+                align-items: center;
+                gap: 12px;
+                padding: 12px 0;
+                box-sizing: border-box;
+                overflow: auto;
+            }`)
+        } else {
+            this.#sheet.replaceSync(`:host {
+                width: 100%;
+                height: 100%;
+                display: flex;
+                justify-content: center;
+                align-items: center;
+                overflow: auto;
+            }`)
+        }
     }
     attributeChangedCallback(name, _, value) {
         switch (name) {
@@ -66,9 +91,158 @@ export class FixedLayout extends HTMLElement {
                     ? parseFloat(value) : value
                 this.#render()
                 break
+            case 'flow': {
+                const nextFlow = value === 'scrolled' ? 'scrolled' : 'paginated'
+                if (nextFlow === this.#flow) return
+                const cur = this.book && this.#spreads ? Math.max(0, this.index) : 0
+                this.#flow = nextFlow
+                this.#applyHostStyle()
+                if (!this.book) break
+                if (this.#flow === 'scrolled') {
+                    this.#mountScrolled(cur)
+                } else {
+                    this.#teardownScrolled()
+                    this.#index = -1
+                    const section = this.book.sections[cur]
+                    if (section) {
+                        const sp = this.getSpreadOf(section)
+                        if (sp) this.goToSpread(sp.index, sp.side, 'page')
+                    }
+                }
+                break
+            }
         }
     }
-    async #createFrame({ index, src: srcOption }) {
+    #teardownScrolled() {
+        this.#scrollObserver?.disconnect()
+        this.#scrollObserver = null
+        this.#scrollPages = []
+        this.removeEventListener('scroll', this.#onScrollBound)
+        if (this.#scrollRaf) {
+            cancelAnimationFrame(this.#scrollRaf)
+            this.#scrollRaf = 0
+        }
+    }
+    #scrolledPageWidth(pageWidth) {
+        const rectW = this.getBoundingClientRect().width || 800
+        const availW = Math.max(200, rectW - 24)
+        if (typeof this.#zoom === 'number' && !isNaN(this.#zoom) && pageWidth > 0)
+            return pageWidth * this.#zoom
+        return availW
+    }
+    #applyScrolledFrameSize(entry) {
+        const w = this.#scrolledPageWidth(entry.width || 0)
+        const aspect = entry.aspect || this.#defaultAspect
+        const h = w * aspect
+        Object.assign(entry.slot.style, {
+            width: `${w}px`,
+            height: `${h}px`,
+            flexShrink: '0',
+            overflow: 'hidden',
+            position: 'relative',
+            background: 'rgba(128,128,128,0.08)',
+        })
+        if (entry.frame?.iframe && entry.width > 0 && entry.height > 0) {
+            const scale = w / entry.width
+            const { iframe, onZoom } = entry.frame
+            if (onZoom) onZoom({ doc: iframe.contentDocument, scale })
+            const iframeScale = onZoom ? scale : 1
+            Object.assign(iframe.style, {
+                width: `${entry.width * iframeScale}px`,
+                height: `${entry.height * iframeScale}px`,
+                transform: onZoom ? 'none' : `scale(${scale})`,
+                transformOrigin: 'top left',
+                display: 'block',
+            })
+            Object.assign(entry.frame.element.style, {
+                width: `${entry.width * scale}px`,
+                height: `${entry.height * scale}px`,
+                overflow: 'hidden',
+                display: 'block',
+            })
+        }
+    }
+    async #loadScrolledPage(entry) {
+        if (entry.loading || entry.frame || this.#flow !== 'scrolled') return
+        entry.loading = true
+        try {
+            const section = this.book.sections[entry.index]
+            const src = await section?.load?.()
+            if (this.#flow !== 'scrolled' || !entry.slot.isConnected) return
+            const frame = await this.#createFrame({ index: entry.index, src }, entry.slot)
+            if (this.#flow !== 'scrolled' || !entry.slot.isConnected) return
+            entry.frame = frame
+            if (frame.width > 0 && frame.height > 0) {
+                entry.width = frame.width
+                entry.height = frame.height
+                const aspect = frame.height / frame.width
+                entry.aspect = aspect
+                if (this.#scrollPages.every(p => p === entry || !p.frame)) {
+                    this.#defaultAspect = aspect
+                    for (const p of this.#scrollPages) this.#applyScrolledFrameSize(p)
+                    return
+                }
+            }
+            this.#applyScrolledFrameSize(entry)
+        } finally {
+            entry.loading = false
+        }
+    }
+    #mountScrolled(initialIndex = 0) {
+        this.#teardownScrolled()
+        this.#left = this.#right = this.#center = null
+        this.#root.replaceChildren()
+        this.#scrollPages = this.book.sections.map((_, i) => {
+            const slot = document.createElement('div')
+            slot.dataset.pageIndex = String(i)
+            const entry = { index: i, slot, frame: null, loading: false, width: 0, height: 0, aspect: null }
+            this.#applyScrolledFrameSize(entry)
+            this.#root.append(slot)
+            return entry
+        })
+        if (typeof IntersectionObserver !== 'undefined') {
+            this.#scrollObserver = new IntersectionObserver(entries => {
+                for (const io of entries) {
+                    if (!io.isIntersecting) continue
+                    const idx = Number(io.target.dataset.pageIndex)
+                    const page = this.#scrollPages[idx]
+                    if (page) this.#loadScrolledPage(page)
+                }
+            }, { root: this, rootMargin: '400px 0px' })
+            for (const p of this.#scrollPages) this.#scrollObserver.observe(p.slot)
+        }
+        this.addEventListener('scroll', this.#onScrollBound, { passive: true })
+        const clamped = Math.max(0, Math.min(this.#scrollPages.length - 1, initialIndex))
+        this.#index = clamped
+        const target = this.#scrollPages[clamped]
+        if (target) {
+            this.#loadScrolledPage(target)
+            target.slot.scrollIntoView?.({ block: 'start' })
+        }
+        this.#reportLocation('page')
+    }
+    #onScroll() {
+        if (this.#flow !== 'scrolled' || this.#scrollRaf) return
+        this.#scrollRaf = requestAnimationFrame(() => {
+            this.#scrollRaf = 0
+            if (this.#flow !== 'scrolled' || !this.#scrollPages.length) return
+            const hostTop = this.getBoundingClientRect().top
+            const targetY = hostTop + this.clientHeight * 0.25
+            let best = this.#index
+            let bestDist = Infinity
+            for (const p of this.#scrollPages) {
+                const r = p.slot.getBoundingClientRect()
+                const dist = r.top <= targetY && r.bottom >= targetY
+                    ? 0 : Math.abs(r.top - targetY)
+                if (dist < bestDist) { bestDist = dist; best = p.index }
+            }
+            if (best !== this.#index) {
+                this.#index = best
+                this.#reportLocation('scroll')
+            }
+        })
+    }
+    async #createFrame({ index, src: srcOption }, parent = this.#root) {
         const srcOptionIsString = typeof srcOption === 'string'
         const src = srcOptionIsString ? srcOption : srcOption?.src
         const onZoom = srcOptionIsString ? null : srcOption?.onZoom
@@ -87,7 +261,7 @@ export class FixedLayout extends HTMLElement {
         iframe.setAttribute('sandbox', 'allow-same-origin allow-scripts')
         iframe.setAttribute('scrolling', 'no')
         iframe.setAttribute('part', 'filter')
-        this.#root.append(element)
+        parent.append(element)
         if (!src) return { blank: true, element, iframe }
         return new Promise(resolve => {
             iframe.addEventListener('load', () => {
@@ -105,6 +279,10 @@ export class FixedLayout extends HTMLElement {
         })
     }
     #render(side = this.#side) {
+        if (this.#flow === 'scrolled') {
+            for (const p of this.#scrollPages) this.#applyScrolledFrameSize(p)
+            return
+        }
         if (!side) return
         const left = this.#left ?? {}
         const right = this.#center ?? this.#right ?? {}
@@ -245,6 +423,7 @@ export class FixedLayout extends HTMLElement {
         }, [{}])
     }
     get index() {
+        if (this.#flow === 'scrolled') return Math.max(0, this.#index)
         const spread = this.#spreads[this.#index]
         const section = spread?.center ?? (this.#side === 'left'
             ? spread.left ?? spread.right : spread.right ?? spread.left)
@@ -295,14 +474,28 @@ export class FixedLayout extends HTMLElement {
         const resolved = await target
         const section = book.sections[resolved.index]
         if (!section) return
+        if (this.#flow === 'scrolled') {
+            if (!this.#scrollPages.length) this.#mountScrolled(resolved.index)
+            const entry = this.#scrollPages[resolved.index]
+            if (!entry) return
+            this.#index = resolved.index
+            await this.#loadScrolledPage(entry)
+            entry.slot.scrollIntoView?.({ block: 'start' })
+            this.#reportLocation('page')
+            return
+        }
         const { index, side } = this.getSpreadOf(section)
         await this.goToSpread(index, side)
     }
     async next() {
+        if (this.#flow === 'scrolled')
+            return this.goTo({ index: Math.min(this.book.sections.length - 1, this.#index + 1) })
         const s = this.rtl ? this.#goLeft() : this.#goRight()
         if (!s) return this.goToSpread(this.#index + 1, this.rtl ? 'right' : 'left', 'page')
     }
     async prev() {
+        if (this.#flow === 'scrolled')
+            return this.goTo({ index: Math.max(0, this.#index - 1) })
         const s = this.rtl ? this.#goRight() : this.#goLeft()
         if (!s) return this.goToSpread(this.#index - 1, this.rtl ? 'left' : 'right', 'page')
     }
@@ -317,6 +510,7 @@ export class FixedLayout extends HTMLElement {
             }))
     }
     destroy() {
+        this.#teardownScrolled()
         this.#observer.unobserve(this)
     }
 }

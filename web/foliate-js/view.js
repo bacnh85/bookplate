@@ -585,8 +585,11 @@ export class View extends HTMLElement {
         const doc = this.renderer.getContents()[0].doc
         if (this.tts && this.tts.doc === doc) return
         const { TTS } = await import('./tts.js')
-        this.tts = new TTS(doc, textWalker, highlight || (range =>
-            this.renderer.scrollToAnchor(range, true)), granularity)
+        const scroll = range => this.renderer.scrollToAnchor(range, true)
+        const onHighlight = highlight
+            ? range => { scroll(range); highlight(range) }
+            : scroll
+        this.tts = new TTS(doc, textWalker, onHighlight, granularity)
     }
     startMediaOverlay() {
         const { index } = this.renderer.getContents()[0]
