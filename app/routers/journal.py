@@ -69,6 +69,37 @@ def create_read_log(book_id: int, req: ReadLogReq, user=UserDep):
     )
 
 
+class ReadLogPatchReq(BaseModel):
+    started_at: str | None = Field(default=None, max_length=32)
+    finished_at: str | None = Field(default=None, max_length=32)
+    rating: float | None = Field(default=None, ge=0, le=5)
+    notes: str | None = Field(default=None, max_length=4000)
+
+    @field_validator("rating")
+    @classmethod
+    def _check_rating(cls, v: float | None) -> float | None:
+        return services.validate_half_star(v)
+
+    @field_validator("started_at", "finished_at")
+    @classmethod
+    def _check_dates(cls, v: str | None) -> str | None:
+        return services.validate_iso_date(v)
+
+
+@router.patch("/books/{book_id}/reads/{log_id}")
+def update_read_log(book_id: int, log_id: int, req: ReadLogPatchReq, user=UserDep):
+    fields = req.model_dump(exclude_unset=True)
+    return reading_activity.update_read_log(
+        user["id"],
+        book_id,
+        log_id,
+        started_at=fields.get("started_at", reading_activity.UNSET),
+        finished_at=fields.get("finished_at", reading_activity.UNSET),
+        rating=fields.get("rating", reading_activity.UNSET),
+        notes=fields.get("notes", reading_activity.UNSET),
+    )
+
+
 @router.delete("/books/{book_id}/reads/{log_id}")
 def delete_read_log(book_id: int, log_id: int, user=UserDep):
     reading_activity.delete_read_log(user["id"], book_id, log_id)
@@ -176,7 +207,7 @@ def delete_wishlist_item(item_id: int, user=UserDep):
 def _load_visible_shelf_index(con: sqlite3.Connection, user_id: int) -> shelf_matcher.ShelfIndex:
     rows = con.execute(
         f"""SELECT b.id, b.title, b.norm_title, b.authors, b.isbn, b.series, b.series_index,
-                  b.description, b.locked_fields, b.added_by,
+                  b.description, b.year, b.language, b.locked_fields, b.added_by,
                   EXISTS(SELECT 1 FROM user_books ub
                          WHERE ub.user_id=? AND ub.book_id=b.id AND ub.deleted_at IS NULL) AS own
            FROM books b
@@ -263,8 +294,10 @@ def _parse_storygraph_dates(read_dates: str | None, last_read: str | None) -> tu
     finished: str | None = None
     rd = (read_dates or "").strip()
     if rd:
-        # Handle ranges like "2024/01/05-2024/01/20" or "2024-01-05 - 2024-01-20"
-        m = re.findall(r"\d{4}[-/]\d{2}[-/]\d{2}", rd)
+        # Handle multiple comma/semicolon-separated ranges by taking the most recent segment
+        segments = [seg.strip() for seg in re.split(r"[,;]", rd) if re.search(r"\d{4}[-/]\d{2}[-/]\d{2}", seg)]
+        target = segments[-1] if segments else rd
+        m = re.findall(r"\d{4}[-/]\d{2}[-/]\d{2}", target)
         if len(m) >= 2:
             started = _parse_import_date(m[0])
             finished = _parse_import_date(m[-1])
@@ -273,6 +306,20 @@ def _parse_storygraph_dates(read_dates: str | None, last_read: str | None) -> tu
     if not finished and last_read:
         finished = _parse_import_date(last_read)
     return started, finished
+
+
+def _parse_storygraph_reread_count(read_dates: str | None, read_count_raw: str | None) -> int:
+    dates_n = 0
+    if read_dates:
+        segments = [seg.strip() for seg in re.split(r"[,;]", read_dates) if re.search(r"\d{4}[-/]\d{2}[-/]\d{2}", seg)]
+        dates_n = len(segments)
+    rc = 0
+    if read_count_raw:
+        try:
+            rc = int(float(str(read_count_raw).strip()))
+        except ValueError:
+            rc = 0
+    return max(0, max(rc, dates_n) - 1)
 
 
 def _parse_half_rating(raw: Any) -> float | int | None:
@@ -398,7 +445,9 @@ async def import_goodreads_or_storygraph(
                 )
                 review = row.get("Review", "")
                 tags = services.normalize_tags(row.get("Tags", ""))
-                reread_count = 0
+                reread_count = _parse_storygraph_reread_count(
+                    row.get("Read Dates"), row.get("Read Count")
+                )
 
             book = shelf_matcher.match_book(
                 shelf_index,
@@ -473,8 +522,9 @@ def _extract_calibre_books(tmp_path: str) -> list[dict[str, Any]]:
 
         si_col = "series_index" if "series_index" in bcols else "NULL AS series_index"
         isbn_col = "isbn" if "isbn" in bcols else "'' AS isbn"
+        pubdate_col = "pubdate" if "pubdate" in bcols else "'' AS pubdate"
         book_rows = cal_con.execute(
-            f"SELECT id, title, {si_col}, {isbn_col} FROM books ORDER BY id ASC"
+            f"SELECT id, title, {si_col}, {isbn_col}, {pubdate_col} FROM books ORDER BY id ASC"
         ).fetchall()
 
         authors_map: dict[int, list[str]] = {}
@@ -538,6 +588,16 @@ def _extract_calibre_books(tmp_path: str) -> list[dict[str, Any]]:
                 if r["text"]:
                     comment_map[r["book"]] = _strip_html(r["text"])
 
+        lang_map: dict[int, list[str]] = {}
+        if {"languages", "books_languages_link"}.issubset(tables):
+            for r in cal_con.execute(
+                """SELECT l.book, lg.lang_code
+                   FROM books_languages_link l JOIN languages lg ON lg.id=l.lang_code
+                   ORDER BY l.id ASC"""
+            ):
+                if r["lang_code"]:
+                    lang_map.setdefault(r["book"], []).append(str(r["lang_code"]).strip())
+
         out: list[dict[str, Any]] = []
         for br in book_rows:
             bid = br["id"]
@@ -553,6 +613,14 @@ def _extract_calibre_books(tmp_path: str) -> list[dict[str, Any]]:
                         s_idx = f_idx
                 except (TypeError, ValueError):
                     pass
+            year_val: int | None = None
+            pd_raw = str(br["pubdate"] or "").strip()
+            m_yr = re.match(r"^(\d{4})", pd_raw)
+            if m_yr:
+                yv = int(m_yr.group(1))
+                # Ignore Calibre's placeholder sentinel 0101-01-01
+                if 1000 <= yv < 3000:
+                    year_val = yv
             out.append({
                 "title": (br["title"] or "").strip(),
                 "authors": ", ".join(authors_map.get(bid, [])),
@@ -562,6 +630,8 @@ def _extract_calibre_books(tmp_path: str) -> list[dict[str, Any]]:
                 "tags": services.normalize_tags(", ".join(tags_map.get(bid, []))),
                 "rating": rating_map.get(bid),
                 "comment": comment_map.get(bid, ""),
+                "year": year_val,
+                "language": ", ".join(lang_map.get(bid, [])),
             })
         return out
     except sqlite3.DatabaseError as exc:
@@ -618,7 +688,6 @@ async def import_calibre_db(
                     user["id"],
                     book["id"],
                     rating=cb["rating"],
-                    review=cb["comment"],
                     tags=cb["tags"],
                     con=con,
                 )
@@ -639,6 +708,12 @@ async def import_calibre_db(
                     best_isbn = next((k for x in cb["isbns"] for k in shelf_matcher.isbn_keys(x)), "")
                     if best_isbn and "isbn" not in locked and not (book.get("isbn") or "").strip():
                         updates["isbn"] = best_isbn
+                    if cb["comment"] and "description" not in locked and not (book.get("description") or "").strip():
+                        updates["description"] = cb["comment"]
+                    if cb["year"] is not None and "year" not in locked and book.get("year") is None:
+                        updates["year"] = cb["year"]
+                    if cb["language"] and "language" not in locked and not (book.get("language") or "").strip():
+                        updates["language"] = cb["language"]
                     if updates:
                         sets = ", ".join(f"{k}=?" for k in updates)
                         con.execute(f"UPDATE books SET {sets} WHERE id=?", (*updates.values(), book["id"]))

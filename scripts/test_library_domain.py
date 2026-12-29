@@ -302,12 +302,18 @@ class LibraryShelfTests(unittest.TestCase):
 
         grp = library.group_books(alice, b1, b2)
         self.assertEqual({f["id"] for f in grp["formats"]}, {b1, b2})
+        # While grouped, synced tag across b1+b2 counts once (+ b3 = 2)
+        grouped_tags = library.list_tags(alice["id"])
+        self.assertEqual(grouped_tags[0]["tag"].lower(), "sci-fi")
+        self.assertEqual(grouped_tags[0]["count"], 2)
+
         self.assertEqual(library.ungroup_book(alice, b2), {"ok": True})
         self.assertEqual(library.get_book(alice["id"], b1)["work_group_id"], None)
 
+        # After ungrouping, b2 preserves its synced snapshot (ADR 0002) so b1, b2, b3 all carry sci-fi
         tags = library.list_tags(alice["id"])
         self.assertEqual(tags[0]["tag"].lower(), "sci-fi")
-        self.assertEqual(tags[0]["count"], 2)
+        self.assertEqual(tags[0]["count"], 3)
         self.assertEqual(library.list_tags(bob["id"]), [])
 
     def test_wishlist_crud_and_validation(self):
@@ -730,6 +736,103 @@ class LibraryShelfTests(unittest.TestCase):
                 self.assertIn("idx_annotations_user_dedup", idxs)
         finally:
             db.DATA_DIR, db.DB_PATH = old_data_dir, old_db_path
+
+
+class WorkGroupAndAuthorSplittingTests(unittest.TestCase):
+    def test_last_first_author_names_not_split(self):
+        alice = _mk_user(f"lf-alice-{os.urandom(3).hex()}")
+        _mk_book(alice["id"], title="The Hobbit", authors="Tolkien, J.R.R.")
+        _mk_book(alice["id"], title="Dune", authors="Herbert, Frank")
+        _mk_book(alice["id"], title="Earthsea", authors="Le Guin, Ursula K.")
+        _mk_book(alice["id"], title="Collab", authors="Isaac Asimov, Co Author")
+        _mk_book(alice["id"], title="Semi", authors="Tolkien, J. R. R.; Martin, George R. R.")
+
+        authors = {a["name"]: a["book_count"] for a in library.list_authors(alice["id"])}
+        self.assertEqual(authors.get("Tolkien, J.R.R."), 1)
+        self.assertEqual(authors.get("Herbert, Frank"), 1)
+        self.assertEqual(authors.get("Le Guin, Ursula K."), 1)
+        self.assertEqual(authors.get("Isaac Asimov"), 1)
+        self.assertEqual(authors.get("Co Author"), 1)
+        self.assertEqual(authors.get("Tolkien, J. R. R."), 1)
+        self.assertEqual(authors.get("Martin, George R. R."), 1)
+        self.assertNotIn("Tolkien", authors)
+        self.assertNotIn("J.R.R.", authors)
+        self.assertNotIn("Frank", authors)
+        self.assertNotIn("Herbert", authors)
+
+        hub = library.get_author_hub(alice["id"], "Tolkien, J.R.R.")
+        self.assertEqual(hub["stats"]["total"], 1)
+        self.assertEqual(hub["standalone"][0]["title"], "The Hobbit")
+
+    def test_group_books_merges_journals_and_ungroup_preserves_snapshot(self):
+        alice = _mk_user(f"gm-alice-{os.urandom(3).hex()}")
+        b_epub, _ = _mk_book(alice["id"], title="Dune", authors="Frank Herbert", ext="epub", series="Dune", series_index=1)
+        b_pdf, _ = _mk_book(alice["id"], title="Dune", authors="Frank Herbert", ext="pdf", series="Dune", series_index=1)
+        b_other, _ = _mk_book(alice["id"], title="Dune Messiah", authors="Frank Herbert", ext="epub", series="Dune", series_index=2)
+
+        with db.conn() as con:
+            con.execute(
+                "INSERT INTO user_book_meta(user_id, book_id, status, rating, review, tags) VALUES(?,?,?,?,?,?)",
+                (alice["id"], b_epub, "want", 4.0, "", "sci-fi"),
+            )
+            con.execute(
+                "INSERT INTO user_book_meta(user_id, book_id, status, rating, review, tags) VALUES(?,?,?,?,?,?)",
+                (alice["id"], b_pdf, "read", None, "Masterpiece", "classic"),
+            )
+            con.execute(
+                "INSERT INTO user_book_meta(user_id, book_id, status, rating) VALUES(?,?,?,?)",
+                (alice["id"], b_other, "read", 5.0),
+            )
+            con.execute(
+                "INSERT INTO reading_progress(user_id, book_id, cfi, pct) VALUES(?,?,?,?)",
+                (alice["id"], b_epub, "epubcfi(/6/4)", 40),
+            )
+            con.execute(
+                "INSERT INTO reading_progress(user_id, book_id, cfi, pct) VALUES(?,?,?,?)",
+                (alice["id"], b_pdf, "page:12", 10),
+            )
+
+        library.group_books(alice, b_epub, b_pdf)
+
+        # Both editions now carry merged status/rating/review/tags while progress stays per-file
+        d_epub = library.get_book(alice["id"], b_epub)
+        d_pdf = library.get_book(alice["id"], b_pdf)
+        for d in (d_epub, d_pdf):
+            self.assertEqual(d["status"], "read")
+            self.assertEqual(d["rating"], 4)
+            self.assertIs(type(d["rating"]), int)
+            self.assertEqual(d["review"], "Masterpiece")
+            self.assertEqual({t.strip().lower() for t in d["tags"].split(",") if t.strip()}, {"sci-fi", "classic"})
+        self.assertEqual(d_epub["progress_pct"], 40)
+        self.assertEqual(d_pdf["progress_pct"], 10)
+
+        # Series, Authors, and Author Hub deduplicate Work Groups and normalize ratings
+        series = library.list_series(alice["id"])
+        self.assertEqual(series[0]["count"], 2)
+        self.assertEqual([b["id"] for b in series[0]["books"]], [b_epub, b_other])
+        self.assertIs(type(series[0]["books"][0]["rating"]), int)
+        self.assertEqual(series[0]["books"][0]["rating"], 4)
+
+        authors = library.list_authors(alice["id"])
+        fh = next(a for a in authors if a["name"] == "Frank Herbert")
+        self.assertEqual(fh["book_count"], 2)
+        self.assertEqual(fh["read_count"], 2)
+
+        hub = library.get_author_hub(alice["id"], "Frank Herbert")
+        self.assertEqual(hub["stats"]["total"], 2)
+        self.assertEqual(hub["stats"]["read"], 2)
+        self.assertEqual(hub["stats"]["avg_rating"], 4.5)
+        self.assertIs(type(hub["series"][0]["books"][0]["rating"]), int)
+
+        # Unlinking preserves the last synced snapshot on both editions
+        library.ungroup_book(alice, b_pdf)
+        u_epub = library.get_book(alice["id"], b_epub)
+        u_pdf = library.get_book(alice["id"], b_pdf)
+        self.assertEqual(u_epub["status"], "read")
+        self.assertEqual(u_pdf["status"], "read")
+        self.assertEqual(u_pdf["review"], "Masterpiece")
+        self.assertEqual(u_epub["rating"], 4)
+        self.assertEqual(u_pdf["rating"], 4)
 
 
 if __name__ == "__main__":

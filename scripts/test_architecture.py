@@ -389,6 +389,7 @@ class TestDomainImportBoundaries(unittest.TestCase):
             (main.BookMetaReq, reading_activity.update_book_meta, {"user_id": 1, "book_id": 1}),
             (goals_router.GoalsReq, reading_activity.set_reading_goals, {"user_id": 1, "yearly_books": 10, "daily_minutes": 15}),
             (journal_router.ReadLogReq, reading_activity.create_read_log, {"user_id": 1, "book_id": 1}),
+            (journal_router.ReadLogPatchReq, reading_activity.update_read_log, {"user_id": 1, "book_id": 1, "log_id": 1}),
         ]
 
         def _forbid_db(*_args, **_kwargs):

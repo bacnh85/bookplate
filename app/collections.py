@@ -406,7 +406,17 @@ def _compile_rule(rule: Any, idx: int, params: dict[str, Any]) -> str:
         if op not in ("lte", "gte"):
             raise ValidationError(f"invalid op '{op}' for added_days")
         params[pname] = _parse_int(val, "added_days", min_v=0, max_v=36500)
-        return f"(julianday('now') - julianday(COALESCE(ub.added_at, b.created_at))) {_NUM_OPS[op]} :{pname}"
+        added_expr = (
+            "COALESCE("
+            "ub.added_at, "
+            "(SELECT s.created_at FROM shares s WHERE s.book_id=b.id AND s.to_user=:uid "
+            "ORDER BY s.created_at DESC LIMIT 1), "
+            "(SELECT cs.created_at FROM collection_books cb "
+            "JOIN collection_shares cs ON cs.collection_id=cb.collection_id "
+            "WHERE cb.book_id=b.id AND cs.to_user=:uid ORDER BY cs.created_at DESC LIMIT 1), "
+            "b.created_at)"
+        )
+        return f"(julianday('now') - julianday({added_expr})) {_NUM_OPS[op]} :{pname}"
 
     if field == "tags":
         if op != "contains":

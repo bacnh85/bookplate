@@ -14,7 +14,7 @@ from typing import Any
 from urllib.parse import urlparse
 from xml.etree import ElementTree as ET
 
-from . import ai, db, epub_tools, services, shelf_matcher
+from . import ai, db, epub_tools, reading_activity, services, shelf_matcher
 from .errors import NotFoundError, ValidationError
 from .storage import book_path, cover_path
 
@@ -266,6 +266,31 @@ def group_books(user: dict, book_id: int, other_book_id: int) -> dict:
             gid = uuid.uuid4().hex[:16]
             con.execute("UPDATE books SET work_group_id=? WHERE id IN (?,?)", (gid, book_id, other_book_id))
 
+        all_gid_rows = con.execute(
+            "SELECT id FROM books WHERE work_group_id=? ORDER BY id ASC", (gid,)
+        ).fetchall()
+        all_gid_ids = [r["id"] for r in all_gid_rows]
+        if len(all_gid_ids) >= 2:
+            ph = ",".join("?" for _ in all_gid_ids)
+            affected_users = {user["id"]}
+            for r in con.execute(
+                f"SELECT DISTINCT user_id FROM user_book_meta WHERE book_id IN ({ph}) "
+                f"UNION SELECT DISTINCT user_id FROM reading_log WHERE book_id IN ({ph})",
+                (*all_gid_ids, *all_gid_ids),
+            ):
+                affected_users.add(r["user_id"])
+            for uid in affected_users:
+                vis_rows = con.execute(
+                    f"""SELECT b.id FROM books b
+                        WHERE b.work_group_id=?
+                          AND b.id IN ({services.visible_book_ids_sql('?')})
+                        ORDER BY b.id ASC""",
+                    (gid, uid, uid, uid),
+                ).fetchall()
+                vis_ids = [vr["id"] for vr in vis_rows]
+                if len(vis_ids) >= 2:
+                    reading_activity.merge_work_group_journals(con, uid, vis_ids)
+
         fmts = con.execute(
             f"""SELECT b.id, b.title, b.ext, b.size
                FROM books b
@@ -317,6 +342,9 @@ def list_series(user_id: int) -> list[dict]:
                 {"uid": user_id},
             )
         ]
+    rows = services.collapse_work_groups(rows)
+    for r in rows:
+        r["rating"] = services.normalize_rating(r.get("rating"))
     rows = services.with_cover_v(rows)
     groups: dict[str, tuple[str, list]] = {}
     for r in rows:
@@ -327,8 +355,49 @@ def list_series(user_id: int) -> list[dict]:
     return [{"series": name, "count": len(bs), "books": bs} for name, bs in groups.values()]
 
 
+_INITIAL_RE = re.compile(r"^(?:[A-Za-z]\.?|[A-Za-z]\.(?:[A-Za-z]\.)+)$")
+
+
+def _looks_like_given_name_part(s: str) -> bool:
+    tokens = s.split()
+    if not tokens:
+        return False
+    if len(tokens) == 1:
+        return True
+    if all(_INITIAL_RE.match(t) for t in tokens):
+        return True
+    return bool(all(_INITIAL_RE.match(t) for t in tokens[1:]))
+
+
+def split_authors(raw: str | None) -> list[str]:
+    """Split an author string while preserving 'Last, First' single-author forms."""
+    text = (raw or "").strip()
+    if not text:
+        return []
+    segments = [seg.strip() for seg in re.split(r";|\s+&\s+", text) if seg.strip()]
+    out: list[str] = []
+    for seg in segments:
+        parts = [p.strip() for p in seg.split(",") if p.strip()]
+        if len(parts) <= 1:
+            if parts:
+                out.append(parts[0])
+            continue
+        if len(parts) == 2:
+            left, right = parts
+            left_words = left.split()
+            right_words = right.split()
+            has_initial_in_right = any(re.match(r"^[A-Za-z]\.$", t) or re.match(r"^(?:[A-Za-z]\.){2,}$", t) for t in right_words)
+            if (len(left_words) == 1 and _looks_like_given_name_part(right)) or (
+                has_initial_in_right and _looks_like_given_name_part(right)
+            ):
+                out.append(f"{left}, {right}")
+                continue
+        out.extend(parts)
+    return out
+
+
 def _split_authors(raw: str | None) -> list[str]:
-    return [a.strip() for a in (raw or "").split(",") if a.strip()]
+    return split_authors(raw)
 
 
 def list_authors(user_id: int) -> list[dict]:
@@ -337,7 +406,8 @@ def list_authors(user_id: int) -> list[dict]:
         rows = [
             dict(r)
             for r in con.execute(
-                f"""SELECT b.id, b.authors, b.series, b.cover_ext, b.cover_mtime, b.sha256, m.status
+                f"""SELECT b.id, b.authors, b.series, b.cover_ext, b.cover_mtime, b.sha256,
+                          b.work_group_id, b.ext, b.size, m.status
                    FROM books b
                    LEFT JOIN user_book_meta m ON m.book_id=b.id AND m.user_id=:uid
                    WHERE b.id IN ({services.visible_book_ids_sql(':uid')})
@@ -345,6 +415,7 @@ def list_authors(user_id: int) -> list[dict]:
                 {"uid": user_id},
             )
         ]
+    rows = services.collapse_work_groups(rows)
     services.with_cover_v(rows)
 
     agg: dict[str, dict[str, Any]] = {}
@@ -430,6 +501,9 @@ def get_author_hub(user_id: int, author_name: str) -> dict:
     if not matched:
         raise NotFoundError("author not found")
 
+    matched = services.collapse_work_groups(matched)
+    for b in matched:
+        b["rating"] = services.normalize_rating(b.get("rating"))
     services.with_cover_v(matched)
     canonical_name = name_counts.most_common(1)[0][0] if name_counts else author_name.strip()
 
@@ -474,23 +548,30 @@ def get_author_hub(user_id: int, author_name: str) -> dict:
 
 
 def list_tags(user_id: int) -> list[dict]:
-    """List personal tags with counts across `user_id`'s visible books."""
+    """List personal tags with counts across `user_id`'s visible books (deduped by Work Group)."""
     with db.conn() as con:
         rows = con.execute(
-            f"""SELECT m.tags
+            f"""SELECT m.tags, b.id AS book_id, b.work_group_id
                FROM user_book_meta m
+               JOIN books b ON b.id=m.book_id
                WHERE m.user_id=? AND m.tags != ''
                  AND m.book_id IN ({services.visible_book_ids_sql('?')})""",
             (user_id, user_id, user_id, user_id),
         ).fetchall()
     counts: Counter[str] = Counter()
     labels: dict[str, str] = {}
+    seen_group_tags: set[tuple[str, str]] = set()
     for r in rows:
         normed = services.normalize_tags(r["tags"])
         if not normed:
             continue
+        gid = (r["work_group_id"] or "").strip()
+        gkey = f"wg:{gid}" if gid else f"b:{r['book_id']}"
         for tag in normed.split(", "):
             key = tag.lower()
+            if (gkey, key) in seen_group_tags:
+                continue
+            seen_group_tags.add((gkey, key))
             labels.setdefault(key, tag)
             counts[key] += 1
     return [

@@ -152,6 +152,22 @@ function transferCard(name) {
     percent(p) { bar.classList.remove("indeterminate"); fill.style.width = `${p}%`; state.textContent = `${p}%`; },
     indeterminate(text) { bar.classList.add("indeterminate"); state.textContent = text; },
     done(text) { this.percent(100); state.textContent = text; setTimeout(() => el.remove(), 4000); },
+    actions(text, items) {
+      this.percent(100);
+      state.textContent = text;
+      el.querySelector(".transfer-actions")?.remove();
+      const row = document.createElement("div");
+      row.className = "transfer-actions";
+      for (const item of items) {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = item.primary ? "btn-primary" : "btn-ghost";
+        b.textContent = item.label;
+        b.onclick = () => item.onClick(() => el.remove());
+        row.append(b);
+      }
+      el.append(row);
+    },
     fail(text) { el.classList.add("failed"); bar.classList.remove("indeterminate"); fill.style.width = "100%"; state.textContent = text; },
   };
 }
@@ -337,7 +353,11 @@ async function loadShelf(q = "", resetLimit = true) {
   } else {
     books = await api(`/api/books?q=${encodeURIComponent(q)}${grpParam}`);
   }
-  let filtered = shelfFilter ? books.filter((b) => EXT_GROUPS[shelfFilter].includes(b.ext)) : books;
+  const matchesFormatFilter = (b, exts) => {
+    if (exts.includes((b.ext || "").toLowerCase())) return true;
+    return Array.isArray(b.alt_formats) && b.alt_formats.some((f) => exts.includes((f.ext || "").toLowerCase()));
+  };
+  let filtered = shelfFilter ? books.filter((b) => matchesFormatFilter(b, EXT_GROUPS[shelfFilter])) : books;
   if (metaFilter) filtered = filtered.filter((b) =>
     metaFilter === "rated" ? b.rating > 0 : b.status === metaFilter);
   sortBooks(filtered);
@@ -929,7 +949,44 @@ async function uploadFiles(files) {
       } });
       if (res.restored) { card.done("Restored from Trash"); refreshTrashBadge(); }
       else if (res.duplicate) card.done("Already on shelf ✓");
-      else if (res.similar.length) card.done(`Added — note: "${res.similar[0].title}" may be the same book`);
+      else if (res.similar.length) {
+        const sim = res.similar[0];
+        const simMeta = [sim.ext ? sim.ext.toUpperCase() : "", sim.year || "", sim.size ? fmtBytes(sim.size) : ""].filter(Boolean).join(" · ");
+        const canEditSim = !!sim.own || me_role === "admin";
+        const btns = [];
+        if (canEditSim) {
+          btns.push({
+            label: "Link as edition",
+            primary: true,
+            onClick: async (dismiss) => {
+              try {
+                await api(`/api/books/${res.book.id}/group`, { method: "POST", json: { other_book_id: sim.id } });
+                toast("Linked as edition", "ok");
+                rerenderView();
+                dismiss();
+              } catch (err) { toast(err.message, "err"); }
+            },
+          });
+        }
+        if (sim.own) {
+          btns.push({
+            label: "Replace",
+            onClick: async (dismiss) => {
+              try {
+                const rfd = new FormData();
+                rfd.append("file", f);
+                await xhr("POST", `/api/books/${sim.id}/replace`, { body: rfd });
+                toast("Replaced existing book (old copy moved to Trash)", "ok");
+                refreshTrashBadge();
+                rerenderView();
+                dismiss();
+              } catch (err) { toast(err.message, "err"); }
+            },
+          });
+        }
+        btns.push({ label: "Dismiss", onClick: (dismiss) => dismiss() });
+        card.actions(`Added — similar to “${sim.title}”${simMeta ? ` (${simMeta})` : ""}`, btns);
+      }
       else card.done("Added ✓");
     } catch (err) { card.fail(err.message); }
   }
@@ -2396,6 +2453,88 @@ function renderSdFormats(b) {
   if (ungroupBtn) ungroupBtn.hidden = !canEdit || !(alts.length > 0 || b.work_group_id);
 }
 
+let editingReadLogId = null;
+let groupPickerChoices = [];
+let groupPickerSelectedId = null;
+
+function splitAuthorsPreserveLastFirst(raw) {
+  const text = (raw || "").trim();
+  if (!text) return [];
+  const initRe = /^(?:[A-Za-z]\.?|[A-Za-z]\.(?:[A-Za-z]\.)+)$/;
+  const looksGiven = (s) => {
+    const toks = s.split(/\s+/).filter(Boolean);
+    if (!toks.length) return false;
+    if (toks.length === 1) return true;
+    return toks.slice(1).every((t) => initRe.test(t));
+  };
+  const segs = text.split(/;|\s+&\s+/).map((s) => s.trim()).filter(Boolean);
+  const out = [];
+  for (const seg of segs) {
+    const parts = seg.split(",").map((s) => s.trim()).filter(Boolean);
+    if (parts.length <= 1) { if (parts[0]) out.push(parts[0]); continue; }
+    if (parts.length === 2) {
+      const [left, right] = parts;
+      const leftWords = left.split(/\s+/).filter(Boolean);
+      const rightWords = right.split(/\s+/).filter(Boolean);
+      const hasInit = rightWords.some((t) => /^[A-Za-z]\.$/.test(t) || /^(?:[A-Za-z]\.){2,}$/.test(t));
+      if ((leftWords.length === 1 && looksGiven(right)) || (hasInit && looksGiven(right))) {
+        out.push(`${left}, ${right}`);
+        continue;
+      }
+    }
+    out.push(...parts);
+  }
+  return out;
+}
+
+function renderGroupPickerResults(query = "") {
+  const box = $("#sd-group-results");
+  const confirmBtn = $("#sd-group-confirm");
+  if (!box) return;
+  const q = query.trim().toLowerCase();
+  const filtered = q
+    ? groupPickerChoices.filter((c) =>
+        `${c.title || ""} ${c.authors || ""} ${c.year || ""} ${c.ext || ""}`.toLowerCase().includes(q)
+      )
+    : groupPickerChoices;
+  box.innerHTML = "";
+  if (!filtered.length) {
+    box.innerHTML = `<span class="result-sub">No matching books.</span>`;
+    groupPickerSelectedId = null;
+    if (confirmBtn) confirmBtn.disabled = true;
+    return;
+  }
+  if (!filtered.some((c) => c.id === groupPickerSelectedId)) {
+    groupPickerSelectedId = null;
+    if (confirmBtn) confirmBtn.disabled = true;
+  }
+  for (const c of filtered.slice(0, 60)) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "sd-group-choice" + (c.id === groupPickerSelectedId ? " selected" : "");
+    btn.setAttribute("role", "option");
+    btn.setAttribute("aria-selected", String(c.id === groupPickerSelectedId));
+    const titleEl = document.createElement("strong");
+    titleEl.textContent = c.title || "Untitled";
+    const metaBits = [
+      c.authors || "",
+      c.year || "",
+      (c.ext || "").toUpperCase(),
+      c.size ? fmtBytes(c.size) : "",
+    ].filter(Boolean);
+    const metaEl = document.createElement("span");
+    metaEl.className = "sd-group-choice-meta";
+    metaEl.textContent = metaBits.join(" · ");
+    btn.append(titleEl, metaEl);
+    btn.onclick = () => {
+      groupPickerSelectedId = c.id;
+      if (confirmBtn) confirmBtn.disabled = false;
+      renderGroupPickerResults($("#sd-group-search")?.value || "");
+    };
+    box.append(btn);
+  }
+}
+
 async function loadSdReads(bookId) {
   const box = $("#sd-rereads-list");
   if (!box) return;
@@ -2416,6 +2555,21 @@ async function loadSdReads(bookId) {
       ].filter(Boolean);
       const txt = document.createElement("span");
       txt.textContent = bits.join(" · ");
+      const acts = document.createElement("div");
+      acts.className = "sd-reread-actions";
+      const edit = document.createElement("button");
+      edit.type = "button";
+      edit.className = "btn-ghost";
+      edit.textContent = "Edit";
+      edit.onclick = () => {
+        editingReadLogId = r.id;
+        $("#sd-reread-started").value = r.started_at || "";
+        $("#sd-reread-finished").value = r.finished_at || "";
+        $("#sd-reread-rating").value = r.rating != null ? String(r.rating) : "";
+        $("#sd-reread-notes").value = r.notes || "";
+        if ($("#sd-reread-save")) $("#sd-reread-save").textContent = "Update entry";
+        $("#sd-reread-form").hidden = false;
+      };
       const del = document.createElement("button");
       del.type = "button";
       del.className = "btn-ghost";
@@ -2426,7 +2580,8 @@ async function loadSdReads(bookId) {
           await openShelfDetail({ id: bookId });
         } catch (err) { $("#sd-error").textContent = err.message; }
       };
-      row.append(txt, del);
+      acts.append(edit, del);
+      row.append(txt, acts);
       box.append(row);
     }
   } catch { box.textContent = ""; }
@@ -2438,7 +2593,7 @@ function populateSd(b) {
   $("#sd-title").textContent = b.title || "Untitled";
   const sdAuthors = $("#sd-authors");
   sdAuthors.innerHTML = "";
-  const authorTokens = (b.authors || "").split(",").map((s) => s.trim()).filter(Boolean);
+  const authorTokens = splitAuthorsPreserveLastFirst(b.authors);
   authorTokens.forEach((name, idx) => {
     if (idx > 0) sdAuthors.append(document.createTextNode(", "));
     const btn = document.createElement("button");
@@ -2468,6 +2623,8 @@ function populateSd(b) {
   $("#sd-review").value = b.review || "";
   const rc = b.reread_count || 0;
   $("#sd-reread-count").textContent = rc ? `Re-reads: ${rc}` : "Reading log";
+  editingReadLogId = null;
+  if ($("#sd-reread-save")) $("#sd-reread-save").textContent = "Save entry";
   $("#sd-reread-form").hidden = true;
   const canEdit = !!b.own || me_role === "admin";
   $("#sd-edit-sec").hidden = !canEdit;
@@ -2541,9 +2698,16 @@ $("#sd-journal-form").onsubmit = async (e) => {
 };
 $("#sd-reread-add").onclick = () => {
   const f = $("#sd-reread-form");
-  f.hidden = !f.hidden;
+  const opening = f.hidden || editingReadLogId !== null;
+  editingReadLogId = null;
+  f.reset();
+  if ($("#sd-reread-save")) $("#sd-reread-save").textContent = "Save entry";
+  f.hidden = !opening;
 };
 $("#sd-reread-cancel").onclick = () => {
+  editingReadLogId = null;
+  if ($("#sd-reread-save")) $("#sd-reread-save").textContent = "Save entry";
+  $("#sd-reread-form").reset();
   $("#sd-reread-form").hidden = true;
 };
 $("#sd-reread-form").onsubmit = async (e) => {
@@ -2558,13 +2722,24 @@ $("#sd-reread-form").onsubmit = async (e) => {
     notes: $("#sd-reread-notes").value.trim(),
   };
   try {
-    await api(`/api/books/${sdBook.id}/reads`, { method: "POST", json: payload });
+    if (editingReadLogId !== null) {
+      await api(`/api/books/${sdBook.id}/reads/${editingReadLogId}`, { method: "PATCH", json: payload });
+      toast("Reading log entry updated", "ok");
+    } else {
+      await api(`/api/books/${sdBook.id}/reads`, { method: "POST", json: payload });
+      toast("Reading log entry added", "ok");
+    }
+    editingReadLogId = null;
+    if ($("#sd-reread-save")) $("#sd-reread-save").textContent = "Save entry";
     $("#sd-reread-form").reset();
     $("#sd-reread-form").hidden = true;
     await openShelfDetail(sdBook);
-    toast("Reading log entry added", "ok");
+    rerenderView();
   } catch (err) { $("#sd-error").textContent = err.message; }
 };
+$("#sd-group-search")?.addEventListener("input", (e) => {
+  renderGroupPickerResults(e.target.value);
+});
 $("#sd-group-btn").onclick = async () => {
   if (!sdBook) return;
   const picker = $("#sd-group-picker");
@@ -2573,26 +2748,27 @@ $("#sd-group-btn").onclick = async () => {
     const all = await api("/api/books");
     const linked = new Set((sdBook.alt_formats || []).map((f) => f.id));
     linked.add(sdBook.id);
-    const sel = $("#sd-group-select");
-    sel.innerHTML = "";
-    const choices = all.filter((x) => !linked.has(x.id) && (!!x.own || me_role === "admin"));
-    if (!choices.length) { toast("No other books available to link"); return; }
-    for (const c of choices) {
-      const opt = document.createElement("option");
-      opt.value = String(c.id);
-      opt.textContent = `${c.title} (${(c.ext || "").toUpperCase()})`;
-      sel.append(opt);
-    }
+    groupPickerChoices = all.filter((x) => !linked.has(x.id) && (!!x.own || me_role === "admin"));
+    groupPickerSelectedId = null;
+    if (!groupPickerChoices.length) { toast("No other books available to link"); return; }
+    if ($("#sd-group-search")) $("#sd-group-search").value = "";
+    if ($("#sd-group-confirm")) $("#sd-group-confirm").disabled = true;
+    renderGroupPickerResults("");
     picker.hidden = false;
+    $("#sd-group-search")?.focus();
   } catch (err) { $("#sd-error").textContent = err.message; }
 };
-$("#sd-group-cancel").onclick = () => { $("#sd-group-picker").hidden = true; };
+$("#sd-group-cancel").onclick = () => {
+  groupPickerSelectedId = null;
+  $("#sd-group-picker").hidden = true;
+};
 $("#sd-group-confirm").onclick = async () => {
   if (!sdBook) return;
-  const otherId = Number($("#sd-group-select").value);
+  const otherId = Number(groupPickerSelectedId);
   if (!otherId) return;
   try {
     await api(`/api/books/${sdBook.id}/group`, { method: "POST", json: { other_book_id: otherId } });
+    groupPickerSelectedId = null;
     $("#sd-group-picker").hidden = true;
     await openShelfDetail(sdBook);
     rerenderView();
