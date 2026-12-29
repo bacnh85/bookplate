@@ -79,13 +79,20 @@ def log_audit(actor, action: str, target: str = "", detail: str = "") -> None:
 
 
 def visible_book_ids_sql(uid_param: str = "?") -> str:
-    """SQL SELECT returning book_ids visible to user (`user_books` + `shares` + `collection_shares`)."""
+    """SQL SELECT returning book_ids visible to user (`user_books` + `shares` + `collection_shares`),
+    hiding books that the sharer or collection owner currently holds in Trash."""
     return (
         f"SELECT book_id FROM user_books WHERE user_id={uid_param} AND deleted_at IS NULL "
-        f"UNION SELECT book_id FROM shares WHERE to_user={uid_param} "
+        f"UNION SELECT s.book_id FROM shares s "
+        f"WHERE s.to_user={uid_param} "
+        f"AND NOT EXISTS (SELECT 1 FROM user_books ub_s "
+        f"WHERE ub_s.user_id=s.from_user AND ub_s.book_id=s.book_id AND ub_s.deleted_at IS NOT NULL) "
         f"UNION SELECT cb.book_id FROM collection_books cb "
         f"JOIN collection_shares cs ON cs.collection_id=cb.collection_id "
-        f"WHERE cs.to_user={uid_param}"
+        f"JOIN collections c_s ON c_s.id=cb.collection_id "
+        f"WHERE cs.to_user={uid_param} "
+        f"AND NOT EXISTS (SELECT 1 FROM user_books ub_c "
+        f"WHERE ub_c.user_id=c_s.user_id AND ub_c.book_id=cb.book_id AND ub_c.deleted_at IS NOT NULL)"
     )
 
 
@@ -156,12 +163,24 @@ def prune_book_collection_memberships(con, book_id: int, user_id: int) -> None:
 
 
 def cleanup_unreferenced_books(con, book_ids: list[int] | set[int]) -> list[Path]:
-    """Delete books rows with no remaining references and return storage Paths to unlink."""
+    """Demote annotations on unreferenced books to External Clippings, delete the
+    books rows, and return storage Paths to unlink."""
     unlink_targets: list[Path] = []
     for bid in dict.fromkeys(book_ids):
         if not book_has_references(con, bid):
-            b = con.execute("SELECT sha256, ext, cover_ext FROM books WHERE id=?", (bid,)).fetchone()
+            b = con.execute(
+                "SELECT sha256, ext, cover_ext, title, authors FROM books WHERE id=?",
+                (bid,),
+            ).fetchone()
             if b:
+                con.execute(
+                    """UPDATE annotations
+                       SET book_id=NULL,
+                           source_title=CASE WHEN COALESCE(source_title, '')='' THEN ? ELSE source_title END,
+                           source_authors=CASE WHEN COALESCE(source_authors, '')='' THEN ? ELSE source_authors END
+                       WHERE book_id=?""",
+                    (b["title"] or "", b["authors"] or "", bid),
+                )
                 con.execute("DELETE FROM books WHERE id=?", (bid,))
                 unlink_targets.extend(unlink_book_files(b["sha256"], b["ext"], b["cover_ext"]))
     return unlink_targets
@@ -258,12 +277,17 @@ def collapse_work_groups(
 
 
 def editable_book(con, book_id: int, user):
-    """Visible book the requester may modify: uploader or admin."""
+    """Visible book the requester may modify: any active Shelf Owner or admin."""
     b = con.execute("SELECT * FROM books WHERE id=?", (book_id,)).fetchone()
     if not b or not book_visible(con, user["id"], book_id):
         raise NotFoundError("not found")
-    if b["added_by"] != user["id"] and user["role"] != "admin":
-        raise ForbiddenError("only the uploader (or an admin) can modify this book")
+    if user["role"] != "admin":
+        is_owner = con.execute(
+            "SELECT 1 FROM user_books WHERE user_id=? AND book_id=? AND deleted_at IS NULL",
+            (user["id"], book_id),
+        ).fetchone()
+        if not is_owner:
+            raise ForbiddenError("only a shelf owner (or an admin) can modify this book")
     return b
 
 
@@ -360,7 +384,6 @@ def soft_or_hard_remove_book(con, book_id: int, user_id: int, *, trash: bool = F
                 "UPDATE user_books SET deleted_at=datetime('now') WHERE user_id=? AND book_id=?",
                 (user_id, book_id),
             )
-            prune_book_collection_memberships(con, book_id, user_id)
             return []
     con.execute("DELETE FROM user_books WHERE user_id=? AND book_id=?", (user_id, book_id))
     con.execute("DELETE FROM shares WHERE to_user=? AND book_id=?", (user_id, book_id))

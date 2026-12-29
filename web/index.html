@@ -116,7 +116,7 @@ addEventListener("load", () => setTimeout(() => {
         New Smart Shelf</button>
       <button class="side-link" id="nav-trash" type="button">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></svg>
-        Trash</button>
+        Trash<span id="trash-count-badge" class="nav-badge" hidden></span></button>
 
       <button class="side-link" data-view="docs" type="button">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20V3H6.5A2.5 2.5 0 0 0 4 5.5v14zM4 19.5A2.5 2.5 0 0 0 6.5 22H20v-5M9 7h6"/></svg>
@@ -233,6 +233,7 @@ addEventListener("load", () => setTimeout(() => {
               <button class="btn-ghost" id="collection-share" type="button">Share</button>
               <button class="btn-ghost" id="collection-rename" type="button">Rename</button>
               <button class="btn-ghost" id="collection-delete" type="button">Delete</button>
+              <button class="btn-ghost" id="collection-leave" type="button" hidden>Leave collection</button>
             </span>
             <span class="view-actions" id="smart-shelf-actions" hidden>
               <button class="btn-ghost" id="smart-shelf-edit" type="button">Edit Rules</button>
@@ -255,7 +256,7 @@ addEventListener("load", () => setTimeout(() => {
               <option value="__clear__">Clear status</option>
             </select>
             <button class="btn-ghost" id="bulk-col" type="button">Add to collection…</button>
-            <button class="btn-danger" id="bulk-del" type="button">Remove</button>
+            <button class="btn-danger" id="bulk-del" type="button">Move to Trash</button>
             <button class="btn-ghost" id="bulk-done" type="button">Done</button>
           </div>
           <div class="grid" id="grid"></div>
@@ -1003,9 +1004,13 @@ addEventListener("load", () => setTimeout(() => {
   <button class="btn-ghost detail-close" id="trash-close" type="button" aria-label="Close">✕</button>
   <div class="ai-head">
     <h2>Trash</h2>
-    <button class="btn-danger" id="trash-empty-btn" type="button" hidden>Empty trash</button>
+    <div class="au-actions">
+      <button class="btn-ghost" id="trash-restore-all-btn" type="button" hidden>Restore all</button>
+      <button class="btn-danger" id="trash-empty-btn" type="button" hidden>Empty trash</button>
+    </div>
   </div>
-  <p class="result-sub">Books moved to trash are hidden from your shelf and can be restored or deleted permanently.</p>
+  <p class="result-sub">Books moved to trash are hidden from your shelf, collections, and shares. Restore them anytime or delete forever.</p>
+  <input id="trash-search" type="search" placeholder="Search trash…" aria-label="Search trash" style="width:100%; margin:6px 0 10px">
   <div id="trash-list" class="admin-table"></div>
   <div class="empty" id="trash-empty-state" hidden>Trash is empty.</div>
 </dialog>

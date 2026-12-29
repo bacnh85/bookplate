@@ -29,12 +29,16 @@ for (const id of [
   'pl-copy-url',
   'pl-links-list',
   'collection-share',
+  'collection-leave',
   'collection-share-dialog',
   'col-share-form',
   'col-share-user',
   'col-share-can-edit',
   'col-shares-list',
   'col-public-link-btn',
+  'trash-count-badge',
+  'trash-search',
+  'trash-restore-all-btn',
 ]) {
   assert.match(indexHtml, new RegExp(`id="${id}"`), `index.html missing #${id}`)
 }
@@ -50,6 +54,13 @@ assert.match(appJs, /\/api\/collections\/\$\{[^}]+\}\/shares/, 'app.js must call
 assert.match(appJs, /editable_only=1/, 'app.js must pass editable_only=1 for add-to-collection')
 assert.match(appJs, /col-shared-pill/, 'app.js must render shared pill for shared collections')
 assert.match(appJs, /#collection-share/, 'app.js must wire #collection-share')
+assert.match(appJs, /#collection-leave/, 'app.js must wire #collection-leave')
+assert.match(appJs, /\/shares\/me/, 'app.js must call /shares/me to leave a shared collection')
+assert.match(appJs, /Remove shared book/, 'app.js must expose Remove shared book for direct-share recipients')
+assert.match(appJs, /Restored from Trash/, 'app.js must surface Restored from Trash on re-upload')
+assert.match(appJs, /\/api\/trash\/restore-all/, 'app.js must call /api/trash/restore-all')
+assert.ok(!appJs.includes('added_by === me_id'), 'app.js must check Shelf Owner (b.own), not added_by')
+assert.ok(!appJs.includes('"Remove from shelf"'), 'permanent removal should happen only from Trash')
 assert.match(appJs, /#public-link-form/, 'app.js must wire #public-link-form')
 
 // 4. reader.js wiring

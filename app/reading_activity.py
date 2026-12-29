@@ -145,13 +145,19 @@ def _use_conn(con: sqlite3.Connection | None) -> Iterator[sqlite3.Connection]:
 
 
 def book_visible(con: sqlite3.Connection, user_id: int, book_id: int) -> sqlite3.Row | None:
-    """Return a row if book_id is visible to user_id via shelf, direct share, or shared collection."""
+    """Return a row if book_id is visible to user_id via shelf, direct share, or shared collection,
+    excluding books the sharer or collection owner currently holds in Trash."""
     return con.execute(
         "SELECT 1 FROM user_books WHERE user_id=? AND book_id=? AND deleted_at IS NULL "
-        "UNION SELECT 1 FROM shares WHERE to_user=? AND book_id=? "
+        "UNION SELECT 1 FROM shares s WHERE s.to_user=? AND s.book_id=? "
+        "AND NOT EXISTS (SELECT 1 FROM user_books ub_s "
+        "WHERE ub_s.user_id=s.from_user AND ub_s.book_id=s.book_id AND ub_s.deleted_at IS NOT NULL) "
         "UNION SELECT 1 FROM collection_books cb "
         "JOIN collection_shares cs ON cs.collection_id=cb.collection_id "
-        "WHERE cs.to_user=? AND cb.book_id=?",
+        "JOIN collections c_s ON c_s.id=cb.collection_id "
+        "WHERE cs.to_user=? AND cb.book_id=? "
+        "AND NOT EXISTS (SELECT 1 FROM user_books ub_c "
+        "WHERE ub_c.user_id=c_s.user_id AND ub_c.book_id=cb.book_id AND ub_c.deleted_at IS NOT NULL)",
         (user_id, book_id, user_id, book_id, user_id, book_id),
     ).fetchone()
 

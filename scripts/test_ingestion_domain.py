@@ -152,8 +152,8 @@ class TestIngestPathAndBytes(IngestionTestCase):
             )
 
         tmp2 = _write_temp_file(self.work_dir, "second.pdf", raw)
-        book2, dup2 = asyncio.run(
-            ingestion.ingest_path(
+        book2, dup2, restored2 = asyncio.run(
+            ingestion.ingest_path_with_status(
                 tmp2,
                 "second.pdf",
                 "zlibrary",
@@ -163,6 +163,7 @@ class TestIngestPathAndBytes(IngestionTestCase):
             )
         )
         self.assertTrue(dup2)
+        self.assertTrue(restored2)
         self.assertEqual(book2["id"], book["id"])
         self.assertEqual(book2["md5"], md5_hex)
         self.assertEqual(book2["zlib_id"], "zlib-123")
@@ -172,6 +173,20 @@ class TestIngestPathAndBytes(IngestionTestCase):
                 (self.alice["id"], book["id"]),
             ).fetchone()
         self.assertIsNone(ub["deleted_at"])
+
+        # Re-ingesting while already active reports dup=True, restored=False
+        tmp3 = _write_temp_file(self.work_dir, "third.pdf", raw)
+        _, dup3, restored3 = asyncio.run(
+            ingestion.ingest_path_with_status(
+                tmp3,
+                "third.pdf",
+                "upload",
+                self.alice["id"],
+                metadata_builder=self._stub_meta(title="Should Not Run"),
+            )
+        )
+        self.assertTrue(dup3)
+        self.assertFalse(restored3)
 
     def test_ingest_path_merges_fallback_metadata_and_fetches_cover(self):
         from app import ingestion
@@ -515,6 +530,104 @@ class TestSimilarAndReplacement(IngestionTestCase):
             self.assertIsNotNone(old_ub["deleted_at"])
 
         self.assertIsNone(ingestion.replace_existing_book(self.alice["id"], new_b["id"], new_b["id"]))
+
+    def test_migrate_and_trash_replaced_book_is_lossless(self):
+        from app import ingestion, services
+
+        old_b, _ = asyncio.run(
+            ingestion.ingest_bytes(
+                _make_pdf_bytes("lossless-old"), "old.pdf", "upload", self.alice["id"],
+                metadata_builder=self._stub_meta(
+                    title="Curated Title",
+                    authors="Curated Author",
+                    description="Custom blurb",
+                    series="Dune Saga",
+                    series_index=1.0,
+                    year=1965,
+                ),
+            )
+        )
+        new_b, _ = asyncio.run(
+            ingestion.ingest_bytes(
+                _make_epub_bytes("lossless-new"), "new.epub", "upload", self.alice["id"],
+                metadata_builder=self._stub_meta(
+                    title="Extracted Garbage Title",
+                    authors="",
+                    description="",
+                ),
+            )
+        )
+        # Write a custom PNG cover on old_b and lock title + cover
+        custom_cp = storage.cover_path(old_b["sha256"], "png")
+        custom_cp.write_bytes(FAKE_PNG)
+        with db.conn() as con:
+            con.execute(
+                "UPDATE books SET locked_fields=?, work_group_id=?, cover_ext='png', cover_color='#112233', cover_mtime=123 WHERE id=?",
+                ('["title","cover"]', "grp-abc", old_b["id"]),
+            )
+            con.execute(
+                "INSERT INTO reading_progress(user_id, book_id, cfi, pct, updated_at) VALUES(?, ?, 'epubcfi(/4)', 62, '2026-01-10 12:00:00')",
+                (self.alice["id"], old_b["id"]),
+            )
+            con.execute(
+                "INSERT INTO reading_sessions(user_id, book_id, pct_from, pct_to, minutes) VALUES(?, ?, 10, 62, 45.0)",
+                (self.alice["id"], old_b["id"]),
+            )
+            con.execute(
+                "INSERT INTO shares(book_id, from_user, to_user) VALUES(?, ?, ?)",
+                (old_b["id"], self.alice["id"], self.bob["id"]),
+            )
+            con.execute(
+                "INSERT INTO public_links(token_hash, token_prefix, user_id, target_type, target_id, label) "
+                "VALUES('hash-rep-1', 'pref', ?, 'book', ?, 'My Link')",
+                (self.alice["id"], old_b["id"]),
+            )
+            unlinks, summary = ingestion.migrate_and_trash_replaced_book_with_summary(
+                con, self.alice["id"], old_b["id"], new_b["id"]
+            )
+        for p in unlinks:
+            p.unlink(missing_ok=True)
+
+        self.assertGreaterEqual(summary["progress"], 1)
+        self.assertEqual(summary["sessions"], 1)
+        self.assertEqual(summary["shares"], 1)
+        self.assertEqual(summary["public_links"], 1)
+        self.assertTrue(summary["cover"])
+        self.assertTrue(summary["work_group"])
+
+        with db.conn() as con:
+            rp = con.execute(
+                "SELECT * FROM reading_progress WHERE user_id=? AND book_id=?",
+                (self.alice["id"], new_b["id"]),
+            ).fetchone()
+            self.assertEqual(rp["pct"], 62)
+            self.assertEqual(rp["cfi"], "epubcfi(/4)")
+            self.assertEqual(
+                con.execute("SELECT COUNT(*) FROM reading_sessions WHERE user_id=? AND book_id=?", (self.alice["id"], new_b["id"])).fetchone()[0],
+                1,
+            )
+            self.assertIsNotNone(
+                con.execute("SELECT 1 FROM shares WHERE book_id=? AND from_user=? AND to_user=?", (new_b["id"], self.alice["id"], self.bob["id"])).fetchone()
+            )
+            self.assertIsNone(
+                con.execute("SELECT 1 FROM shares WHERE book_id=? AND from_user=? AND to_user=?", (old_b["id"], self.alice["id"], self.bob["id"])).fetchone()
+            )
+            pl = con.execute("SELECT target_id FROM public_links WHERE token_hash='hash-rep-1'").fetchone()
+            self.assertEqual(pl["target_id"], new_b["id"])
+            nb = dict(con.execute("SELECT * FROM books WHERE id=?", (new_b["id"],)).fetchone())
+            self.assertEqual(nb["title"], "Curated Title")
+            self.assertEqual(nb["norm_title"], services.norm_title("Curated Title"))
+            self.assertEqual(nb["authors"], "Curated Author")
+            self.assertEqual(nb["description"], "Custom blurb")
+            self.assertEqual(nb["series"], "Dune Saga")
+            self.assertEqual(nb["series_index"], 1.0)
+            self.assertEqual(nb["year"], 1965)
+            self.assertEqual(nb["work_group_id"], "grp-abc")
+            self.assertEqual(nb["cover_ext"], "png")
+            self.assertEqual(set(services.parse_locked_fields(nb["locked_fields"])), {"title", "cover"})
+            self.assertEqual(storage.cover_path(nb["sha256"], "png", mkdir=False).read_bytes(), FAKE_PNG)
+            # Placeholder SVG on new_b was scheduled for unlink
+            self.assertFalse(storage.cover_path(nb["sha256"], "svg", mkdir=False).exists())
 
     def test_replace_book_from_path_validates_ownership_and_replaces(self):
         from app import ingestion

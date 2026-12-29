@@ -437,6 +437,253 @@ class LibraryShelfTests(unittest.TestCase):
         with self.assertRaises(errors.NotFoundError):
             library.prepare_book_download(alice["id"], bid)
 
+    def test_shelf_owner_can_edit_and_group_after_dedup_and_uploader_purge(self):
+        alice = _mk_user(f"own-alice-{os.urandom(3).hex()}")
+        bob = _mk_user(f"own-bob-{os.urandom(3).hex()}")
+        charlie = _mk_user(f"own-charlie-{os.urandom(3).hex()}")
+        admin = _mk_user(f"own-admin-{os.urandom(3).hex()}", role="admin")
+
+        b1, _ = _mk_book(alice["id"], title="Shared Orig", ext="epub")
+        b2, _ = _mk_book(bob["id"], title="Bob PDF", ext="pdf")
+        b3, _ = _mk_book(bob["id"], title="Bob MOBI", ext="mobi")
+        b4, _ = _mk_book(alice["id"], title="Alice Other", ext="azw3")
+        with db.conn() as con:
+            # Bob acquires the same deduplicated file (user_books), Charlie gets direct share only
+            con.execute("INSERT INTO user_books(user_id, book_id) VALUES(?,?)", (bob["id"], b1))
+            con.execute("INSERT INTO user_books(user_id, book_id) VALUES(?,?)", (bob["id"], b4))
+            con.execute(
+                "INSERT INTO shares(book_id, from_user, to_user) VALUES(?,?,?)",
+                (b1, alice["id"], charlie["id"]),
+            )
+            # Bob is an active Shelf Owner -> allowed
+            self.assertEqual(services.editable_book(con, b1, bob)["id"], b1)
+            # Direct-share recipient without user_books -> ForbiddenError
+            with self.assertRaises(errors.ForbiddenError):
+                services.editable_book(con, b1, charlie)
+            # Admin with visibility (even without user_books) -> allowed
+            con.execute(
+                "INSERT INTO shares(book_id, from_user, to_user) VALUES(?,?,?)",
+                (b1, alice["id"], admin["id"]),
+            )
+            self.assertEqual(services.editable_book(con, b1, admin)["id"], b1)
+
+        # Bob can merge two work groups where Bob is Shelf Owner (even though Alice uploaded b1 & b4)
+        library.group_books(bob, b1, b4)
+        library.group_books(bob, b2, b3)
+        merged = library.group_books(bob, b1, b2)
+        self.assertEqual({f["id"] for f in merged["formats"]}, {b1, b2, b3, b4})
+
+        # Alice moves b1 to Trash -> Alice can no longer edit it; Bob still can
+        library.remove_book(alice["id"], b1, trash=True)
+        with db.conn() as con:
+            with self.assertRaises(errors.NotFoundError):
+                services.editable_book(con, b1, alice)
+            self.assertEqual(services.editable_book(con, b1, bob)["id"], b1)
+
+        # Alice permanently purges b1 -> Bob (sole remaining Shelf Owner) can ungroup b1/b4 cleanly
+        library.purge_from_trash(alice["id"], b1)
+        library.ungroup_book(bob, b2)
+        library.ungroup_book(bob, b3)
+        library.ungroup_book(bob, b1)
+        with db.conn() as con:
+            gids = [
+                r["work_group_id"]
+                for r in con.execute("SELECT work_group_id FROM books WHERE id IN (?,?)", (b1, b4))
+            ]
+        self.assertEqual(gids, [None, None])
+
+    def test_trash_preserves_collections_hides_shares_and_vocab_links_and_restores(self):
+        from app import collections, notebook
+
+        alice = _mk_user(f"rev-alice-{os.urandom(3).hex()}")
+        bob = _mk_user(f"rev-bob-{os.urandom(3).hex()}")
+
+        b1, _ = _mk_book(alice["id"], title="Reversible One")
+        b2, _ = _mk_book(alice["id"], title="Reversible Two")
+
+        col = collections.create_collection(alice["id"], "Favorites", book_ids=[b1, b2])
+        with db.conn() as con:
+            con.execute(
+                "INSERT INTO shares(book_id, from_user, to_user) VALUES(?,?,?)",
+                (b1, alice["id"], bob["id"]),
+            )
+            con.execute(
+                "INSERT INTO collection_shares(collection_id, to_user, can_edit) VALUES(?,?,0)",
+                (col["id"], bob["id"]),
+            )
+            con.execute(
+                "INSERT INTO vocab_items(user_id, book_id, word, norm_word, definition) VALUES(?,?,?,?,?)",
+                (alice["id"], b1, "ephemeral", "ephemeral", "short-lived"),
+            )
+
+        # Move b1 to Trash
+        library.remove_book(alice["id"], b1, trash=True)
+
+        # collection_books row is preserved in DB
+        with db.conn() as con:
+            cb = con.execute(
+                "SELECT 1 FROM collection_books WHERE collection_id=? AND book_id=?",
+                (col["id"], b1),
+            ).fetchone()
+            self.assertIsNotNone(cb)
+
+        # Hidden from collection listing/count (both Alice and Bob) and Bob's direct share
+        self.assertEqual([b["id"] for b in collections.get_collection(alice["id"], col["id"])["books"]], [b2])
+        alice_col = next(c for c in collections.list_collections(alice["id"]) if c["id"] == col["id"])
+        self.assertEqual(alice_col["book_count"], 1)
+        with self.assertRaises(errors.NotFoundError):
+            library.get_book(bob["id"], b1)
+        self.assertEqual([b["id"] for b in collections.get_collection(bob["id"], col["id"])["books"]], [b2])
+
+        # Vocabulary item stays present but hides jump link (book_id=None, is_external=True) while trashed
+        vocab_trashed = notebook.list_vocab(alice["id"])["items"]
+        self.assertEqual(len(vocab_trashed), 1)
+        self.assertTrue(vocab_trashed[0]["is_external"])
+        self.assertIsNone(vocab_trashed[0]["book_id"])
+
+        # Restore all restores b1 seamlessly into collection, Bob's share, and vocab jump link
+        library.remove_book(alice["id"], b2, trash=True)
+        res = library.restore_all_from_trash(alice["id"])
+        self.assertEqual(res, {"ok": True, "restored": 2})
+
+        self.assertEqual(
+            {b["id"] for b in collections.get_collection(alice["id"], col["id"])["books"]},
+            {b1, b2},
+        )
+        self.assertEqual(library.get_book(bob["id"], b1)["id"], b1)
+        vocab_restored = notebook.list_vocab(alice["id"])["items"]
+        self.assertEqual(vocab_restored[0]["book_id"], b1)
+        self.assertFalse(vocab_restored[0]["is_external"])
+
+        # Permanent purge DOES prune collection_books
+        library.remove_book(alice["id"], b1, trash=True)
+        library.purge_from_trash(alice["id"], b1)
+        with db.conn() as con:
+            self.assertIsNone(
+                con.execute(
+                    "SELECT 1 FROM collection_books WHERE collection_id=? AND book_id=?",
+                    (col["id"], b1),
+                ).fetchone()
+            )
+
+    def test_purge_sole_owned_book_demotes_annotations_to_external_clippings(self):
+        from app import notebook
+
+        alice = _mk_user(f"demote-alice-{os.urandom(3).hex()}")
+        bid, sha = _mk_book(alice["id"], title="Vanishing Classic", authors="Jane Doe")
+        with db.conn() as con:
+            aid = con.execute(
+                """INSERT INTO annotations(user_id, book_id, cfi, text, note, tags)
+                   VALUES(?, ?, 'epubcfi(/6/2)', 'Memorable quote', 'my note', 'wisdom')""",
+                (alice["id"], bid),
+            ).lastrowid
+
+        library.remove_book(alice["id"], bid, trash=True)
+        library.purge_from_trash(alice["id"], bid)
+
+        self.assertFalse(storage.book_path(sha, "epub", mkdir=False).exists())
+        with db.conn() as con:
+            self.assertIsNone(con.execute("SELECT 1 FROM books WHERE id=?", (bid,)).fetchone())
+            anno = con.execute("SELECT * FROM annotations WHERE id=?", (aid,)).fetchone()
+            self.assertIsNotNone(anno)
+            self.assertIsNone(anno["book_id"])
+            self.assertEqual(anno["source_title"], "Vanishing Classic")
+            self.assertEqual(anno["source_authors"], "Jane Doe")
+            self.assertEqual(anno["text"], "Memorable quote")
+            self.assertEqual(anno["note"], "my note")
+            self.assertEqual(anno["tags"], "wisdom")
+        # Appears as external clipping in notebook FTS search by source_title
+        found = notebook.list_notebook_highlights(alice["id"], q="Vanishing")["items"]
+        self.assertEqual([h["id"] for h in found], [aid])
+        self.assertTrue(found[0]["is_external"])
+
+    def test_db_migration_upgrades_annotations_cascade_fk_idempotently(self):
+        import sqlite3
+
+        tmp_dir = pathlib.Path(tempfile.mkdtemp(prefix="bookplate-mig-"))
+        old_data_dir, old_db_path = db.DATA_DIR, db.DB_PATH
+        try:
+            db.DATA_DIR = tmp_dir
+            db.DB_PATH = tmp_dir / "ebook.db"
+            con = sqlite3.connect(str(db.DB_PATH))
+            con.executescript("""
+                CREATE TABLE users(
+                  id INTEGER PRIMARY KEY,
+                  username TEXT UNIQUE NOT NULL,
+                  password_hash TEXT NOT NULL,
+                  role TEXT NOT NULL DEFAULT 'user',
+                  status TEXT NOT NULL DEFAULT 'active',
+                  token_version INTEGER NOT NULL DEFAULT 1
+                );
+                CREATE TABLE books(
+                  id INTEGER PRIMARY KEY,
+                  sha256 TEXT UNIQUE NOT NULL,
+                  ext TEXT NOT NULL,
+                  size INTEGER NOT NULL,
+                  title TEXT NOT NULL,
+                  norm_title TEXT NOT NULL DEFAULT '',
+                  authors TEXT NOT NULL DEFAULT '',
+                  categories TEXT NOT NULL DEFAULT '',
+                  description TEXT NOT NULL DEFAULT '',
+                  isbn TEXT NOT NULL DEFAULT '',
+                  language TEXT NOT NULL DEFAULT '',
+                  year INTEGER,
+                  added_by INTEGER REFERENCES users(id),
+                  created_at TEXT DEFAULT (datetime('now'))
+                );
+                CREATE TABLE annotations(
+                  id INTEGER PRIMARY KEY,
+                  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                  book_id INTEGER REFERENCES books(id) ON DELETE CASCADE,
+                  cfi TEXT NOT NULL,
+                  text TEXT NOT NULL DEFAULT '',
+                  note TEXT NOT NULL DEFAULT '',
+                  color TEXT NOT NULL DEFAULT 'yellow',
+                  kind TEXT NOT NULL DEFAULT 'highlight',
+                  shared INTEGER NOT NULL DEFAULT 0,
+                  tags TEXT NOT NULL DEFAULT '',
+                  source_title TEXT NOT NULL DEFAULT '',
+                  source_authors TEXT NOT NULL DEFAULT '',
+                  source_kind TEXT NOT NULL DEFAULT 'bookplate',
+                  source_location TEXT NOT NULL DEFAULT '',
+                  dedup_hash TEXT,
+                  favorited INTEGER NOT NULL DEFAULT 0,
+                  review_state TEXT NOT NULL DEFAULT 'active',
+                  review_count INTEGER NOT NULL DEFAULT 0,
+                  review_interval_days REAL NOT NULL DEFAULT 1,
+                  next_review_at TEXT,
+                  last_reviewed_at TEXT,
+                  created_at TEXT DEFAULT (datetime('now'))
+                );
+                INSERT INTO users(id, username, password_hash, role, status) VALUES(1, 'u', 'x:y', 'admin', 'active');
+                INSERT INTO books(id, sha256, ext, size, title) VALUES(1, 'aaa', 'epub', 10, 'Legacy Book');
+                INSERT INTO annotations(id, user_id, book_id, cfi, text, note, tags, favorited, source_title)
+                VALUES(10, 1, 1, 'cfi1', 'Saved text', 'Saved note', 'tag1', 1, 'Prev Title');
+            """)
+            con.commit()
+            con.close()
+
+            db.init()
+            db.init()  # idempotent second run
+
+            with db.conn() as c2:
+                fks = list(c2.execute("PRAGMA foreign_key_list(annotations)"))
+                book_fk = next(fk for fk in fks if fk["table"] == "books" and fk["from"] == "book_id")
+                self.assertEqual(book_fk["on_delete"].upper(), "SET NULL")
+                row = c2.execute("SELECT * FROM annotations WHERE id=10").fetchone()
+                self.assertEqual(row["text"], "Saved text")
+                self.assertEqual(row["note"], "Saved note")
+                self.assertEqual(row["tags"], "tag1")
+                self.assertEqual(row["favorited"], 1)
+                self.assertEqual(row["source_title"], "Prev Title")
+                idxs = {r[1] for r in c2.execute("PRAGMA index_list(annotations)")}
+                self.assertIn("idx_annotations_user_book", idxs)
+                self.assertIn("idx_annotations_book_user", idxs)
+                self.assertIn("idx_annotations_user_review", idxs)
+                self.assertIn("idx_annotations_user_dedup", idxs)
+        finally:
+            db.DATA_DIR, db.DB_PATH = old_data_dir, old_db_path
+
 
 if __name__ == "__main__":
     unittest.main()

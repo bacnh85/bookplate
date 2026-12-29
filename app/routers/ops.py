@@ -112,6 +112,11 @@ def list_trash(user=UserDep):
     return library.list_trash(user["id"])
 
 
+@router.post("/trash/restore-all")
+def restore_all_from_trash(user=UserDep):
+    return library.restore_all_from_trash(user["id"])
+
+
 @router.post("/trash/{book_id}/restore")
 def restore_from_trash(book_id: int, user=UserDep):
     return library.restore_from_trash(user["id"], book_id)

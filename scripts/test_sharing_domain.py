@@ -178,6 +178,23 @@ class DirectBookSharesDomainTests(unittest.TestCase):
         self.assertFalse(book_path(sha, "epub", mkdir=False).exists())
         self.assertFalse(cover_path(sha, "jpg", mkdir=False).exists())
 
+    def test_share_book_rejects_self_pending_and_disabled(self):
+        from app import sharing
+
+        pending = _mk_user("pending_u", status="pending")
+        disabled = _mk_user("disabled_u", status="disabled")
+        bid = _mk_book("Validated Book", self.alice["id"], "3" * 64)
+
+        with self.assertRaises(errors.ValidationError):
+            sharing.share_book(self.alice["id"], bid, "alice")
+        with self.assertRaises(errors.ValidationError):
+            sharing.share_book(self.alice["id"], bid, "  ALICE ")
+        with self.assertRaises(errors.NotFoundError):
+            sharing.share_book(self.alice["id"], bid, pending["username"])
+        with self.assertRaises(errors.NotFoundError):
+            sharing.share_book(self.alice["id"], bid, disabled["username"])
+        self.assertEqual(sharing.list_book_shares(self.alice, bid), [])
+
 
 class CollectionSharesDomainTests(unittest.TestCase):
     def setUp(self):
@@ -212,6 +229,50 @@ class CollectionSharesDomainTests(unittest.TestCase):
             sharing.share_collection(self.alice["id"], cid, "ghost")
         with self.assertRaises(errors.NotFoundError):
             sharing.share_collection(self.alice["id"], cid, "pending_user")
+
+    def test_leave_collection_share_prunes_orphans_and_validates_recipient(self):
+        from app import sharing
+
+        sha = "4" * 64
+        bid = _mk_book("Shared Col Book", self.alice["id"], sha)
+        with db.conn() as con:
+            cid = con.execute(
+                "INSERT INTO collections(user_id, name) VALUES(?,?)",
+                (self.alice["id"], "Alice Shared"),
+            ).lastrowid
+            con.execute(
+                "INSERT INTO collection_books(collection_id, book_id) VALUES(?,?)",
+                (cid, bid),
+            )
+            bob_cid = con.execute(
+                "INSERT INTO collections(user_id, name) VALUES(?,?)",
+                (self.bob["id"], "Bob Derived"),
+            ).lastrowid
+            con.execute(
+                "INSERT INTO collection_books(collection_id, book_id) VALUES(?,?)",
+                (bob_cid, bid),
+            )
+        sharing.share_collection(self.alice["id"], cid, "bob", can_edit=False)
+
+        # Owner or non-recipient cannot leave
+        with self.assertRaises(errors.NotFoundError):
+            sharing.leave_collection_share(self.alice["id"], cid)
+        with self.assertRaises(errors.NotFoundError):
+            sharing.leave_collection_share(self.charlie["id"], cid)
+
+        # Bob leaves shared collection -> membership pruned and Bob loses visibility
+        self.assertEqual(sharing.leave_collection_share(self.bob["id"], cid), {"ok": True})
+        self.assertEqual(sharing.list_collection_shares(self.alice["id"], cid), [])
+        with db.conn() as con:
+            self.assertIsNone(
+                con.execute(
+                    "SELECT 1 FROM collection_books WHERE collection_id=? AND book_id=?",
+                    (bob_cid, bid),
+                ).fetchone()
+            )
+            self.assertIsNone(services.book_visible(con, self.bob["id"], bid))
+            # Alice still owns the book
+            self.assertIsNotNone(services.book_visible(con, self.alice["id"], bid))
 
         # Self-share -> ValidationError
         with self.assertRaises(errors.ValidationError):

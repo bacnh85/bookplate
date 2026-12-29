@@ -176,15 +176,21 @@ def _backfill_existing_book(con, book: dict, md5_hex: str, store_id: str | None)
     return book
 
 
-def _link_user_book(con, user_id: int, book_id: int) -> None:
+def _link_user_book(con, user_id: int, book_id: int) -> bool:
+    prev = con.execute(
+        "SELECT deleted_at FROM user_books WHERE user_id=? AND book_id=?",
+        (user_id, book_id),
+    ).fetchone()
+    restored = bool(prev and prev["deleted_at"] is not None)
     con.execute(
         "INSERT INTO user_books(user_id, book_id, deleted_at) VALUES(?,?,NULL) "
         "ON CONFLICT(user_id, book_id) DO UPDATE SET deleted_at=NULL",
         (user_id, book_id),
     )
+    return restored
 
 
-async def ingest_path(
+async def ingest_path_with_status(
     tmp: Path,
     orig_name: str,
     source: str,
@@ -195,8 +201,8 @@ async def ingest_path(
     validate: bool = True,
     metadata_builder: MetadataBuilder | None = None,
     cover_fetcher: CoverFetcher | None = None,
-) -> tuple[dict, bool]:
-    """Ingest a staged book file from disk.
+) -> tuple[dict, bool, bool]:
+    """Ingest a staged book file from disk, returning ``(book, duplicate, restored_from_trash)``.
 
     Performs format/magic validation (unless ``validate=False``), SHA-256
     deduplication with ``md5``/``zlib_id`` backfill and Trash restore, metadata
@@ -215,8 +221,8 @@ async def ingest_path(
         row = con.execute("SELECT * FROM books WHERE sha256=?", (sha,)).fetchone()
         if row:
             book = _backfill_existing_book(con, dict(row), md5_hex, store_id)
-            _link_user_book(con, user_id, book["id"])
-            return book, True
+            restored = _link_user_book(con, user_id, book["id"])
+            return book, True, restored
 
     meta = await _build_meta(metadata_builder, tmp, orig_name)
 
@@ -289,14 +295,41 @@ async def ingest_path(
                     raise
                 book = _backfill_existing_book(con, dict(row), md5_hex, store_id)
                 dup = True
-            _link_user_book(con, user_id, book["id"])
-            return book, dup
+            restored = _link_user_book(con, user_id, book["id"])
+            return book, dup, restored
     except BaseException:
         if created_book:
             dest_book.unlink(missing_ok=True)
         if created_cover:
             created_cover.unlink(missing_ok=True)
         raise
+
+
+async def ingest_path(
+    tmp: Path,
+    orig_name: str,
+    source: str,
+    user_id: int,
+    *,
+    fallback: dict | None = None,
+    store_id: str | None = None,
+    validate: bool = True,
+    metadata_builder: MetadataBuilder | None = None,
+    cover_fetcher: CoverFetcher | None = None,
+) -> tuple[dict, bool]:
+    """Ingest a staged book file from disk, returning ``(book, duplicate)``."""
+    book, dup, _ = await ingest_path_with_status(
+        tmp,
+        orig_name,
+        source,
+        user_id,
+        fallback=fallback,
+        store_id=store_id,
+        validate=validate,
+        metadata_builder=metadata_builder,
+        cover_fetcher=cover_fetcher,
+    )
+    return book, dup
 
 
 async def ingest_bytes(
@@ -366,50 +399,223 @@ def ensure_owned_book(user_id: int, book_id: int) -> None:
             raise errors.NotFoundError("not found")
 
 
-def migrate_and_trash_replaced_book(con, user_id: int, old_book_id: int, new_book_id: int) -> list[Path]:
+def _is_empty_meta(val: Any) -> bool:
+    return val is None or (isinstance(val, str) and not val.strip())
+
+
+def migrate_and_trash_replaced_book_with_summary(
+    con, user_id: int, old_book_id: int, new_book_id: int
+) -> tuple[list[Path], dict[str, Any]]:
     """Migrate user-owned collection memberships, journal metadata, reading logs,
-    annotations, and vocabulary from ``old_book_id`` to ``new_book_id``, then
-    soft-delete ``old_book_id`` to Trash."""
+    reading progress, reading sessions, annotations, vocabulary, work group link,
+    direct shares, public links, and user-curated/locked metadata + custom cover
+    from ``old_book_id`` to ``new_book_id``, then soft-delete ``old_book_id`` to Trash.
+
+    Returns ``(unlink_targets, summary)`` where ``unlink_targets`` should be
+    unlinked after commit.
+    """
+    summary: dict[str, Any] = {
+        "collections": 0,
+        "reads": 0,
+        "annotations": 0,
+        "vocab": 0,
+        "progress": 0,
+        "sessions": 0,
+        "shares": 0,
+        "public_links": 0,
+        "work_group": False,
+        "metadata_fields": 0,
+        "cover": False,
+    }
     if old_book_id == new_book_id:
-        return []
-    con.execute(
-        """INSERT OR IGNORE INTO collection_books(collection_id, book_id)
-           SELECT cb.collection_id, ?
-           FROM collection_books cb
-           JOIN collections c ON c.id=cb.collection_id
-           WHERE cb.book_id=? AND c.user_id=?""",
-        (new_book_id, old_book_id, user_id),
-    )
-    con.execute(
-        """INSERT INTO user_book_meta(
-             user_id, book_id, status, rating, started_at, finished_at, review, tags, reread_count
-           )
-           SELECT user_id, ?, status, rating, started_at, finished_at, review, tags, reread_count
-           FROM user_book_meta WHERE user_id=? AND book_id=?
-           ON CONFLICT(user_id, book_id) DO UPDATE SET
-             status=COALESCE(NULLIF(user_book_meta.status, ''), excluded.status),
-             rating=COALESCE(user_book_meta.rating, excluded.rating),
-             started_at=COALESCE(NULLIF(user_book_meta.started_at, ''), excluded.started_at),
-             finished_at=COALESCE(NULLIF(user_book_meta.finished_at, ''), excluded.finished_at),
-             review=CASE WHEN COALESCE(user_book_meta.review, '') != '' THEN user_book_meta.review ELSE excluded.review END,
-             tags=CASE WHEN COALESCE(user_book_meta.tags, '') != '' THEN user_book_meta.tags ELSE excluded.tags END,
-             reread_count=COALESCE(user_book_meta.reread_count, 0) + COALESCE(excluded.reread_count, 0),
-             updated_at=datetime('now')""",
-        (new_book_id, user_id, old_book_id),
-    )
-    con.execute(
-        "UPDATE reading_log SET book_id=? WHERE user_id=? AND book_id=?",
-        (new_book_id, user_id, old_book_id),
-    )
-    con.execute(
-        "UPDATE annotations SET book_id=? WHERE user_id=? AND book_id=?",
-        (new_book_id, user_id, old_book_id),
-    )
-    con.execute(
-        "UPDATE vocab_items SET book_id=?, updated_at=datetime('now') WHERE user_id=? AND book_id=?",
-        (new_book_id, user_id, old_book_id),
-    )
-    return services.soft_or_hard_remove_book(con, old_book_id, user_id, trash=True)
+        return [], summary
+
+    unlink_targets: list[Path] = []
+    created_cover: Path | None = None
+
+    try:
+        old_b = con.execute("SELECT * FROM books WHERE id=?", (old_book_id,)).fetchone()
+        new_b = con.execute("SELECT * FROM books WHERE id=?", (new_book_id,)).fetchone()
+
+        cur = con.execute(
+            """INSERT OR IGNORE INTO collection_books(collection_id, book_id)
+               SELECT cb.collection_id, ?
+               FROM collection_books cb
+               JOIN collections c ON c.id=cb.collection_id
+               WHERE cb.book_id=? AND c.user_id=?""",
+            (new_book_id, old_book_id, user_id),
+        )
+        summary["collections"] = cur.rowcount
+
+        con.execute(
+            """INSERT INTO user_book_meta(
+                 user_id, book_id, status, rating, started_at, finished_at, review, tags, reread_count
+               )
+               SELECT user_id, ?, status, rating, started_at, finished_at, review, tags, reread_count
+               FROM user_book_meta WHERE user_id=? AND book_id=?
+               ON CONFLICT(user_id, book_id) DO UPDATE SET
+                 status=COALESCE(NULLIF(user_book_meta.status, ''), excluded.status),
+                 rating=COALESCE(user_book_meta.rating, excluded.rating),
+                 started_at=COALESCE(NULLIF(user_book_meta.started_at, ''), excluded.started_at),
+                 finished_at=COALESCE(NULLIF(user_book_meta.finished_at, ''), excluded.finished_at),
+                 review=CASE WHEN COALESCE(user_book_meta.review, '') != '' THEN user_book_meta.review ELSE excluded.review END,
+                 tags=CASE WHEN COALESCE(user_book_meta.tags, '') != '' THEN user_book_meta.tags ELSE excluded.tags END,
+                 reread_count=COALESCE(user_book_meta.reread_count, 0) + COALESCE(excluded.reread_count, 0),
+                 updated_at=datetime('now')""",
+            (new_book_id, user_id, old_book_id),
+        )
+
+        cur = con.execute(
+            "UPDATE reading_log SET book_id=? WHERE user_id=? AND book_id=?",
+            (new_book_id, user_id, old_book_id),
+        )
+        summary["reads"] = cur.rowcount
+
+        old_rp = con.execute(
+            "SELECT cfi, pct, updated_at FROM reading_progress WHERE user_id=? AND book_id=?",
+            (user_id, old_book_id),
+        ).fetchone()
+        if old_rp:
+            new_rp = con.execute(
+                "SELECT cfi, pct, updated_at FROM reading_progress WHERE user_id=? AND book_id=?",
+                (user_id, new_book_id),
+            ).fetchone()
+            if not new_rp:
+                con.execute(
+                    "INSERT INTO reading_progress(user_id, book_id, cfi, pct, updated_at) VALUES(?,?,?,?,?)",
+                    (user_id, new_book_id, old_rp["cfi"], old_rp["pct"], old_rp["updated_at"]),
+                )
+                summary["progress"] = 1
+            elif (old_rp["updated_at"] or "") > (new_rp["updated_at"] or "") or (
+                (new_rp["pct"] or 0) == 0 and (old_rp["pct"] or 0) > 0
+            ):
+                con.execute(
+                    "UPDATE reading_progress SET cfi=?, pct=?, updated_at=? WHERE user_id=? AND book_id=?",
+                    (old_rp["cfi"], old_rp["pct"], old_rp["updated_at"], user_id, new_book_id),
+                )
+                summary["progress"] = 1
+
+        cur = con.execute(
+            "UPDATE reading_sessions SET book_id=? WHERE user_id=? AND book_id=?",
+            (new_book_id, user_id, old_book_id),
+        )
+        summary["sessions"] = cur.rowcount
+
+        cur = con.execute(
+            "UPDATE annotations SET book_id=? WHERE user_id=? AND book_id=?",
+            (new_book_id, user_id, old_book_id),
+        )
+        summary["annotations"] = cur.rowcount
+
+        cur = con.execute(
+            "UPDATE vocab_items SET book_id=?, updated_at=datetime('now') WHERE user_id=? AND book_id=?",
+            (new_book_id, user_id, old_book_id),
+        )
+        summary["vocab"] = cur.rowcount
+
+        cur = con.execute(
+            """INSERT OR IGNORE INTO shares(book_id, from_user, to_user, created_at)
+               SELECT ?, from_user, to_user, created_at
+               FROM shares WHERE book_id=? AND from_user=?""",
+            (new_book_id, old_book_id, user_id),
+        )
+        summary["shares"] = cur.rowcount
+        con.execute("DELETE FROM shares WHERE book_id=? AND from_user=?", (old_book_id, user_id))
+
+        cur = con.execute(
+            "UPDATE public_links SET target_id=? WHERE user_id=? AND target_type='book' AND target_id=?",
+            (new_book_id, user_id, old_book_id),
+        )
+        summary["public_links"] = cur.rowcount
+
+        if old_b and new_b:
+            updates: dict[str, Any] = {}
+            old_gid = (old_b["work_group_id"] or "").strip()
+            new_gid = (new_b["work_group_id"] or "").strip()
+            if old_gid and not new_gid:
+                updates["work_group_id"] = old_gid
+                summary["work_group"] = True
+
+            old_locked = services.parse_locked_fields(old_b["locked_fields"])
+            new_locked = services.parse_locked_fields(new_b["locked_fields"])
+            old_locked_set = set(old_locked)
+            new_locked_set = set(new_locked)
+            merged_locked = list(dict.fromkeys([*new_locked, *old_locked]))
+            if merged_locked != new_locked:
+                updates["locked_fields"] = json.dumps(merged_locked)
+
+            meta_copied = 0
+            for field in services.META_FIELDS:
+                old_val = old_b[field]
+                new_val = new_b[field]
+                locked_override = field in old_locked_set and field not in new_locked_set and not _is_empty_meta(old_val)
+                fill_empty = _is_empty_meta(new_val) and not _is_empty_meta(old_val)
+                if locked_override or fill_empty:
+                    updates[field] = old_val
+                    if field == "title":
+                        updates["norm_title"] = services.norm_title(str(old_val))
+                    meta_copied += 1
+            summary["metadata_fields"] = meta_copied
+
+            if updates:
+                sets = ", ".join(f"{k}=?" for k in updates)
+                con.execute(f"UPDATE books SET {sets} WHERE id=?", (*updates.values(), new_book_id))
+
+            old_cext = (old_b["cover_ext"] or "").strip().lower()
+            new_cext = (new_b["cover_ext"] or "").strip().lower()
+            copy_cover = bool(
+                old_cext
+                and (
+                    ("cover" in old_locked_set and "cover" not in new_locked_set)
+                    or not new_cext
+                    or (new_cext == "svg" and old_cext != "svg")
+                )
+            )
+            if copy_cover:
+                src_cp = cover_path(old_b["sha256"], old_cext, mkdir=False)
+                if src_cp.exists():
+                    persisted = persist_cover_bytes(
+                        new_b["sha256"],
+                        src_cp.read_bytes(),
+                        old_cext,
+                        old_ext=new_cext or None,
+                        old_mtime=new_b["cover_mtime"],
+                    )
+                    created_cover = persisted.created_path
+                    if persisted.stale_path is not None:
+                        unlink_targets.append(persisted.stale_path)
+                    _update_cover_columns(
+                        con, new_book_id, persisted.cover_ext, persisted.cover_color, persisted.cover_mtime
+                    )
+                    summary["cover"] = True
+
+        unlink_targets.extend(services.soft_or_hard_remove_book(con, old_book_id, user_id, trash=True))
+        return unlink_targets, summary
+    except BaseException:
+        if created_cover is not None:
+            created_cover.unlink(missing_ok=True)
+        raise
+
+
+def migrate_and_trash_replaced_book(con, user_id: int, old_book_id: int, new_book_id: int) -> list[Path]:
+    """Migrate state from ``old_book_id`` to ``new_book_id`` and soft-delete ``old_book_id`` to Trash."""
+    unlink_targets, _ = migrate_and_trash_replaced_book_with_summary(con, user_id, old_book_id, new_book_id)
+    return unlink_targets
+
+
+def replace_existing_book_with_summary(
+    user_id: int, old_book_id: int, new_book_id: int
+) -> tuple[int | None, dict[str, Any]]:
+    """Atomically migrate state from ``old_book_id`` to ``new_book_id`` and trash the old copy."""
+    if old_book_id == new_book_id:
+        return None, {}
+    with db.conn() as con:
+        unlink_targets, summary = migrate_and_trash_replaced_book_with_summary(
+            con, user_id, old_book_id, new_book_id
+        )
+    for p in unlink_targets:
+        p.unlink(missing_ok=True)
+    return old_book_id, summary
 
 
 def replace_existing_book(user_id: int, old_book_id: int, new_book_id: int) -> int | None:
@@ -417,13 +623,8 @@ def replace_existing_book(user_id: int, old_book_id: int, new_book_id: int) -> i
 
     Returns ``old_book_id`` when replaced, or ``None`` if both IDs match.
     """
-    if old_book_id == new_book_id:
-        return None
-    with db.conn() as con:
-        unlink_targets = migrate_and_trash_replaced_book(con, user_id, old_book_id, new_book_id)
-    for p in unlink_targets:
-        p.unlink(missing_ok=True)
-    return old_book_id
+    replaced_id, _ = replace_existing_book_with_summary(user_id, old_book_id, new_book_id)
+    return replaced_id
 
 
 async def replace_book_from_path(
@@ -446,10 +647,14 @@ async def replace_book_from_path(
         metadata_builder=metadata_builder,
         cover_fetcher=cover_fetcher,
     )
-    replaced_id = replace_existing_book(user_id, old_book_id, book["id"])
+    replaced_id, summary = replace_existing_book_with_summary(user_id, old_book_id, book["id"])
+    with db.conn() as con:
+        fresh = con.execute("SELECT * FROM books WHERE id=?", (book["id"],)).fetchone()
+        if fresh:
+            book = dict(fresh)
     book_out = services.with_cover_v([book])[0]
     book_out["own"] = 1
-    return {"book": book_out, "duplicate": dup, "replaced_book_id": replaced_id}
+    return {"book": book_out, "duplicate": dup, "replaced_book_id": replaced_id, "migrated": summary}
 
 
 def _remetadata_orig_name(book: dict, query: str) -> str:

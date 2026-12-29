@@ -98,13 +98,15 @@ class AnnotationTests(unittest.TestCase):
         with self.assertRaises(ValidationError):
             main.AnnotationReq(cfi="c", kind="margin-note")
 
-    def test_cascade_on_book_delete(self):
+    def test_demote_to_external_on_book_delete(self):
         a = main.create_annotation(self.b1, main.AnnotationReq(cfi="c"), {"id": self.u1})
         with db.conn() as con:
             con.execute("DELETE FROM user_books WHERE book_id=?", (self.b1,))
             con.execute("DELETE FROM books WHERE id=?", (self.b1,))
         with db.conn() as con:
-            self.assertIsNone(con.execute("SELECT 1 FROM annotations WHERE id=?", (a["id"],)).fetchone())
+            row = con.execute("SELECT book_id FROM annotations WHERE id=?", (a["id"],)).fetchone()
+            self.assertIsNotNone(row)
+            self.assertIsNone(row["book_id"])
 
     def test_export_markdown(self):
         main.create_annotation(self.b1, main.AnnotationReq(cfi="c1", text="quoted line", note="my note"), {"id": self.u1})
