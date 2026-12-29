@@ -31,6 +31,7 @@ def list_notebook_highlights(
     color: str = "",
     kind: str = "",
     source: str = "all",
+    member: str = "",
     favorited: int = 0,
     limit: int = 100,
     offset: int = 0,
@@ -44,6 +45,7 @@ def list_notebook_highlights(
         color=color,
         kind=kind,
         source=source,
+        member=member,
         favorited=favorited,
         limit=limit,
         offset=offset,
@@ -51,8 +53,8 @@ def list_notebook_highlights(
 
 
 @router.get("/notebook/tags")
-def list_notebook_tags(user=UserDep):
-    return notebook.list_notebook_tags(user["id"])
+def list_notebook_tags(source: str = "all", user=UserDep):
+    return notebook.list_notebook_tags(user["id"], source=source)
 
 
 class LinkExternalReq(BaseModel):
@@ -80,6 +82,7 @@ def export_notebook(
     tag: str = "",
     book_id: int | None = None,
     source: str = "all",
+    member: str = "",
     color: str = "",
     kind: str = "",
     favorited: int = 0,
@@ -92,6 +95,7 @@ def export_notebook(
         tag=tag,
         book_id=book_id,
         source=source,
+        member=member,
         color=color,
         kind=kind,
         favorited=favorited,

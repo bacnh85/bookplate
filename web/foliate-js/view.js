@@ -367,6 +367,7 @@ export class View extends HTMLElement {
     }
     async addAnnotation(annotation, remove) {
         const { value } = annotation
+        const key = String(annotation.key ?? value)
         if (value.startsWith(SEARCH_PREFIX)) {
             const cfi = value.replace(SEARCH_PREFIX, '')
             const { index, anchor } = await this.resolveNavigation(cfi)
@@ -374,11 +375,11 @@ export class View extends HTMLElement {
             if (obj) {
                 const { overlayer, doc } = obj
                 if (remove) {
-                    overlayer.remove(value)
+                    overlayer.remove(key)
                     return
                 }
                 const range = doc ? anchor(doc) : anchor
-                overlayer.add(value, range, this.#searchDraw, this.#searchDrawOptions)
+                overlayer.add(key, range, this.#searchDraw, this.#searchDrawOptions)
             }
             return
         }
@@ -386,10 +387,10 @@ export class View extends HTMLElement {
         const obj = this.#getOverlayer(index)
         if (obj) {
             const { overlayer, doc } = obj
-            overlayer.remove(value)
+            overlayer.remove(key)
             if (!remove) {
                 const range = doc ? anchor(doc) : anchor
-                const draw = (func, opts) => overlayer.add(value, range, func, opts)
+                const draw = (func, opts) => overlayer.add(key, range, func, opts)
                 this.#emit('draw-annotation', { draw, annotation, doc, range })
             }
         }
@@ -406,9 +407,9 @@ export class View extends HTMLElement {
     #createOverlayer({ doc, index }) {
         const overlayer = new Overlayer()
         doc.addEventListener('click', e => {
-            const [value, range] = overlayer.hitTest(e)
-            if (value && !value.startsWith(SEARCH_PREFIX)) {
-                this.#emit('show-annotation', { value, index, range })
+            const [key, range] = overlayer.hitTest(e)
+            if (key && !key.startsWith(SEARCH_PREFIX)) {
+                this.#emit('show-annotation', { value: key, key, index, range })
             }
         }, false)
 
@@ -420,12 +421,13 @@ export class View extends HTMLElement {
     }
     async showAnnotation(annotation) {
         const { value } = annotation
+        const key = annotation.key != null ? String(annotation.key) : value
         const resolved = await this.goTo(value)
         if (resolved) {
             const { index, anchor } = resolved
             const { doc } =  this.#getOverlayer(index)
             const range = anchor(doc)
-            this.#emit('show-annotation', { value, index, range })
+            this.#emit('show-annotation', { value, key, index, range })
         }
     }
     getCFI(index, range) {

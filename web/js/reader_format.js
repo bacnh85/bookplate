@@ -106,24 +106,43 @@ export function createReflowFormat({
 } = {}) {
   let activeIter = null;
 
+  const annoKey = (anno) => (anno && typeof anno === "object" && anno.id != null ? `anno:${anno.id}` : undefined);
+
+  const drawPayload = (anno) => {
+    const payload = { value: anno.cfi, color: anno.color, note: anno.note };
+    const key = annoKey(anno);
+    if (key) payload.key = key;
+    return payload;
+  };
+
+  const removePayload = (annoOrCfi) => {
+    if (annoOrCfi && typeof annoOrCfi === "object") {
+      const payload = { value: annoOrCfi.cfi };
+      const key = annoKey(annoOrCfi);
+      if (key) payload.key = key;
+      return payload;
+    }
+    return { value: annoOrCfi };
+  };
+
   const drawAnnotation = (anno) => {
     if (!anno || anno.kind === "bookmark") return;
     try {
-      const res = view?.addAnnotation?.({ value: anno.cfi, color: anno.color, note: anno.note });
+      const res = view?.addAnnotation?.(drawPayload(anno));
       if (res && typeof res.catch === "function") res.catch(() => {});
     } catch {}
   };
 
-  const removeAnnotation = (cfi) => {
+  const removeAnnotation = (annoOrCfi) => {
     try {
-      const res = view?.addAnnotation?.({ value: cfi }, true);
+      const res = view?.addAnnotation?.(removePayload(annoOrCfi), true);
       if (res && typeof res.catch === "function") res.catch(() => {});
     } catch {}
   };
 
   const redrawAnnotation = (anno) => {
     if (!anno) return;
-    removeAnnotation(anno.cfi);
+    removeAnnotation(anno);
     drawAnnotation(anno);
   };
 
@@ -134,21 +153,23 @@ export function createReflowFormat({
   };
 
   const clearAllAnnotations = (items) => {
-    forEachHighlight(items, (a) => removeAnnotation(a.cfi));
+    forEachHighlight(items, (a) => removeAnnotation(a));
   };
 
   const syncAllAnnotations = async (items) => {
     const list = [];
     forEachHighlight(items, (a) => list.push(a));
     for (const a of list) {
-      try { await view?.addAnnotation?.({ value: a.cfi, color: a.color, note: a.note }); } catch {}
+      try { await view?.addAnnotation?.(drawPayload(a)); } catch {}
     }
   };
 
   const handleDrawAnnotationEvent = (detail) => {
     const { draw, annotation } = detail || {};
     if (!draw || !annotation) return;
-    const a = annotation.note != null ? annotation : getAnnotationByValue?.(annotation.value);
+    const a = annotation.note != null
+      ? annotation
+      : (getAnnotationByValue?.(annotation.key ?? annotation.value) ?? getAnnotationByValue?.(annotation.value));
     if (a?.kind === "underline" || a?.color === "under") {
       draw(Overlayer?.underline, { color: "currentColor" });
     } else {

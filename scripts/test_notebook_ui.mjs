@@ -16,7 +16,7 @@ for (const id of [
   "nav-notebook", "notebook-due-badge", "home-review", "home-review-btn",
   "notebook-view", "nb-pane-highlights", "nb-pane-vocab", "nb-pane-review",
   "nb-import-dialog", "nb-vocab-dialog", "nb-link-dialog",
-  "nb-hl-search", "nb-vocab-search", "nb-review-stage", "nb-imp-preview-btn", "nb-imp-confirm",
+  "nb-hl-search", "nb-hl-member", "nb-hl-fav-wrap", "nb-vocab-search", "nb-review-stage", "nb-imp-preview-btn", "nb-imp-confirm",
 ]) {
   assert.ok(indexHtml.includes(`id="${id}"`), `Missing id="${id}" in web/index.html`);
 }
@@ -67,7 +67,10 @@ assert.ok(nbJs.includes("hlReqSeq") && nbJs.includes("vocabReqSeq") && nbJs.incl
 assert.ok(nbJs.includes("submittingReview"), "submitReview must guard double-submits");
 assert.ok(!nbJs.includes('toast(err.message, "err")'), "notebook.js must use toast(..., 'error'), not 'err'");
 assert.ok(nbJs.includes("state=${st}"), "vocab export must pass state filter");
-assert.ok(nbJs.includes('if (box && activeTab === "club") box.hidden = true;'), "Book Club tab must hide personal tag chips");
+assert.ok(nbJs.includes('source=shared'), "notebook.js must load shared tags for Book Club tab");
+assert.ok(nbJs.includes('p.set("member"'), "notebook.js must send member filter for Book Club tab");
+assert.ok(nbJs.includes('$("#nb-hl-member")'), "notebook.js must wire Book Club member filter");
+assert.ok(nbJs.includes('$("#nb-hl-fav-wrap")'), "notebook.js must hide private favorites filter on Book Club tab");
 assert.ok(nbJs.includes('import { renderQuoteCard } from "./quote_card.js";'), "notebook.js must import renderQuoteCard via relative ESM path");
 assert.ok(nbJs.includes('(v.repetitions || 0) > 0 ? "review" : "new"'), "unsuspending never-reviewed vocab must restore to 'new'");
 assert.ok(readerJs.includes("defineGen"), "reader.js #sel-define must guard async races");

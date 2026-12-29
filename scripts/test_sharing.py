@@ -195,6 +195,58 @@ class SharingTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await cx.get(f"/s/{tok}/download/{b1}")).status_code, 200)
             self.assertEqual((await cx.get(f"/s/{tok}/download/{b_out}")).status_code, 404)
 
+    async def test_public_collection_link_cannot_reshare_non_owned_book(self):
+        b_alice = _mk_book("Alice Owned", self.alice_id, "4" * 64)
+        b_bob = _mk_book("Bob Secret", self.bob_id, "5" * 64)
+        async with self._client() as cx:
+            await cx.post(f"/api/books/{b_bob}/share", headers=self.bob_hdrs, json={"username": "alice"})
+            c = (await cx.post("/api/collections", headers=self.alice_hdrs, json={"name": "Re-share Test"})).json()
+            await cx.post(f"/api/collections/{c['id']}/books", headers=self.alice_hdrs, json={"book_id": b_alice})
+            await cx.post(f"/api/collections/{c['id']}/books", headers=self.alice_hdrs, json={"book_id": b_bob})
+
+            r_link = await cx.post(
+                "/api/public-links",
+                headers=self.alice_hdrs,
+                json={"target_type": "collection", "target_id": c["id"]},
+            )
+            self.assertEqual(r_link.status_code, 201)
+            tok = r_link.json()["token"]
+
+            r_page = await cx.get(f"/s/{tok}")
+            self.assertEqual(r_page.status_code, 200)
+            self.assertIn("Alice Owned", r_page.text)
+            self.assertNotIn("Bob Secret", r_page.text)
+            self.assertEqual((await cx.get(f"/s/{tok}/download/{b_alice}")).status_code, 200)
+            self.assertEqual((await cx.get(f"/s/{tok}/download/{b_bob}")).status_code, 404)
+            self.assertEqual((await cx.get(f"/s/{tok}/cover/{b_bob}")).status_code, 404)
+
+    async def test_disabled_creator_invalidates_public_links(self):
+        b_alice = _mk_book("Alice Active", self.alice_id, "6" * 64)
+        async with self._client() as cx:
+            c = (await cx.post("/api/collections", headers=self.alice_hdrs, json={"name": "Alice Col"})).json()
+            await cx.post(f"/api/collections/{c['id']}/books", headers=self.alice_hdrs, json={"book_id": b_alice})
+            tok_book = (await cx.post(
+                "/api/public-links",
+                headers=self.alice_hdrs,
+                json={"target_type": "book", "target_id": b_alice},
+            )).json()["token"]
+            tok_col = (await cx.post(
+                "/api/public-links",
+                headers=self.alice_hdrs,
+                json={"target_type": "collection", "target_id": c["id"]},
+            )).json()["token"]
+
+            self.assertEqual((await cx.get(f"/s/{tok_book}")).status_code, 200)
+            self.assertEqual((await cx.get(f"/s/{tok_col}")).status_code, 200)
+
+            with db.conn() as con:
+                con.execute("UPDATE users SET status='disabled' WHERE id=?", (self.alice_id,))
+
+            self.assertEqual((await cx.get(f"/s/{tok_book}")).status_code, 404)
+            self.assertEqual((await cx.get(f"/s/{tok_book}/download/{b_alice}")).status_code, 404)
+            self.assertEqual((await cx.get(f"/s/{tok_col}")).status_code, 404)
+            self.assertEqual((await cx.get(f"/s/{tok_col}/download/{b_alice}")).status_code, 404)
+
     async def test_expiry_and_atomic_max_downloads(self):
         bid = _mk_book("Limited Book", self.alice_id, "5" * 64)
         async with self._client() as cx:

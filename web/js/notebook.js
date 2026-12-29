@@ -73,21 +73,31 @@ export function initNotebook({ api, esc, toast, openReader, showView, confirmDia
 
   function setTab(tab, skipLoad = false) {
     const allowed = ["highlights", "club", "vocab", "review"];
-    activeTab = allowed.includes(tab) ? tab : "highlights";
+    const nextTab = allowed.includes(tab) ? tab : "highlights";
+    const changed = nextTab !== activeTab;
+    activeTab = nextTab;
+    if (changed) {
+      activeTag = "";
+      if ($("#nb-hl-source")) $("#nb-hl-source").value = activeTab === "club" ? "shared" : "all";
+      if ($("#nb-hl-member")) $("#nb-hl-member").value = "";
+    }
     document.querySelectorAll(".nb-tab").forEach((b) => {
       const on = b.dataset.nbTab === activeTab;
       b.classList.toggle("active", on);
       b.setAttribute("aria-selected", on ? "true" : "false");
     });
     const isHl = activeTab === "highlights" || activeTab === "club";
+    const isClub = activeTab === "club";
     if ($("#nb-pane-highlights")) $("#nb-pane-highlights").hidden = !isHl;
     if ($("#nb-pane-vocab")) $("#nb-pane-vocab").hidden = activeTab !== "vocab";
     if ($("#nb-pane-review")) $("#nb-pane-review").hidden = activeTab !== "review";
-    if ($("#nb-hl-toolbar-filters")) $("#nb-hl-toolbar-filters").hidden = activeTab === "club";
-    if ($("#nb-tag-chips")) $("#nb-tag-chips").hidden = activeTab === "club" || !$("#nb-tag-chips").children.length;
-    if ($("#nb-ext-banner")) $("#nb-ext-banner").hidden = activeTab === "club" || !$("#nb-ext-banner").dataset.hasExt;
+    if ($("#nb-hl-toolbar-filters")) $("#nb-hl-toolbar-filters").hidden = false;
+    if ($("#nb-hl-member")) $("#nb-hl-member").hidden = !isClub;
+    if ($("#nb-hl-fav-wrap")) $("#nb-hl-fav-wrap").hidden = isClub;
+    if ($("#nb-tag-chips")) $("#nb-tag-chips").hidden = !$("#nb-tag-chips").children.length;
+    if ($("#nb-ext-banner")) $("#nb-ext-banner").hidden = isClub || !$("#nb-ext-banner").dataset.hasExt;
     if (!skipLoad) {
-      if (activeTab === "highlights" || activeTab === "club") {
+      if (isHl) {
         hlOffset = 0;
         loadTags();
         loadHighlights();
@@ -117,7 +127,8 @@ export function initNotebook({ api, esc, toast, openReader, showView, confirmDia
     const box = $("#nb-tag-chips");
     const vbox = $("#nb-vocab-tag-chips");
     try {
-      const tags = await api("/api/notebook/tags");
+      const tagQs = activeTab === "club" ? "?source=shared" : "";
+      const tags = await api(`/api/notebook/tags${tagQs}`);
       const renderInto = (el, cur, onPick) => {
         if (!el) return;
         if (!tags.length) { el.innerHTML = ""; el.hidden = true; return; }
@@ -131,7 +142,6 @@ export function initNotebook({ api, esc, toast, openReader, showView, confirmDia
         });
       };
       renderInto(box, activeTag, (val) => { activeTag = val; hlOffset = 0; loadTags(); loadHighlights(); });
-      if (box && activeTab === "club") box.hidden = true;
       renderInto(vbox, vocabTag, (val) => { vocabTag = val; vocabOffset = 0; loadTags(); loadVocab(); });
     } catch {
       if (box) box.hidden = true;
@@ -143,23 +153,26 @@ export function initNotebook({ api, esc, toast, openReader, showView, confirmDia
     const p = new URLSearchParams();
     const q = ($("#nb-hl-search")?.value || "").trim();
     if (q) p.set("q", q);
+    const src = $("#nb-hl-source")?.value || (activeTab === "club" ? "shared" : "all");
     if (activeTab === "club") {
       p.set("source", "shared");
+      if (src.startsWith("book:")) p.set("book_id", src.slice(5));
+      const member = $("#nb-hl-member")?.value || "";
+      if (member) p.set("member", member);
     } else {
-      const src = $("#nb-hl-source")?.value || "all";
       if (src.startsWith("book:")) {
         p.set("source", "shelf");
         p.set("book_id", src.slice(5));
       } else {
         p.set("source", src);
       }
-      if (activeTag) p.set("tag", activeTag);
-      const color = $("#nb-hl-color")?.value || "";
-      if (color) p.set("color", color);
-      const kind = $("#nb-hl-kind")?.value || "";
-      if (kind) p.set("kind", kind);
       if ($("#nb-hl-fav")?.checked) p.set("favorited", "1");
     }
+    if (activeTag) p.set("tag", activeTag);
+    const color = $("#nb-hl-color")?.value || "";
+    if (color) p.set("color", color);
+    const kind = $("#nb-hl-kind")?.value || "";
+    if (kind) p.set("kind", kind);
     return p;
   }
 
@@ -182,16 +195,33 @@ export function initNotebook({ api, esc, toast, openReader, showView, confirmDia
 
       // Populate book dropdown preserving selection
       const sel = $("#nb-hl-source");
-      if (sel && activeTab !== "club") {
-        const cur = sel.value || "all";
+      if (sel) {
+        const cur = sel.value || (activeTab === "club" ? "shared" : "all");
         const bookOpts = (data.books || []).map((b) =>
           `<option value="book:${b.id}">${esc(b.title)} (${b.count})</option>`
         ).join("");
-        sel.innerHTML = `<option value="all">All sources</option>`
-          + `<option value="shelf">On shelf</option>`
-          + `<option value="external">External (unlinked)</option>`
-          + (bookOpts ? `<optgroup label="Books">${bookOpts}</optgroup>` : "");
-        if ([...sel.options].some((o) => o.value === cur)) sel.value = cur;
+        if (activeTab === "club") {
+          sel.innerHTML = `<option value="shared">All shared books</option>`
+            + (bookOpts ? `<optgroup label="Books">${bookOpts}</optgroup>` : "");
+          sel.value = [...sel.options].some((o) => o.value === cur) ? cur : "shared";
+        } else {
+          sel.innerHTML = `<option value="all">All sources</option>`
+            + `<option value="shelf">On shelf</option>`
+            + `<option value="external">External (unlinked)</option>`
+            + (bookOpts ? `<optgroup label="Books">${bookOpts}</optgroup>` : "");
+          sel.value = [...sel.options].some((o) => o.value === cur) ? cur : "all";
+        }
+      }
+
+      // Populate Book Club member filter preserving selection
+      const msel = $("#nb-hl-member");
+      if (msel && activeTab === "club") {
+        const curM = msel.value || "";
+        const mOpts = (data.members || []).map((m) =>
+          `<option value="${esc(m.username)}">${esc(m.username)} (${m.count})</option>`
+        ).join("");
+        msel.innerHTML = `<option value="">All members</option>${mOpts}`;
+        msel.value = [...msel.options].some((o) => o.value === curM) ? curM : "";
       }
 
       // External unlinked groups banner
@@ -219,7 +249,7 @@ export function initNotebook({ api, esc, toast, openReader, showView, confirmDia
         if (empty) {
           empty.hidden = false;
           empty.textContent = activeTab === "club"
-            ? "No household-shared highlights yet. Share a highlight in the reader to see it here."
+            ? "No Book Club highlights yet. Opt in to sharing an annotation in the reader to share it with household members who have the same book."
             : "No matching highlights yet. Highlight passages in the reader or import from Kindle / Kobo.";
         }
         renderPager("#nb-hl-pager", total, hlOffset, HL_LIMIT, (off) => { hlOffset = off; loadHighlights(); });
@@ -281,7 +311,6 @@ export function initNotebook({ api, esc, toast, openReader, showView, confirmDia
       chip.className = "nb-tag-chip";
       chip.textContent = `#${t}`;
       chip.onclick = () => {
-        if (activeTab === "club") return;
         activeTag = t;
         hlOffset = 0;
         loadTags();
@@ -843,7 +872,7 @@ export function initNotebook({ api, esc, toast, openReader, showView, confirmDia
     clearTimeout(hlSearchTimer);
     hlSearchTimer = setTimeout(() => { hlOffset = 0; loadHighlights(); }, 220);
   });
-  ["#nb-hl-source", "#nb-hl-color", "#nb-hl-kind", "#nb-hl-fav"].forEach((s) => {
+  ["#nb-hl-source", "#nb-hl-member", "#nb-hl-color", "#nb-hl-kind", "#nb-hl-fav"].forEach((s) => {
     $(s)?.addEventListener("change", () => { hlOffset = 0; loadHighlights(); });
   });
   $("#nb-vocab-search")?.addEventListener("input", () => {

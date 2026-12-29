@@ -120,6 +120,7 @@ def _fetch_highlights(
     color: str = "",
     kind: str = "",
     source: str = "all",
+    member: str = "",
     favorited: int | bool = 0,
     limit: int | None = 100,
     offset: int = 0,
@@ -187,6 +188,10 @@ def _fetch_highlights(
     if kind in VALID_KINDS:
         wheres.append("a.kind=?")
         base_params.append(kind)
+    member_clean = (member or "").strip()
+    if member_clean and source == "shared":
+        wheres.append("LOWER(u.username)=LOWER(?)")
+        base_params.append(member_clean)
     if favorited and source != "shared":
         wheres.append("a.favorited=1")
 
@@ -316,6 +321,7 @@ def list_notebook_highlights(
     color: str = "",
     kind: str = "",
     source: str = "all",
+    member: str = "",
     favorited: int | bool = 0,
     limit: int = 100,
     offset: int = 0,
@@ -333,48 +339,83 @@ def list_notebook_highlights(
             color=color,
             kind=kind,
             source=source,
+            member=member,
             favorited=favorited,
             limit=limit,
             offset=offset,
         )
-        book_rows = con.execute(
-            f"""SELECT b.id, b.title, b.authors, COUNT(a.id) AS count
-                FROM annotations a
-                JOIN books b ON b.id=a.book_id
-                WHERE a.user_id=? AND a.book_id IN ({services.visible_book_ids_sql('?')})
-                GROUP BY b.id
-                ORDER BY count DESC, b.title COLLATE NOCASE""",
-            (user_id, user_id, user_id, user_id),
-        ).fetchall()
-        ext_rows = con.execute(
-            """SELECT source_title, source_authors, source_kind, COUNT(*) AS count
-               FROM annotations
-               WHERE user_id=? AND book_id IS NULL
-               GROUP BY LOWER(source_title), LOWER(source_authors)
-               ORDER BY count DESC, source_title COLLATE NOCASE""",
-            (user_id,),
-        ).fetchall()
+        member_rows = []
+        if source == "shared":
+            book_rows = con.execute(
+                f"""SELECT b.id, b.title, b.authors, COUNT(a.id) AS count
+                    FROM annotations a
+                    JOIN books b ON b.id=a.book_id
+                    WHERE a.shared=1 AND a.book_id IN ({services.visible_book_ids_sql('?')})
+                    GROUP BY b.id
+                    ORDER BY count DESC, b.title COLLATE NOCASE""",
+                (user_id, user_id, user_id),
+            ).fetchall()
+            member_rows = con.execute(
+                f"""SELECT u.id AS user_id, u.username, COUNT(a.id) AS count
+                    FROM annotations a
+                    JOIN users u ON u.id=a.user_id
+                    WHERE a.shared=1 AND a.book_id IN ({services.visible_book_ids_sql('?')})
+                    GROUP BY u.id
+                    ORDER BY count DESC, u.username COLLATE NOCASE""",
+                (user_id, user_id, user_id),
+            ).fetchall()
+            ext_rows = []
+        else:
+            book_rows = con.execute(
+                f"""SELECT b.id, b.title, b.authors, COUNT(a.id) AS count
+                    FROM annotations a
+                    JOIN books b ON b.id=a.book_id
+                    WHERE a.user_id=? AND a.book_id IN ({services.visible_book_ids_sql('?')})
+                    GROUP BY b.id
+                    ORDER BY count DESC, b.title COLLATE NOCASE""",
+                (user_id, user_id, user_id, user_id),
+            ).fetchall()
+            ext_rows = con.execute(
+                """SELECT source_title, source_authors, source_kind, COUNT(*) AS count
+                   FROM annotations
+                   WHERE user_id=? AND book_id IS NULL
+                   GROUP BY LOWER(source_title), LOWER(source_authors)
+                   ORDER BY count DESC, source_title COLLATE NOCASE""",
+                (user_id,),
+            ).fetchall()
     return {
         "items": items,
         "total": total,
         "books": [dict(r) for r in book_rows],
+        "members": [dict(r) for r in member_rows],
         "external_groups": [dict(r) for r in ext_rows],
     }
 
 
-def list_notebook_tags(user_id: int) -> list[dict]:
+def list_notebook_tags(user_id: int, *, source: str = "all") -> list[dict]:
     """List distinct Notebook tags across annotations and vocab ordered by frequency."""
+    if source not in VALID_SOURCES:
+        raise ValidationError("invalid source filter")
     with db.conn() as con:
-        arows = con.execute(
-            f"""SELECT a.tags FROM annotations a
-                WHERE a.user_id=? AND a.tags != ''
-                  AND (a.book_id IS NULL OR a.book_id IN ({services.visible_book_ids_sql('?')}))""",
-            (user_id, user_id, user_id, user_id),
-        ).fetchall()
-        vrows = con.execute(
-            "SELECT tags FROM vocab_items WHERE user_id=? AND tags != ''",
-            (user_id,),
-        ).fetchall()
+        if source == "shared":
+            arows = con.execute(
+                f"""SELECT a.tags FROM annotations a
+                    WHERE a.shared=1 AND a.tags != ''
+                      AND a.book_id IN ({services.visible_book_ids_sql('?')})""",
+                (user_id, user_id, user_id),
+            ).fetchall()
+            vrows = ()
+        else:
+            arows = con.execute(
+                f"""SELECT a.tags FROM annotations a
+                    WHERE a.user_id=? AND a.tags != ''
+                      AND (a.book_id IS NULL OR a.book_id IN ({services.visible_book_ids_sql('?')}))""",
+                (user_id, user_id, user_id, user_id),
+            ).fetchall()
+            vrows = con.execute(
+                "SELECT tags FROM vocab_items WHERE user_id=? AND tags != ''",
+                (user_id,),
+            ).fetchall()
     counts: Counter[str] = Counter()
     labels: dict[str, str] = {}
     for r in (*arows, *vrows):
@@ -808,6 +849,7 @@ def export_notebook(
     tag: str = "",
     book_id: int | None = None,
     source: str = "all",
+    member: str = "",
     color: str = "",
     kind: str = "",
     favorited: int | bool = 0,
@@ -822,10 +864,11 @@ def export_notebook(
             user_id,
             q=q,
             book_id=book_id,
-            tag=tag if eff_source != "shared" else "",
+            tag=tag,
             color=color,
             kind=kind,
             source=eff_source,
+            member=member,
             favorited=favorited if eff_source != "shared" else 0,
             limit=None,
             offset=0,
