@@ -79,6 +79,8 @@ const progress = createReaderProgress({
   transport,
   storage: { get: lsGet, set: lsSet },
   outbox,
+  heartbeatMs: 60_000,
+  idleTimeoutMs: 120_000,
   onStatus: (msg) => setSyncStatus(msg),
 });
 
@@ -988,7 +990,7 @@ function renderAnnoList() {
   list.innerHTML = "";
   const items = [...annos.values()].sort((a, b) => a.id - b.id);
   const hasOwn = items.some((a) => a.is_own !== false);
-  $("#anno-export").hidden = $("#anno-export-obsidian").hidden = !hasOwn;
+  $("#anno-export").hidden = $("#anno-export-obsidian").hidden = $("#anno-export-json").hidden = !hasOwn;
   if (!items.length) {
     const emptyMsg = !readerFormat.supportsAnnotations && readerFormat.supportsBookmarks
       ? "No bookmarks yet." : "No highlights yet.";
@@ -1086,6 +1088,10 @@ $("#btn-anno").onclick = () => {
 $("#anno-close").onclick = () => { $("#anno-panel").hidden = true; };
 $("#anno-export").onclick = () => open(`/api/annotations/export.md?book_id=${encodeURIComponent(id)}`, "_blank", "noopener,noreferrer");
 $("#anno-export-obsidian").onclick = () => open(`/api/annotations/export.md?book_id=${encodeURIComponent(id)}&format=obsidian`, "_blank", "noopener,noreferrer");
+$("#anno-export-json").onclick = () => open(`/api/annotations/export.json?book_id=${encodeURIComponent(id)}`, "_blank", "noopener,noreferrer");
+if ($("#anno-open-notebook")) {
+  $("#anno-open-notebook").href = `/#notebook/highlights?book_id=${encodeURIComponent(id)}`;
+}
 
 /* ---- in-book search (delegated to Reader Format adapter) ---- */
 let searchGen = 0;
@@ -1770,6 +1776,9 @@ async function openFoliate(file) {
   });
   view.addEventListener("load", ({ detail }) => {  // per-section selection watching
     detail.doc.addEventListener("selectionchange", onDocSelection);
+    for (const ev of ["pointerdown", "keydown", "wheel", "touchstart"]) {
+      detail.doc.addEventListener(ev, () => progress.recordActivity(), { passive: true });
+    }
     readerFormat.onSectionLoad(detail.doc, detail.index);
   });
 
@@ -1795,8 +1804,13 @@ async function openFoliate(file) {
   }
 }
 
-addEventListener("pagehide", () => progress.flush());
-document.addEventListener("visibilitychange", () => { if (document.hidden) progress.flush(); });
+addEventListener("pagehide", () => { progress.setActive(false); progress.flush(); });
+document.addEventListener("visibilitychange", () => {
+  progress.setActive(!document.hidden);
+});
+for (const ev of ["pointerdown", "keydown", "wheel", "touchstart"]) {
+  addEventListener(ev, () => progress.recordActivity(), { passive: true });
+}
 
 // One Range-backed pseudo-File for EVERY format. foliate/pdf.js/zip.js all
 // consume only {size, slice(a,b).arrayBuffer()} (zip.js's BlobReader does

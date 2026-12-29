@@ -340,7 +340,9 @@ class ReaderToolsTests(unittest.TestCase):
         # Readwise JSON export
         r_json = self.client.get(f"/api/annotations/export.json?book_id={self.b1}", headers=self.u1_hdr)
         self.assertEqual(r_json.status_code, 200)
-        items = r_json.json()
+        payload = r_json.json()
+        self.assertIn("highlights", payload)
+        items = payload["highlights"]
         self.assertEqual(len(items), 2)
         self.assertEqual(items[0]["text"], "Tell me, O Muse")
         self.assertEqual(items[0]["title"], "The Odyssey")
@@ -349,6 +351,8 @@ class ReaderToolsTests(unittest.TestCase):
         self.assertEqual(items[0]["location"], "epubcfi(/6/2)")
         self.assertEqual(items[0]["color"], "yellow")
         self.assertEqual(items[0]["kind"], "highlight")
+        self.assertIn("tags", items[0])
+        self.assertIn("favorited", items[0])
         self.assertIn("highlighted_at", items[0])
 
         # Bob cannot see Alice's book annotations
@@ -358,7 +362,7 @@ class ReaderToolsTests(unittest.TestCase):
         )
         self.assertEqual(
             self.client.get("/api/annotations/export.json", headers=self.u2_hdr).json(),
-            [],
+            {"highlights": []},
         )
 
     def test_define_word_non_ascii_and_validation(self):

@@ -16,6 +16,7 @@ CREATE TABLE IF NOT EXISTS users(
   role TEXT NOT NULL DEFAULT 'user',
   status TEXT NOT NULL DEFAULT 'active',
   token_version INTEGER NOT NULL DEFAULT 1,
+  timezone TEXT NOT NULL DEFAULT 'UTC',
   created_at TEXT DEFAULT (datetime('now'))
 );
 CREATE TABLE IF NOT EXISTS oidc_identities(
@@ -205,6 +206,7 @@ CREATE TABLE IF NOT EXISTS review_logs(
   item_type TEXT NOT NULL CHECK(item_type IN ('highlight','vocab')),
   item_id INTEGER NOT NULL,
   action TEXT NOT NULL,
+  prev_state_json TEXT NOT NULL DEFAULT '',
   reviewed_at TEXT DEFAULT (datetime('now'))
 );
 -- per-user shelf metadata: read status + rating + journal (nothing = unset)
@@ -618,6 +620,11 @@ def init() -> None:
             c.execute("ALTER TABLE users ADD COLUMN status TEXT NOT NULL DEFAULT 'active'")
         if "token_version" not in ucols:
             c.execute("ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 1")
+        if "timezone" not in ucols:
+            c.execute("ALTER TABLE users ADD COLUMN timezone TEXT NOT NULL DEFAULT 'UTC'")
+        rl_cols = {r["name"] for r in c.execute("PRAGMA table_info(review_logs)")}
+        if rl_cols and "prev_state_json" not in rl_cols:
+            c.execute("ALTER TABLE review_logs ADD COLUMN prev_state_json TEXT NOT NULL DEFAULT ''")
         bcols = {r["name"] for r in c.execute("PRAGMA table_info(books)")}
         if "cover_color" not in bcols:
             c.execute("ALTER TABLE books ADD COLUMN cover_color TEXT")

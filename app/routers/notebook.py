@@ -33,6 +33,7 @@ def list_notebook_highlights(
     source: str = "all",
     member: str = "",
     favorited: int = 0,
+    review_state: str = "",
     limit: int = 100,
     offset: int = 0,
     user=UserDep,
@@ -47,6 +48,7 @@ def list_notebook_highlights(
         source=source,
         member=member,
         favorited=favorited,
+        review_state=review_state,
         limit=limit,
         offset=offset,
     )
@@ -227,6 +229,15 @@ def submit_review(req: ReviewSubmitReq, user=UserDep):
     return notebook.submit_review(
         user["id"], item_type=req.item_type, item_id=req.item_id, action=req.action
     )
+
+
+class ReviewUndoReq(BaseModel):
+    log_id: int | None = None
+
+
+@router.post("/review/undo")
+def undo_review(req: ReviewUndoReq | None = None, user=UserDep):
+    return notebook.undo_review(user["id"], log_id=req.log_id if req else None)
 
 
 # ---------- D. Kindle & Kobo Importers ----------

@@ -614,4 +614,56 @@ function makeMemoryStorage(initial = {}) {
   progress.dispose();
 }
 
+// 14. Active reading heartbeats emit idle-capped duration_sec even when pct is unchanged
+{
+  const storage = makeMemoryStorage();
+  const baseMs = Date.parse("2026-04-02T10:00:00.000Z");
+  const clock = makeFakeClock(baseMs);
+  const sent = [];
+  const transport = {
+    async request(_path, opts) {
+      sent.push(opts.json);
+      return { updated_at: "2026-04-02 10:05:00" };
+    },
+  };
+  const progress = createReaderProgress({
+    bookId: 42,
+    transport,
+    storage,
+    clock,
+    debounceMs: 1000,
+    heartbeatMs: 60_000,
+    idleTimeoutMs: 120_000,
+  });
+
+  // Start reading at 12%
+  progress.recordLocation({ cfi: "cfi-12", pct: 12 });
+  await clock.advance(1000);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].pct, 12);
+
+  // User stays active (no pct change) for 60s -> heartbeat fires with duration_sec
+  await clock.advance(30_000);
+  progress.recordActivity();
+  await clock.advance(30_000);
+  assert.ok(sent.length >= 2, `expected heartbeat PUT, got ${sent.length}`);
+  assert.equal(sent[1].pct, 12);
+  assert.equal(sent[1].cfi, "cfi-12");
+  assert.ok(sent[1].duration_sec >= 58 && sent[1].duration_sec <= 62, `got duration_sec=${sent[1].duration_sec}`);
+
+  // Hide tab -> pauses active accumulation; idle beyond timeout does not accrue
+  progress.setActive(false);
+  const countAfterHide = sent.length;
+  await clock.advance(10 * 60_000); // 10 minutes hidden
+  assert.equal(sent.length, countAfterHide, "hidden tab must not send heartbeats");
+
+  // Re-show tab and wait past idleTimeoutMs without activity -> no unbounded time accrued
+  progress.setActive(true);
+  await clock.advance(5 * 60_000);
+  const totalDurAfterIdle = sent.slice(countAfterHide).reduce((s, p) => s + (p.duration_sec || 0), 0);
+  assert.ok(totalDurAfterIdle <= 125, `idle time must be capped at idleTimeoutMs, got ${totalDurAfterIdle}`);
+
+  progress.dispose();
+}
+
 console.log("test_reader_progress OK");
