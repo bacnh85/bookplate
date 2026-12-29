@@ -69,6 +69,34 @@ class _RenderedEntry:
     digest: str
 
 
+_OFFLINE_EXTRA_SHELL_PATHS = (
+    "fonts/Literata-VF-viet.woff2",
+    "fonts/Literata-Italic-VF-viet.woff2",
+    "foliate-js/view.js",
+    "foliate-js/epub.js",
+    "foliate-js/epubcfi.js",
+    "foliate-js/pdf.js",
+    "foliate-js/comic-book.js",
+    "foliate-js/mobi.js",
+    "foliate-js/fb2.js",
+    "foliate-js/fixed-layout.js",
+    "foliate-js/paginator.js",
+    "foliate-js/progress.js",
+    "foliate-js/overlayer.js",
+    "foliate-js/text-walker.js",
+    "foliate-js/search.js",
+    "foliate-js/tts.js",
+    "foliate-js/footnotes.js",
+    "foliate-js/sanitize.js",
+    "foliate-js/vendor/fflate.js",
+    "foliate-js/vendor/zip.js",
+    "foliate-js/vendor/pdfjs/pdf.mjs",
+    "foliate-js/vendor/pdfjs/pdf.worker.mjs",
+    "foliate-js/vendor/pdfjs/text_layer_builder.css",
+    "foliate-js/vendor/pdfjs/annotation_layer_builder.css",
+)
+
+
 @dataclass(slots=True)
 class _SwEntry:
     stat: tuple[int, int]
@@ -447,10 +475,26 @@ class AssetDelivery:
         items.sort(key=lambda pair: pair[0])
         return tuple(items)
 
+    def _list_extra_shell_assets(self) -> tuple[tuple[str, tuple[int, int]], ...]:
+        items: list[tuple[str, tuple[int, int]]] = []
+        for rel in _OFFLINE_EXTRA_SHELL_PATHS:
+            p = self.directory / rel
+            if not p.is_file():
+                continue
+            try:
+                resolved = p.resolve()
+                if not resolved.is_relative_to(self.directory):
+                    continue
+                items.append((resolved.relative_to(self.directory).as_posix(), _stat_key(resolved)))
+            except OSError:
+                continue
+        items.sort(key=lambda pair: pair[0])
+        return tuple(items)
+
     def _render_sw(self) -> tuple[str, bytes]:
         sw_path = self.directory / "sw.js"
         sw_stat = _stat_key(sw_path)
-        js_files = self._list_js_helpers()
+        js_files = self._list_js_helpers() + self._list_extra_shell_assets()
 
         cached = self._sw_cache
         if (
