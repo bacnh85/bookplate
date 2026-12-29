@@ -502,7 +502,7 @@ class LockoutAndSessionTests(unittest.TestCase):
             out = main.login(main.Credentials(username="boss", password="password1"), Response())
             self.assertIn("token", out)
 
-    def test_opds_basic_auth_with_api_token_for_sso_only_users(self):
+    def test_opds_basic_auth_with_api_token_for_sso_and_password_users(self):
         sso_uid = _mk_user("sso_reader", password=None)
         pw_uid = _mk_user("pw_reader", password="password1")
 
@@ -519,8 +519,11 @@ class LockoutAndSessionTests(unittest.TestCase):
         # rejected with normal password or other user's token
         self.assertIsNone(auth._user_from_basic(basic_req("sso_reader", "anypass")))
         self.assertIsNone(auth._user_from_basic(basic_req("sso_reader", tok_pw)))
-        # password user does NOT accept bp_ token via Basic auth
-        self.assertIsNone(auth._user_from_basic(basic_req("pw_reader", tok_pw)))
+        # local-password user ALSO accepts their own bp_ token via Basic auth (OPDS clients)
+        pw_row = auth._user_from_basic(basic_req("pw_reader", tok_pw))
+        self.assertEqual(pw_row["id"], pw_uid)
+        # password user still rejects another user's bp_ token
+        self.assertIsNone(auth._user_from_basic(basic_req("pw_reader", tok_sso)))
         # revoked token fails
         tok_id = main.token_list(user={"id": sso_uid})[0]["id"]
         main.token_delete(tok_id, user={"id": sso_uid})

@@ -210,6 +210,117 @@ class Phase4Tests(unittest.TestCase):
         import xml.etree.ElementTree as ET
         ET.fromstring(r_inj.text)
 
+    def test_04b_opds_timestamps_pagination_authors_v2_and_kindle_http(self):
+        from urllib.parse import quote
+        from app import kindle, settings
+
+        u, tok = _create_user("opds_polish_user", "user")
+        hdrs = {"Authorization": f"Bearer {tok}"}
+
+        b1 = self._upload_pdf(hdrs, "opds1.pdf", _make_pdf_bytes("OPDS Book 1"))
+        b2 = self._upload_pdf(hdrs, "opds2.pdf", _make_pdf_bytes("OPDS Book 2"))
+        # Multi-author and "Last, First" single author
+        self.client.patch(
+            f"/api/books/{b1['id']}",
+            headers=hdrs,
+            json={"authors": "Ada Lovelace, Grace Hopper", "series": "Compute", "series_index": 1},
+        )
+        self.client.patch(
+            f"/api/books/{b2['id']}",
+            headers=hdrs,
+            json={"authors": "Le Guin, Ursula K.", "series": "Compute", "series_index": 2},
+        )
+        col_id = self.client.post("/api/collections", headers=hdrs, json={"name": "OPDS Col"}).json()["id"]
+        self.client.post(f"/api/collections/{col_id}/books", headers=hdrs, json={"book_id": b1["id"]})
+        self.client.post(f"/api/collections/{col_id}/books", headers=hdrs, json={"book_id": b2["id"]})
+        ss_id = self.client.post(
+            "/api/smart-shelves",
+            headers=hdrs,
+            json={"name": "All PDFs", "rules": {"match": "all", "rules": [{"field": "ext", "op": "eq", "value": "pdf"}]}},
+        ).json()["id"]
+
+        # 1. Dynamic timestamps (never hardcoded 2026-01-01T00:00:00Z)
+        for path in ("/opds/nav", "/opds", f"/opds/collections/{col_id}"):
+            r = self.client.get(path, headers=hdrs)
+            self.assertEqual(r.status_code, 200)
+            self.assertNotIn("2026-01-01T00:00:00Z", r.text)
+
+        # 2. Sub-feed pagination on collections, smart shelves, series, authors
+        for path in (
+            f"/opds/collections/{col_id}",
+            f"/opds/smart-shelves/{ss_id}",
+            "/opds/series/Compute",
+        ):
+            r_p1 = self.client.get(f"{path}?page=1&size=1", headers=hdrs)
+            self.assertEqual(r_p1.status_code, 200)
+            self.assertIn('rel="next"', r_p1.text)
+            r_p2 = self.client.get(f"{path}?page=2&size=1", headers=hdrs)
+            self.assertEqual(r_p2.status_code, 200)
+            self.assertIn('rel="previous"', r_p2.text)
+
+        # 3. Multi-author split matches library.split_authors ("Last, First" preserved)
+        r_auths = self.client.get("/opds/authors", headers=hdrs)
+        self.assertEqual(r_auths.status_code, 200)
+        self.assertIn("<title>Ada Lovelace</title>", r_auths.text)
+        self.assertIn("<title>Grace Hopper</title>", r_auths.text)
+        self.assertIn("<title>Le Guin, Ursula K.</title>", r_auths.text)
+        self.assertNotIn("<title>Ada Lovelace, Grace Hopper</title>", r_auths.text)
+        r_gh = self.client.get(f"/opds/authors/{quote('Grace Hopper', safe='')}", headers=hdrs)
+        self.assertEqual(r_gh.status_code, 200)
+        self.assertIn("OPDS Book 1", r_gh.text)
+        self.assertNotIn("OPDS Book 2", r_gh.text)
+
+        # 4. OPDS 2.0 native JSON navigation including Smart Shelves
+        v2 = self.client.get("/opds/v2", headers=hdrs).json()
+        nav = v2["navigation"]
+        nav_by_title = {it["title"]: it for it in nav}
+        self.assertIn("Smart Shelves", nav_by_title)
+        for it in nav:
+            self.assertEqual(it["type"], "application/opds+json")
+            self.assertTrue(it["href"].startswith("/opds/v2"))
+        r_v2_ss = self.client.get("/opds/v2/smart-shelves", headers=hdrs)
+        self.assertEqual(r_v2_ss.status_code, 200)
+        self.assertIn("All PDFs", str(r_v2_ss.json()["navigation"]))
+        r_v2_ss_b = self.client.get(f"/opds/v2/smart-shelves/{ss_id}?page=1&size=1", headers=hdrs)
+        self.assertEqual(r_v2_ss_b.status_code, 200)
+        self.assertEqual(len(r_v2_ss_b.json()["publications"]), 1)
+
+        # 5. Kindle HTTP edge: GET /api/me exposes kindle_from to non-admins; PATCH device; admin SMTP test
+        settings.set("kindle.from", "library-sender@example.com")
+        me_res = self.client.get("/api/me", headers=hdrs).json()
+        self.assertEqual(me_res["kindle_from"], "library-sender@example.com")
+
+        devs = self.client.post(
+            "/api/kindle/devices",
+            headers=hdrs,
+            json={"label": "Old PW", "email": "opds_pw@kindle.com"},
+        ).json()
+        did = devs[0]["id"]
+        patched = self.client.patch(
+            f"/api/kindle/devices/{did}",
+            headers=hdrs,
+            json={"label": "New PW", "is_default": True},
+        )
+        self.assertEqual(patched.status_code, 200)
+        self.assertEqual(patched.json()[0]["label"], "New PW")
+        self.assertEqual(patched.json()[0]["is_default"], 1)
+
+        # Non-admin denied on SMTP test
+        self.assertEqual(
+            self.client.post("/api/admin/kindle/test", headers=hdrs, json={"to": "a@example.com"}).status_code,
+            403,
+        )
+        # Admin gets 502 on KindleError and 200 on success
+        with mock.patch.object(kindle, "test_smtp", side_effect=kindle.KindleError("smtp down")):
+            self.assertEqual(
+                self.client.post("/api/admin/kindle/test", headers=self.admin_headers, json={"to": "a@example.com"}).status_code,
+                502,
+            )
+        with mock.patch.object(kindle, "test_smtp", return_value={"ok": True, "to": "a@example.com"}):
+            r_ok = self.client.post("/api/admin/kindle/test", headers=self.admin_headers, json={"to": "a@example.com"})
+            self.assertEqual(r_ok.status_code, 200)
+            self.assertEqual(r_ok.json(), {"ok": True, "to": "a@example.com"})
+
     def test_05_koreader_sync(self):
         self.assertEqual(self.client.get("/api/koreader/healthcheck").json(), {"state": "OK"})
         self.assertEqual(self.client.get("/api/koreader/users/auth").status_code, 401)
@@ -367,6 +478,171 @@ class Phase4Tests(unittest.TestCase):
         self.assertEqual(calls[0][2]["started_at"], today)
         self.assertEqual(calls[1][2]["status"], "read")
         self.assertEqual(calls[1][2]["finished_at"], today)
+
+    def test_05c_koreader_partial_md5_and_backfill(self):
+        # Build a valid PDF > 20 KiB so offsets 0, 1024, 4096, 16384 are all sampled
+        base_pdf = _make_pdf_bytes("Partial MD5 Book")
+        big_pdf = base_pdf + b"\n%" + (b"0123456789abcdef" * 1600)
+        expected_md5 = hashlib.md5()
+        for off in (0, 1024, 4096, 16384):
+            expected_md5.update(big_pdf[off : off + 1024])
+        expected_hex = expected_md5.hexdigest()
+
+        tmp_file = _TMP / "partial_md5_sample.pdf"
+        tmp_file.write_bytes(big_pdf)
+        self.assertEqual(storage.koreader_partial_md5(tmp_file), expected_hex)
+
+        b = self._upload_pdf(self.user_headers, "partial.pdf", big_pdf)
+        self.assertEqual(b["koreader_md5"], expected_hex)
+        self.assertNotEqual(b["koreader_md5"], b["md5"])
+
+        # Clear koreader_md5 to simulate a pre-migration book, then confirm KOReader sync
+        # lazily backfills and matches the book via partial MD5.
+        with db.conn() as con:
+            con.execute("UPDATE books SET koreader_md5=NULL WHERE id=?", (b["id"],))
+        tok_res = self.client.post("/api/tokens", headers=self.user_headers, json={"label": "KO-PMD5"}).json()
+        ko_headers = {"x-auth-user": self.user["username"], "x-auth-key": tok_res["token"]}
+        r_put = self.client.put(
+            "/api/koreader/syncs/progress",
+            headers=ko_headers,
+            json={"document": expected_hex, "progress": "/body/p[1]", "percentage": 0.61},
+        )
+        self.assertEqual(r_put.status_code, 200)
+        detail = self.client.get(f"/api/books/{b['id']}", headers=self.user_headers).json()
+        self.assertEqual(detail["progress_pct"], 61)
+        self.assertEqual(detail["koreader_md5"], expected_hex)
+
+    def test_05d_koreader_sync_key_create_guard_conflict_and_bidirectional(self):
+        auth.reset_rate_limits()
+        # 1. Config initially unconfigured
+        cfg0 = self.client.get("/api/koreader/config", headers=self.user_headers)
+        self.assertEqual(cfg0.status_code, 200)
+        self.assertFalse(cfg0.json()["configured"])
+        self.assertEqual(cfg0.json()["username"], self.user["username"])
+        self.assertIn("/api/koreader", cfg0.json()["sync_url"])
+
+        # Reject too-short sync key
+        self.assertEqual(
+            self.client.put("/api/koreader/config", headers=self.user_headers, json={"sync_key": "123"}).status_code,
+            422,
+        )
+
+        # Save dedicated KOReader sync key (stored strictly as kosync MD5 hash)
+        sync_key = "my-dedicated-ko-key"
+        expected_ko_md5 = hashlib.md5(sync_key.encode("utf-8")).hexdigest()
+        r_save = self.client.put(
+            "/api/koreader/config",
+            headers=self.user_headers,
+            json={"sync_key": sync_key},
+        )
+        self.assertEqual(r_save.status_code, 200)
+        self.assertTrue(r_save.json()["configured"])
+        with db.conn() as con:
+            urow = con.execute(
+                "SELECT koreader_auth_key, password_hash FROM users WHERE id=?",
+                (self.user["id"],),
+            ).fetchone()
+        self.assertEqual(urow["koreader_auth_key"], expected_ko_md5)
+        self.assertNotIn(sync_key, urow["koreader_auth_key"])
+        self.assertNotEqual(urow["koreader_auth_key"], hashlib.md5(b"secret6").hexdigest())
+
+        # Login password MD5 must NOT authenticate KOReader
+        bad_hdrs = {
+            "x-auth-user": self.user["username"],
+            "x-auth-key": hashlib.md5(b"secret6").hexdigest(),
+        }
+        self.assertEqual(self.client.get("/api/koreader/users/auth", headers=bad_hdrs).status_code, 401)
+
+        # Dedicated sync key MD5 authenticates (case-insensitive username & hex key)
+        auth.reset_rate_limits()
+        ko_hdrs = {
+            "x-auth-user": self.user["username"].upper(),
+            "x-auth-key": expected_ko_md5.upper(),
+        }
+        self.assertEqual(self.client.get("/api/koreader/users/auth", headers=ko_hdrs).json(), {"authorized": "OK"})
+
+        # POST /users/create rejected cleanly (403) without creating a user
+        r_create = self.client.post(
+            "/api/koreader/users/create",
+            json={"username": "anon_ko_user", "password": "a" * 32},
+        )
+        self.assertEqual(r_create.status_code, 403)
+        with db.conn() as con:
+            self.assertIsNone(
+                con.execute("SELECT 1 FROM users WHERE username='anon_ko_user'").fetchone()
+            )
+
+        # Upload a book and test bidirectional fallback + conflict check
+        pdf_bytes = _make_pdf_bytes("Bidirectional KOReader Book")
+        b = self._upload_pdf(self.user_headers, "bidir.pdf", pdf_bytes)
+        doc_hash = b["koreader_md5"]
+
+        # Web reader sets progress first (no koreader_progress row yet)
+        self.assertEqual(
+            self.client.put(
+                f"/api/books/{b['id']}/progress",
+                headers=self.user_headers,
+                json={"cfi": "epubcfi(/6/2)", "pct": 37},
+            ).status_code,
+            200,
+        )
+        g1 = self.client.get(f"/api/koreader/syncs/progress/{doc_hash}", headers=ko_hdrs).json()
+        self.assertAlmostEqual(g1["percentage"], 0.37, places=2)
+        self.assertEqual(g1["progress"], "epubcfi(/6/2)")
+
+        # KOReader pushes newer progress with explicit timestamp
+        now_ts = int(datetime.now(timezone.utc).timestamp())
+        r_newer = self.client.put(
+            "/api/koreader/syncs/progress",
+            headers=ko_hdrs,
+            json={
+                "document": doc_hash,
+                "progress": "/body/DocFragment[4]/p[1]",
+                "percentage": 0.65,
+                "device": "Kobo Libra",
+                "device_id": "libra-1",
+                "timestamp": now_ts + 60,
+            },
+        )
+        self.assertEqual(r_newer.status_code, 200)
+
+        # Stale KOReader push with older timestamp must NOT overwrite newer progress
+        r_stale = self.client.put(
+            "/api/koreader/syncs/progress",
+            headers=ko_hdrs,
+            json={
+                "document": doc_hash,
+                "progress": "/body/DocFragment[1]/p[1]",
+                "percentage": 0.12,
+                "device": "Old Device",
+                "device_id": "old-1",
+                "timestamp": now_ts - 3600,
+            },
+        )
+        self.assertEqual(r_stale.status_code, 200)
+        g2 = self.client.get(f"/api/koreader/syncs/progress/{doc_hash}", headers=ko_hdrs).json()
+        self.assertAlmostEqual(g2["percentage"], 0.65, places=2)
+        self.assertEqual(g2["progress"], "/body/DocFragment[4]/p[1]")
+
+        # Newer web progress overrides older koreader_progress on GET
+        with db.conn() as con:
+            con.execute(
+                "UPDATE koreader_progress SET updated_at=datetime('now', '-30 minutes') WHERE user_id=? AND document=?",
+                (self.user["id"], doc_hash),
+            )
+            con.execute(
+                "UPDATE reading_progress SET pct=82, cfi='epubcfi(/6/10)', updated_at=datetime('now', '+5 minutes') WHERE user_id=? AND book_id=?",
+                (self.user["id"], b["id"]),
+            )
+        g3 = self.client.get(f"/api/koreader/syncs/progress/{doc_hash}", headers=ko_hdrs).json()
+        self.assertAlmostEqual(g3["percentage"], 0.82, places=2)
+        self.assertEqual(g3["progress"], "epubcfi(/6/10)")
+
+        # Clearing sync key revokes MD5 access immediately
+        self.assertEqual(self.client.delete("/api/koreader/config", headers=self.user_headers).status_code, 200)
+        auth.reset_rate_limits()
+        self.assertEqual(self.client.get("/api/koreader/users/auth", headers=ko_hdrs).status_code, 401)
+        self.assertFalse(self.client.get("/api/koreader/config", headers=self.user_headers).json()["configured"])
 
     def test_06_reading_goals(self):
         r0 = self.client.get("/api/goals", headers=self.user_headers)

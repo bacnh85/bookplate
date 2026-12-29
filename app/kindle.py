@@ -45,6 +45,11 @@ def smtp_ready() -> bool:
     return bool(settings.get("kindle.smtp_host"))
 
 
+def sender_address() -> str:
+    """Return the configured sender email (without exposing SMTP credentials)."""
+    return (settings.get("kindle.from") or settings.get("kindle.smtp_user") or "").strip()
+
+
 def normalize_email(raw: str) -> str:
     """Validate and normalize an optional email address; empty string clears."""
     s = (raw or "").strip()
@@ -206,39 +211,127 @@ def send(
             raise KindleError(f"SMTP: {e}")
 
 
+def test_smtp(to: str, *, smtp_opener=None) -> dict:
+    """Send a plain-text test email through the configured SMTP gateway."""
+    try:
+        clean_to = normalize_email(to)
+    except ValueError as exc:
+        raise errors.ValidationError(str(exc)) from exc
+    if not clean_to:
+        raise errors.ValidationError("enter a recipient email address for the SMTP test")
+    cfg = _smtp_config()
+    msg = EmailMessage()
+    msg["From"] = re.sub(r"[\r\n]+", " ", cfg[3])
+    msg["To"] = clean_to
+    msg["Subject"] = "Bookplate SMTP test"
+    msg["Date"] = format_datetime(datetime.now(timezone.utc))
+    msg.set_content(
+        "This is a test email from Bookplate confirming your SMTP gateway is configured correctly."
+    )
+    opener = smtp_opener or open_smtp
+    with opener(cfg) as s:
+        try:
+            s.send_message(msg)
+        except (smtplib.SMTPException, OSError) as e:
+            raise KindleError(f"SMTP: {e}")
+    return {"ok": True, "to": clean_to}
+
+
 def list_devices(user_id: int) -> list[dict]:
     with db.conn() as con:
         rows = con.execute(
-            "SELECT id, label, email FROM kindle_devices WHERE user_id=? ORDER BY id",
+            """SELECT id, label, email, is_default
+               FROM kindle_devices
+               WHERE user_id=?
+               ORDER BY is_default DESC, id ASC""",
             (user_id,),
         ).fetchall()
     return [dict(r) for r in rows]
 
 
-def add_device(user_id: int, email: str, label: str = "") -> list[dict]:
+def add_device(
+    user_id: int,
+    email: str,
+    label: str = "",
+    *,
+    is_default: bool = False,
+) -> list[dict]:
     clean_email = (email or "").strip()
     if not EMAIL_RE.match(clean_email) or not clean_email.lower().endswith("@kindle.com"):
         raise errors.ValidationError("enter your Kindle address (ends in @kindle.com)")
     clean_label = (label or "").strip() or clean_email
     with db.conn() as con:
+        has_any = bool(
+            con.execute("SELECT 1 FROM kindle_devices WHERE user_id=? LIMIT 1", (user_id,)).fetchone()
+        )
+        make_default = bool(is_default or not has_any)
+        if make_default and has_any:
+            con.execute("UPDATE kindle_devices SET is_default=0 WHERE user_id=?", (user_id,))
         try:
             con.execute(
-                "INSERT INTO kindle_devices(user_id, label, email) VALUES(?,?,?)",
-                (user_id, clean_label, clean_email),
+                "INSERT INTO kindle_devices(user_id, label, email, is_default) VALUES(?,?,?,?)",
+                (user_id, clean_label, clean_email, int(make_default)),
             )
         except sqlite3.IntegrityError:
+            if make_default and has_any:
+                con.rollback()
             raise errors.ConflictError(f"{clean_email} is already in your device list")
+    return list_devices(user_id)
+
+
+def update_device(
+    user_id: int,
+    device_id: int,
+    *,
+    label: str | None = None,
+    is_default: bool | None = None,
+) -> list[dict]:
+    with db.conn() as con:
+        row = con.execute(
+            "SELECT id, label, email, is_default FROM kindle_devices WHERE id=? AND user_id=?",
+            (device_id, user_id),
+        ).fetchone()
+        if not row:
+            raise errors.NotFoundError("no such device")
+        new_label = row["label"]
+        if label is not None:
+            new_label = label.strip() or row["email"]
+            if len(new_label) > 120:
+                raise errors.ValidationError("label must be at most 120 characters")
+        if is_default is True:
+            con.execute("UPDATE kindle_devices SET is_default=0 WHERE user_id=?", (user_id,))
+            con.execute(
+                "UPDATE kindle_devices SET label=?, is_default=1 WHERE id=? AND user_id=?",
+                (new_label, device_id, user_id),
+            )
+        elif label is not None:
+            con.execute(
+                "UPDATE kindle_devices SET label=? WHERE id=? AND user_id=?",
+                (new_label, device_id, user_id),
+            )
     return list_devices(user_id)
 
 
 def delete_device(user_id: int, device_id: int) -> dict:
     with db.conn() as con:
-        cur = con.execute(
+        row = con.execute(
+            "SELECT is_default FROM kindle_devices WHERE id=? AND user_id=?",
+            (device_id, user_id),
+        ).fetchone()
+        if not row:
+            raise errors.NotFoundError("no such device")
+        was_default = bool(row["is_default"])
+        con.execute(
             "DELETE FROM kindle_devices WHERE id=? AND user_id=?",
             (device_id, user_id),
         )
-    if not cur.rowcount:
-        raise errors.NotFoundError("no such device")
+        if was_default:
+            nxt = con.execute(
+                "SELECT id FROM kindle_devices WHERE user_id=? ORDER BY id ASC LIMIT 1",
+                (user_id,),
+            ).fetchone()
+            if nxt:
+                con.execute("UPDATE kindle_devices SET is_default=1 WHERE id=?", (nxt["id"],))
     return {"ok": True}
 
 

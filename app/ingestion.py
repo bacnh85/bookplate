@@ -12,7 +12,14 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 from . import db, errors, library, metadata, services, webfetch
-from .storage import book_path, cover_path, file_hashes, store_file, write_bytes_atomic
+from .storage import (
+    book_path,
+    cover_path,
+    file_hashes,
+    koreader_partial_md5,
+    store_file,
+    write_bytes_atomic,
+)
 
 MetadataBuilder = Callable[[Path, str], Awaitable[dict]]
 CoverFetcher = Callable[[str], Awaitable[tuple[bytes, str] | None]]
@@ -160,13 +167,25 @@ def _merge_fallback_metadata(meta: dict, fallback: dict) -> None:
             meta["year"] = int(ym.group(1))
 
 
-def _backfill_existing_book(con, book: dict, md5_hex: str, store_id: str | None) -> dict:
+def _backfill_existing_book(
+    con,
+    book: dict,
+    md5_hex: str,
+    store_id: str | None,
+    ko_md5: str | None = None,
+) -> dict:
     if not book.get("md5"):
         con.execute(
             "UPDATE books SET md5=? WHERE id=? AND (md5 IS NULL OR md5='')",
             (md5_hex, book["id"]),
         )
         book["md5"] = md5_hex
+    if ko_md5 and not book.get("koreader_md5"):
+        con.execute(
+            "UPDATE books SET koreader_md5=? WHERE id=? AND (koreader_md5 IS NULL OR koreader_md5='')",
+            (ko_md5, book["id"]),
+        )
+        book["koreader_md5"] = ko_md5
     if store_id and not book.get("zlib_id"):
         con.execute(
             "UPDATE books SET zlib_id=? WHERE id=? AND zlib_id IS NULL",
@@ -174,6 +193,38 @@ def _backfill_existing_book(con, book: dict, md5_hex: str, store_id: str | None)
         )
         book["zlib_id"] = store_id
     return book
+
+
+def backfill_koreader_md5(con=None, *, limit: int = 200) -> int:
+    """Compute and store missing books.koreader_md5 values for existing files on disk."""
+    def _run(active_con) -> int:
+        rows = active_con.execute(
+            """SELECT id, sha256, ext FROM books
+               WHERE koreader_md5 IS NULL OR koreader_md5=''
+               ORDER BY id ASC LIMIT ?""",
+            (max(1, int(limit)),),
+        ).fetchall()
+        updated = 0
+        for row in rows:
+            p = book_path(row["sha256"], row["ext"], mkdir=False)
+            if not p.is_file():
+                continue
+            try:
+                digest = koreader_partial_md5(p)
+            except OSError:
+                continue
+            cur = active_con.execute(
+                "UPDATE books SET koreader_md5=? WHERE id=? AND (koreader_md5 IS NULL OR koreader_md5='')",
+                (digest, row["id"]),
+            )
+            if cur.rowcount:
+                updated += 1
+        return updated
+
+    if con is not None:
+        return _run(con)
+    with db.conn() as managed:
+        return _run(managed)
 
 
 def _link_user_book(con, user_id: int, book_id: int) -> bool:
@@ -217,10 +268,11 @@ async def ingest_path_with_status(
         ext_low = (tmp.suffix or Path(orig_name or "").suffix).lstrip(".").lower()
 
     sha, md5_hex = await asyncio.to_thread(file_hashes, tmp)
+    ko_md5 = await asyncio.to_thread(koreader_partial_md5, tmp)
     with db.conn() as con:
         row = con.execute("SELECT * FROM books WHERE sha256=?", (sha,)).fetchone()
         if row:
-            book = _backfill_existing_book(con, dict(row), md5_hex, store_id)
+            book = _backfill_existing_book(con, dict(row), md5_hex, store_id, ko_md5)
             restored = _link_user_book(con, user_id, book["id"])
             library.fulfill_wishlist_for_book(
                 con,
@@ -267,13 +319,14 @@ async def ingest_path_with_status(
         with db.conn() as con:
             try:
                 cur = con.execute(
-                    """INSERT INTO books(sha256, md5, ext, size, title, norm_title, authors, isbn, language,
+                    """INSERT INTO books(sha256, md5, koreader_md5, ext, size, title, norm_title, authors, isbn, language,
                        categories, description, year, series, series_index, zlib_id, cover_ext,
                        cover_color, cover_mtime, source, added_by)
-                       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (
                         sha,
                         md5_hex,
+                        ko_md5,
                         ext_low,
                         size,
                         meta["title"],
@@ -300,7 +353,7 @@ async def ingest_path_with_status(
                 row = con.execute("SELECT * FROM books WHERE sha256=?", (sha,)).fetchone()
                 if not row:
                     raise
-                book = _backfill_existing_book(con, dict(row), md5_hex, store_id)
+                book = _backfill_existing_book(con, dict(row), md5_hex, store_id, ko_md5)
                 dup = True
             restored = _link_user_book(con, user_id, book["id"])
             library.fulfill_wishlist_for_book(

@@ -24,10 +24,11 @@ from . import journal as journal_router
 
 router = APIRouter()
 
-_KOBO_FORMATS = ("epub", "pdf", "cbz")
+_KOBO_FORMATS = ("epub", "pdf", "cbz", "fb2")
 _ALLOWED_DOWNLOAD_FMTS = ("epub", "kepub", "pdf", "cbz")
 _ALLOWED_COVER_EXTS = ("jpg", "jpeg", "png", "gif", "webp", "svg")
 _VALID_SHELF_TYPES = ("all", "collection", "smart_shelf")
+SYNC_PAGE_SIZE = 100
 
 
 def _base_url(request: Request) -> str:
@@ -126,7 +127,9 @@ def _resolve_book_by_uuid(
     return None
 
 
-def _target_books(con: sqlite3.Connection, user_id: int, cfg: dict) -> list[dict]:
+def _target_books(con: sqlite3.Connection, user_id: int, cfg: dict) -> tuple[list[dict], bool]:
+    """Return ``(books, scope_missing)``. When a scoped Collection/Smart Shelf is
+    missing or unshared, ``scope_missing=True`` prevents wiping the Kobo device."""
     vis = _visible_kobo_books_map(con, user_id)
     shelf_type = cfg.get("shelf_type") or "all"
     shelf_id = cfg.get("shelf_id")
@@ -139,7 +142,7 @@ def _target_books(con: sqlite3.Connection, user_id: int, cfg: dict) -> list[dict
             (user_id, shelf_id, user_id),
         ).fetchone()
         if not col:
-            return []
+            return [], True
         c_rows = con.execute(
             """SELECT cb.book_id
                FROM collection_books cb
@@ -153,7 +156,7 @@ def _target_books(con: sqlite3.Connection, user_id: int, cfg: dict) -> list[dict
             b = vis.get(r["book_id"])
             if b and (b.get("ext") or "").lower() in _KOBO_FORMATS:
                 out.append(b)
-        return out
+        return out, False
 
     if shelf_type == "smart_shelf" and shelf_id:
         ss = con.execute(
@@ -161,7 +164,7 @@ def _target_books(con: sqlite3.Connection, user_id: int, cfg: dict) -> list[dict
             (shelf_id, user_id),
         ).fetchone()
         if not ss:
-            return []
+            return [], True
         rules = json.loads(ss["rules_json"] or "{}") or {"match": "all", "rules": []}
         matched = evaluate_smart_shelf(con, user_id, rules, ss["sort_by"])
         out = []
@@ -169,11 +172,33 @@ def _target_books(con: sqlite3.Connection, user_id: int, cfg: dict) -> list[dict
             b = vis.get(m["id"])
             if b and (b.get("ext") or "").lower() in _KOBO_FORMATS:
                 out.append(b)
-        return out
+        return out, False
 
     out = [b for b in vis.values() if (b.get("ext") or "").lower() in _KOBO_FORMATS]
     out.sort(key=lambda b: (b.get("created_at") or "", b["id"]), reverse=True)
-    return out
+    return out, False
+
+
+def _meta_fingerprint(b: dict) -> str:
+    raw = json.dumps(
+        [
+            b.get("title") or "",
+            b.get("authors") or "",
+            b.get("series") or "",
+            b.get("series_index"),
+            b.get("description") or "",
+            b.get("language") or "",
+            b.get("categories") or "",
+            b.get("year"),
+            b.get("cover_ext") or "",
+            b.get("cover_mtime") or 0,
+            b.get("ext") or "",
+            b.get("size") or 0,
+        ],
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:16]
 
 
 def _state_fingerprint(b: dict) -> str:
@@ -184,15 +209,17 @@ def _state_fingerprint(b: dict) -> str:
     return hashlib.sha256(raw).hexdigest()[:12]
 
 
-def _encode_synctoken(ts: str, fps: dict[int, str]) -> str:
-    payload = {"v": 1, "ts": ts, "fp": {str(k): v for k, v in fps.items()}}
+def _encode_synctoken(ts: str, fps: dict[int, str], *, is_initial: bool = False) -> str:
+    payload: dict = {"v": 1, "ts": ts, "fp": {str(k): v for k, v in fps.items()}}
+    if is_initial:
+        payload["init"] = True
     raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
     return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
 
 
-def _decode_synctoken(token_hdr: str) -> tuple[str | None, dict[int, str]]:
+def _decode_synctoken(token_hdr: str) -> tuple[str | None, dict[int, str], bool]:
     if not token_hdr:
-        return None, {}
+        return None, {}, False
     try:
         padded = token_hdr + "=" * (-len(token_hdr) % 4)
         data = json.loads(base64.urlsafe_b64decode(padded).decode("utf-8"))
@@ -200,10 +227,11 @@ def _decode_synctoken(token_hdr: str) -> tuple[str | None, dict[int, str]]:
             ts = data.get("ts") if isinstance(data.get("ts"), str) else None
             fp_raw = data.get("fp") if isinstance(data.get("fp"), dict) else {}
             fp = {int(k): str(v) for k, v in fp_raw.items() if str(k).isdigit()}
-            return ts, fp
+            init_flag = bool(data.get("init", False))
+            return ts, fp, init_flag
     except Exception:
         pass
-    return None, {}
+    return None, {}, False
 
 
 def _book_entitlement(b: dict, book_uuid: str) -> dict:
@@ -226,7 +254,10 @@ def _book_entitlement(b: dict, book_uuid: str) -> dict:
 
 def _book_metadata(b: dict, book_uuid: str, prefix: str, kepub_enabled: bool) -> dict:
     ext = (b.get("ext") or "epub").lower()
-    fmt = "kepub" if (ext == "epub" and kepub_enabled) else ext
+    if ext in ("epub", "fb2"):
+        fmt = "kepub" if kepub_enabled else "epub"
+    else:
+        fmt = ext
     fmt_label = {"kepub": "KEPUB", "epub": "EPUB3", "pdf": "PDF", "cbz": "CBZ"}.get(fmt, fmt.upper())
     authors = [a.strip() for a in (b.get("authors") or "").split(",") if a.strip()]
     categories = [c.strip() for c in (b.get("categories") or "").split(",") if c.strip()]
@@ -271,7 +302,7 @@ def _book_metadata(b: dict, book_uuid: str, prefix: str, kepub_enabled: bool) ->
     return meta
 
 
-def _reading_state(b: dict, book_uuid: str) -> dict:
+def _reading_state(b: dict, book_uuid: str, *, spent_minutes: float = 0.0) -> dict:
     pct = max(0, min(100, int(b.get("progress_pct") or 0)))
     meta_status = b.get("status")
     if meta_status == "read" or pct >= 100:
@@ -305,7 +336,7 @@ def _reading_state(b: dict, book_uuid: str) -> dict:
         "Statistics": {
             "LastModified": last_mod,
             "RemainingTimeMinutes": 0,
-            "SpentReadingMinutes": 0,
+            "SpentReadingMinutes": int(round(max(0.0, spent_minutes))),
         },
         "StatusInfo": {
             "LastModified": last_mod,
@@ -313,6 +344,26 @@ def _reading_state(b: dict, book_uuid: str) -> dict:
             "TimesStartedReading": 1 if kobo_status in ("Reading", "Finished") else 0,
         },
     }
+
+
+def _scope_is_missing(con: sqlite3.Connection, user_id: int, shelf_type: str, shelf_id: int | None) -> bool:
+    if shelf_type == "collection" and shelf_id:
+        return not bool(
+            con.execute(
+                """SELECT 1 FROM collections c
+                   LEFT JOIN collection_shares cs ON cs.collection_id=c.id AND cs.to_user=?
+                   WHERE c.id=? AND (c.user_id=? OR cs.to_user IS NOT NULL)""",
+                (user_id, shelf_id, user_id),
+            ).fetchone()
+        )
+    if shelf_type == "smart_shelf" and shelf_id:
+        return not bool(
+            con.execute(
+                "SELECT 1 FROM smart_shelves WHERE id=? AND user_id=?",
+                (shelf_id, user_id),
+            ).fetchone()
+        )
+    return False
 
 
 def _config_response(con: sqlite3.Connection, user_id: int) -> dict:
@@ -327,9 +378,15 @@ def _config_response(con: sqlite3.Connection, user_id: int) -> dict:
             "kepub_enabled": True,
             "last_sync_at": None,
             "synced_count": 0,
+            "archived_count": 0,
+            "scope_missing": False,
         }
     synced_count = con.execute(
         "SELECT COUNT(*) AS c FROM kobo_synced_books WHERE user_id=? AND archived=0",
+        (user_id,),
+    ).fetchone()["c"]
+    archived_count = con.execute(
+        "SELECT COUNT(*) AS c FROM kobo_synced_books WHERE user_id=? AND archived=1",
         (user_id,),
     ).fetchone()["c"]
     return {
@@ -341,6 +398,8 @@ def _config_response(con: sqlite3.Connection, user_id: int) -> dict:
         "kepub_enabled": bool(row["kepub_enabled"]),
         "last_sync_at": row["last_sync_at"],
         "synced_count": synced_count,
+        "archived_count": archived_count,
+        "scope_missing": _scope_is_missing(con, user_id, row["shelf_type"], row["shelf_id"]),
     }
 
 
@@ -365,6 +424,7 @@ def create_or_rotate_kobo_token(request: Request, user=UserDep):
     tok_hash = hashlib.sha256(raw_token.encode()).hexdigest()
     tok_prefix = raw_token[:12]
     with db.conn() as con:
+        existed = bool(con.execute("SELECT 1 FROM kobo_tokens WHERE user_id=?", (user["id"],)).fetchone())
         con.execute(
             """INSERT INTO kobo_tokens(user_id, token_hash, token_prefix, shelf_type, shelf_id, kepub_enabled, enabled, last_sync_at)
                VALUES(?, ?, ?, 'all', NULL, 1, 1, NULL)
@@ -376,6 +436,12 @@ def create_or_rotate_kobo_token(request: Request, user=UserDep):
             (user["id"], tok_hash, tok_prefix),
         )
         con.execute("DELETE FROM kobo_synced_books WHERE user_id=?", (user["id"],))
+    services.log_audit(
+        user,
+        "kobo.token.rotate" if existed else "kobo.token.create",
+        f"user:{user['id']}",
+        f"prefix={tok_prefix}",
+    )
     base = _base_url(request)
     api_endpoint = f"{base}/kobo/{raw_token}"
     conf_snippet = f"[OneStoreServices]\napi_endpoint={api_endpoint}\n"
@@ -427,7 +493,34 @@ def revoke_kobo_token(user=UserDep):
     with db.conn() as con:
         con.execute("DELETE FROM kobo_synced_books WHERE user_id=?", (user["id"],))
         con.execute("DELETE FROM kobo_tokens WHERE user_id=?", (user["id"],))
+    services.log_audit(user, "kobo.token.revoke", f"user:{user['id']}", "")
     return {"ok": True}
+
+
+@router.get("/api/kobo/archived")
+def list_kobo_archived(user=UserDep):
+    with db.conn() as con:
+        rows = con.execute(
+            """SELECT ksb.book_id, ksb.synced_at, b.title, b.authors, b.ext
+               FROM kobo_synced_books ksb
+               JOIN books b ON b.id = ksb.book_id
+               WHERE ksb.user_id=? AND ksb.archived=1
+               ORDER BY ksb.synced_at DESC, b.id DESC""",
+            (user["id"],),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+@router.post("/api/kobo/archived/{book_id}/restore")
+def restore_kobo_archived(book_id: int, user=UserDep):
+    with db.conn() as con:
+        cur = con.execute(
+            "DELETE FROM kobo_synced_books WHERE user_id=? AND book_id=? AND archived=1",
+            (user["id"], book_id),
+        )
+    if not cur.rowcount:
+        raise HTTPException(404, "archived book not found")
+    return {"ok": True, "book_id": book_id}
 
 
 # ---------- Kobo Store API emulation (/kobo/{token}/...) ----------
@@ -554,92 +647,166 @@ def kobo_library_sync(token: str, request: Request):
     user_id = cfg["user_id"]
     prefix = f"{_base_url(request)}/kobo/{token}"
     sync_hdr = (request.headers.get("x-kobo-synctoken") or "").strip()
-    is_initial = not sync_hdr
-    tok_ts, tok_fps = _decode_synctoken(sync_hdr)
+    tok_ts, tok_fps, init_flag = _decode_synctoken(sync_hdr)
+    is_initial = (not sync_hdr) or init_flag
 
     events: list[dict] = []
+    # Track pending DB ops alongside each event so chunked pagination commits only emitted items
+    pending: list[tuple[str, int, dict, str, str]] = []
     with db.conn() as con:
-        target_books = _target_books(con, user_id, cfg)
+        target_books, scope_missing = _target_books(con, user_id, cfg)
+        if scope_missing:
+            # Never emit DeletedEntitlement for every book when a scoped Collection/Smart Shelf vanishes
+            return JSONResponse(
+                [],
+                headers={
+                    "x-kobo-sync": "done",
+                    "x-kobo-synctoken": sync_hdr or _encode_synctoken(_kobo_ts(), tok_fps),
+                    "x-kobo-scope-warning": "missing",
+                },
+            )
+
         target_ids = {b["id"] for b in target_books}
         synced_rows = con.execute(
-            "SELECT book_id, synced_at, archived FROM kobo_synced_books WHERE user_id=?",
+            "SELECT book_id, synced_at, archived, meta_hash, spent_minutes FROM kobo_synced_books WHERE user_id=?",
             (user_id,),
         ).fetchall()
         synced_map = {r["book_id"]: dict(r) for r in synced_rows}
 
         now_row = con.execute("SELECT datetime('now') AS now_ts").fetchone()
         now_ts = now_row["now_ts"]
-        next_fps: dict[int, str] = {}
+        next_fps: dict[int, str] = dict(tok_fps)
+        kepub_enabled = bool(cfg["kepub_enabled"])
 
         for b in target_books:
             bid = b["id"]
             buuid = _book_uuid(bid)
             fp = _state_fingerprint(b)
-            next_fps[bid] = fp
+            mfp = _meta_fingerprint(b)
+            srow = synced_map.get(bid)
+            spent = float(srow["spent_minutes"] or 0.0) if srow else 0.0
 
-            if is_initial or bid not in synced_map:
-                events.append({
-                    "NewEntitlement": {
-                        "BookEntitlement": _book_entitlement(b, buuid),
-                        "BookMetadata": _book_metadata(b, buuid, prefix, bool(cfg["kepub_enabled"])),
-                        "ReadingState": _reading_state(b, buuid),
-                    }
-                })
-            elif not synced_map[bid]["archived"]:
-                baseline_ts = tok_ts or cfg.get("last_sync_at") or synced_map[bid]["synced_at"] or ""
+            if is_initial or srow is None:
+                if is_initial and srow is not None and not srow["archived"] and init_flag:
+                    continue
+                pending.append((
+                    "upsert_init" if is_initial else "upsert",
+                    bid,
+                    {
+                        "NewEntitlement": {
+                            "BookEntitlement": _book_entitlement(b, buuid),
+                            "BookMetadata": _book_metadata(b, buuid, prefix, kepub_enabled),
+                            "ReadingState": _reading_state(b, buuid, spent_minutes=spent),
+                        }
+                    },
+                    fp,
+                    mfp,
+                ))
+            elif not srow["archived"]:
+                prev_mfp = srow.get("meta_hash") or ""
+                meta_changed = bool(prev_mfp) and prev_mfp != mfp
+                baseline_ts = tok_ts or cfg.get("last_sync_at") or srow["synced_at"] or ""
                 prog_ts = b.get("progress_updated_at") or ""
                 meta_ts = b.get("meta_updated_at") or ""
                 prev_fp = tok_fps.get(bid)
                 fp_changed = prev_fp is not None and prev_fp != fp
                 ts_changed = bool(baseline_ts) and ((prog_ts > baseline_ts) or (meta_ts > baseline_ts))
-                if fp_changed or ts_changed:
-                    events.append({
-                        "ChangedReadingState": {
-                            "ReadingState": _reading_state(b, buuid),
-                        }
-                    })
+                if meta_changed:
+                    pending.append((
+                        "upsert",
+                        bid,
+                        {
+                            "ChangedEntitlement": {
+                                "BookEntitlement": _book_entitlement(b, buuid),
+                                "BookMetadata": _book_metadata(b, buuid, prefix, kepub_enabled),
+                                "ReadingState": _reading_state(b, buuid, spent_minutes=spent),
+                            }
+                        },
+                        fp,
+                        mfp,
+                    ))
+                elif fp_changed or ts_changed:
+                    pending.append((
+                        "upsert",
+                        bid,
+                        {
+                            "ChangedReadingState": {
+                                "ReadingState": _reading_state(b, buuid, spent_minutes=spent),
+                            }
+                        },
+                        fp,
+                        mfp,
+                    ))
+                else:
+                    next_fps[bid] = fp
+                    if not prev_mfp:
+                        con.execute(
+                            "UPDATE kobo_synced_books SET meta_hash=? WHERE user_id=? AND book_id=?",
+                            (mfp, user_id, bid),
+                        )
 
         for bid, srow in synced_map.items():
             if bid not in target_ids:
                 if not is_initial and not srow["archived"]:
-                    events.append({
-                        "DeletedEntitlement": {
-                            "BookEntitlement": {
-                                "Id": _book_uuid(bid),
-                                "IsRemoved": True,
+                    pending.append((
+                        "delete",
+                        bid,
+                        {
+                            "DeletedEntitlement": {
+                                "BookEntitlement": {
+                                    "Id": _book_uuid(bid),
+                                    "IsRemoved": True,
+                                }
                             }
-                        }
-                    })
+                        },
+                        "",
+                        "",
+                    ))
+                else:
+                    con.execute(
+                        "DELETE FROM kobo_synced_books WHERE user_id=? AND book_id=?",
+                        (user_id, bid),
+                    )
+
+        page_size = max(1, int(SYNC_PAGE_SIZE))
+        has_more = len(pending) > page_size
+        chunk = pending[:page_size]
+        for op, bid, ev, fp, mfp in chunk:
+            events.append(ev)
+            if op == "delete":
                 con.execute(
                     "DELETE FROM kobo_synced_books WHERE user_id=? AND book_id=?",
                     (user_id, bid),
                 )
-
-        for b in target_books:
-            if is_initial:
+                next_fps.pop(bid, None)
+            elif op == "upsert_init":
                 con.execute(
-                    """INSERT INTO kobo_synced_books(user_id, book_id, synced_at, archived)
-                       VALUES(?, ?, ?, 0)
+                    """INSERT INTO kobo_synced_books(user_id, book_id, synced_at, archived, meta_hash)
+                       VALUES(?, ?, ?, 0, ?)
                        ON CONFLICT(user_id, book_id) DO UPDATE SET
-                         synced_at=excluded.synced_at, archived=0""",
-                    (user_id, b["id"], now_ts),
+                         synced_at=excluded.synced_at, archived=0, meta_hash=excluded.meta_hash""",
+                    (user_id, bid, now_ts, mfp),
                 )
+                next_fps[bid] = fp
             else:
                 con.execute(
-                    """INSERT INTO kobo_synced_books(user_id, book_id, synced_at, archived)
-                       VALUES(?, ?, ?, 0)
+                    """INSERT INTO kobo_synced_books(user_id, book_id, synced_at, archived, meta_hash)
+                       VALUES(?, ?, ?, 0, ?)
                        ON CONFLICT(user_id, book_id) DO UPDATE SET
-                         synced_at=excluded.synced_at""",
-                    (user_id, b["id"], now_ts),
+                         synced_at=excluded.synced_at, meta_hash=excluded.meta_hash""",
+                    (user_id, bid, now_ts, mfp),
                 )
+                next_fps[bid] = fp
 
-        con.execute("UPDATE kobo_tokens SET last_sync_at=? WHERE user_id=?", (now_ts, user_id))
+        if not has_more:
+            con.execute("UPDATE kobo_tokens SET last_sync_at=? WHERE user_id=?", (now_ts, user_id))
 
-    next_token = _encode_synctoken(now_ts, next_fps)
+    token_ts = tok_ts if (has_more and tok_ts) else now_ts
+    next_token = _encode_synctoken(token_ts, next_fps, is_initial=(has_more and is_initial))
     return JSONResponse(
         events,
         headers={
-            "x-kobo-sync": "done",
+            "x-kobo-sync": "continue" if has_more else "done",
             "x-kobo-synctoken": next_token,
         },
     )
@@ -661,9 +828,14 @@ def kobo_get_reading_state(token: str, book_uuid: str, request: Request):
     cfg = _kobo_auth(token, request)
     with db.conn() as con:
         b = _resolve_book_by_uuid(con, cfg["user_id"], book_uuid)
-    if not b:
-        raise HTTPException(404, "not found")
-    return [_reading_state(b, _book_uuid(b["id"]))]
+        if not b:
+            raise HTTPException(404, "not found")
+        srow = con.execute(
+            "SELECT spent_minutes FROM kobo_synced_books WHERE user_id=? AND book_id=?",
+            (cfg["user_id"], b["id"]),
+        ).fetchone()
+    spent = float(srow["spent_minutes"] or 0.0) if srow else 0.0
+    return [_reading_state(b, _book_uuid(b["id"]), spent_minutes=spent)]
 
 
 @router.put("/kobo/{token}/v1/library/{book_uuid}/state")
@@ -686,54 +858,102 @@ async def kobo_put_reading_state(
     if not isinstance(states, list) or not states:
         raise HTTPException(400, "ReadingStates required")
 
-    rs = states[0] if isinstance(states[0], dict) else {}
-    bookmark = rs.get("CurrentBookmark") if isinstance(rs.get("CurrentBookmark"), dict) else {}
-    status_info = rs.get("StatusInfo") if isinstance(rs.get("StatusInfo"), dict) else {}
-    loc = bookmark.get("Location") if isinstance(bookmark.get("Location"), dict) else {}
-
-    raw_pct = bookmark.get("ProgressPercent")
-    kobo_status = str(status_info.get("Status") or "")
-    status_hint = kobo_status if kobo_status in reading_activity.VALID_STATUS_HINTS else None
-    loc_val = str(loc.get("Value") or loc.get("Source") or "").strip()[:512]
-
+    update_results: list[dict] = []
+    scrobbles = []
     with db.conn() as con:
-        b = _resolve_book_by_uuid(con, user_id, book_uuid)
-        if not b:
-            raise HTTPException(404, "not found")
-        bid = b["id"]
-        buuid = _book_uuid(bid)
-        pct_val: float | None = None
-        if raw_pct is not None:
-            if isinstance(raw_pct, bool):
-                raise HTTPException(400, "invalid ProgressPercent")
-            try:
-                pct_val = float(raw_pct)
-                if not math.isfinite(pct_val):
-                    raise ValueError("non-finite ProgressPercent")
-            except (TypeError, ValueError, OverflowError) as exc:
-                raise HTTPException(400, "invalid ProgressPercent") from exc
-        result = reading_activity.record_progress(
-            user_id,
-            bid,
-            pct_val,
-            cfi=loc_val,
-            locator_mode="preserve_epub_cfi",
-            status_hint=status_hint,
-            con=con,
-        )
+        for idx, entry in enumerate(states):
+            rs = entry if isinstance(entry, dict) else {}
+            target_ref = str(rs.get("EntitlementId") or book_uuid).strip() or book_uuid
+            b = _resolve_book_by_uuid(con, user_id, target_ref)
+            if not b:
+                if idx == 0 and len(states) == 1:
+                    raise HTTPException(404, "not found")
+                continue
+            bid = b["id"]
+            buuid = _book_uuid(bid)
+            bookmark = rs.get("CurrentBookmark") if isinstance(rs.get("CurrentBookmark"), dict) else {}
+            status_info = rs.get("StatusInfo") if isinstance(rs.get("StatusInfo"), dict) else {}
+            stats = rs.get("Statistics") if isinstance(rs.get("Statistics"), dict) else {}
+            loc = bookmark.get("Location") if isinstance(bookmark.get("Location"), dict) else {}
 
-    journal_router.schedule_scrobble(background_tasks, result.scrobble)
+            raw_pct = bookmark.get("ProgressPercent")
+            kobo_status = str(status_info.get("Status") or "")
+            status_hint = kobo_status if kobo_status in reading_activity.VALID_STATUS_HINTS else None
+            loc_val = str(loc.get("Value") or loc.get("Source") or "").strip()[:512]
 
-    return {
-        "RequestResult": "Success",
-        "UpdateResults": [
-            {
+            pct_val: float | None = None
+            if raw_pct is not None:
+                if isinstance(raw_pct, bool):
+                    raise HTTPException(400, "invalid ProgressPercent")
+                try:
+                    pct_val = float(raw_pct)
+                    if not math.isfinite(pct_val):
+                        raise ValueError("non-finite ProgressPercent")
+                except (TypeError, ValueError, OverflowError) as exc:
+                    raise HTTPException(400, "invalid ProgressPercent") from exc
+
+            session_mins: float | None = None
+            raw_mins = stats.get("SpentReadingMinutes")
+            if raw_mins is not None:
+                if isinstance(raw_mins, bool):
+                    raise HTTPException(400, "invalid SpentReadingMinutes")
+                try:
+                    incoming_mins = float(raw_mins)
+                    if not math.isfinite(incoming_mins) or incoming_mins < 0:
+                        raise ValueError("invalid SpentReadingMinutes")
+                except (TypeError, ValueError, OverflowError) as exc:
+                    raise HTTPException(400, "invalid SpentReadingMinutes") from exc
+                srow = con.execute(
+                    "SELECT spent_minutes FROM kobo_synced_books WHERE user_id=? AND book_id=?",
+                    (user_id, bid),
+                ).fetchone()
+                prev_spent = float(srow["spent_minutes"] or 0.0) if srow else 0.0
+                if incoming_mins > prev_spent:
+                    session_mins = min(reading_activity.MAX_SESSION_MINUTES, incoming_mins - prev_spent)
+                    con.execute(
+                        """INSERT INTO kobo_synced_books(user_id, book_id, synced_at, archived, spent_minutes)
+                           VALUES(?, ?, datetime('now'), 0, ?)
+                           ON CONFLICT(user_id, book_id) DO UPDATE SET spent_minutes=excluded.spent_minutes""",
+                        (user_id, bid, incoming_mins),
+                    )
+                elif incoming_mins < prev_spent and incoming_mins > 0:
+                    session_mins = min(reading_activity.MAX_SESSION_MINUTES, incoming_mins)
+                    con.execute(
+                        "UPDATE kobo_synced_books SET spent_minutes=? WHERE user_id=? AND book_id=?",
+                        (incoming_mins, user_id, bid),
+                    )
+                else:
+                    # Explicit SpentReadingMinutes reported with no delta — suppress %-delta fallback estimation
+                    session_mins = 0.0
+
+            result = reading_activity.record_progress(
+                user_id,
+                bid,
+                pct_val,
+                cfi=loc_val,
+                locator_mode="preserve_epub_cfi",
+                status_hint=status_hint,
+                session_minutes=session_mins,
+                con=con,
+            )
+            if result.scrobble:
+                scrobbles.append(result.scrobble)
+            update_results.append({
                 "EntitlementId": buuid,
                 "CurrentBookmarkResult": {"Result": "Success"},
                 "StatisticsResult": {"Result": "Success"},
                 "StatusInfoResult": {"Result": "Success"},
-            }
-        ],
+            })
+
+    if not update_results:
+        raise HTTPException(404, "not found")
+
+    for sc in scrobbles:
+        journal_router.schedule_scrobble(background_tasks, sc)
+
+    return {
+        "RequestResult": "Success",
+        "UpdateResults": update_results,
     }
 
 
@@ -759,6 +979,11 @@ def _build_kepub(path: Path, book_dict: dict, cover_file: Path | None) -> bytes:
     return epub_tools.epub_to_kepub_bytes(embedded)
 
 
+def _build_fb2_derivative(path: Path, book_dict: dict, cover_file: Path | None, kepub: bool) -> bytes:
+    epub_bytes = epub_tools.convert_to_epub_bytes(path, "fb2", book_dict, cover_file=cover_file)
+    return epub_tools.epub_to_kepub_bytes(epub_bytes) if kepub else epub_bytes
+
+
 @router.get("/kobo/{token}/download/{book_id}/{fmt}")
 async def kobo_download_book(token: str, book_id: int, fmt: str, request: Request):
     cfg = _kobo_auth(token, request)
@@ -772,7 +997,7 @@ async def kobo_download_book(token: str, book_id: int, fmt: str, request: Reques
     if not b:
         raise HTTPException(404, "not found")
     src_ext = (b["ext"] or "").lower()
-    if norm_fmt in ("kepub", "epub") and src_ext != "epub":
+    if norm_fmt in ("kepub", "epub") and src_ext not in ("epub", "fb2"):
         raise HTTPException(400, "format mismatch")
     if norm_fmt in ("pdf", "cbz") and src_ext != norm_fmt:
         raise HTTPException(400, "format mismatch")
@@ -786,6 +1011,22 @@ async def kobo_download_book(token: str, book_id: int, fmt: str, request: Reques
 
     if norm_fmt in ("kepub", "epub"):
         dl_name = f"{safe_title[:120]}.{'kepub.epub' if norm_fmt == 'kepub' else 'epub'}"
+        if src_ext == "fb2":
+            data = await asyncio.to_thread(
+                _build_fb2_derivative,
+                path,
+                dict(b),
+                cover_file,
+                norm_fmt == "kepub",
+            )
+            return Response(
+                data,
+                media_type="application/epub+zip",
+                headers={
+                    "Content-Disposition": f'attachment; filename="{dl_name}"',
+                    "X-Content-Type-Options": "nosniff",
+                },
+            )
         fn = _build_kepub if norm_fmt == "kepub" else epub_tools.embed_metadata_in_epub
         try:
             data = await asyncio.to_thread(fn, path, dict(b), cover_file)
