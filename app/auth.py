@@ -267,9 +267,10 @@ def _user_from_basic(request: Request):
 
 
 def current_user(request: Request):
-    """Bearer JWT header, `session` cookie (set at login, used by <img>/OPDS), or Basic auth."""
+    """Bearer JWT/API token, Basic auth (takes precedence over ambient cookies), or `session` cookie."""
     token_str = ""
     header = request.headers.get("Authorization", "")
+    hdrs = None if request.headers.get("x-requested-with") else {"WWW-Authenticate": "Basic"}
     if header.startswith("Bearer "):
         token_str = header[7:]
         if token_str.startswith("bp_"):  # API token (external tools / MCP clients)
@@ -278,6 +279,11 @@ def current_user(request: Request):
                 raise HTTPException(401, "invalid token")
             _reject_inactive(row)
             return row
+    elif header.startswith("Basic "):
+        user = _user_from_basic(request)
+        if user:
+            return user
+        raise HTTPException(401, "invalid credentials", headers=hdrs)
     elif request.cookies.get("session"):
         token_str = request.cookies["session"]
     if token_str:
@@ -295,10 +301,6 @@ def current_user(request: Request):
         if tok_ver != _row_token_version(row):
             raise HTTPException(401, "session revoked")
         return row
-    user = _user_from_basic(request)
-    if user:
-        return user
-    hdrs = None if request.headers.get("x-requested-with") else {"WWW-Authenticate": "Basic"}
     raise HTTPException(401, "unauthenticated", headers=hdrs)
 
 

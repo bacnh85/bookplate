@@ -366,6 +366,56 @@ class UnifiedApiTokenTests(unittest.TestCase):
                     koreader._koreader_user(_make_req(hdrs))
                 self.assertEqual(cm.exception.status_code, 401)
 
+    def test_basic_auth_takes_precedence_over_session_cookie(self):
+        auth.reset_rate_limits()
+        alice_id = _mk_user("basic_alice", status="active")
+        disabled_id = _mk_user("cookie_disabled", status="disabled")
+        _, alice_tok = _mk_token(alice_id)
+        disabled_jwt = auth.make_token(disabled_id, 1)
+        alice_jwt = auth.make_token(alice_id, 1)
+
+        def _req(headers, cookies=None):
+            hdrs = list(headers)
+            if cookies:
+                cookie_val = "; ".join(f"{k}={v}" for k, v in cookies.items())
+                hdrs.append((b"cookie", cookie_val.encode()))
+            return _make_req(hdrs)
+
+        # Valid Basic (password) beats a disabled user's session cookie
+        u_pw = auth.current_user(
+            _req([(b"authorization", _basic_header("basic_alice", "secret6"))], {"session": disabled_jwt})
+        )
+        self.assertEqual(u_pw["id"], alice_id)
+
+        # Valid Basic (bp_ token) beats a disabled user's session cookie
+        u_bp = auth.current_user(
+            _req([(b"authorization", _basic_header("basic_alice", alice_tok))], {"session": disabled_jwt})
+        )
+        self.assertEqual(u_bp["id"], alice_id)
+
+        # Invalid Basic raises 401 instead of silently falling back to an active cookie
+        with self.assertRaises(HTTPException) as cm:
+            auth.current_user(
+                _req([(b"authorization", _basic_header("basic_alice", "wrongpw"))], {"session": alice_jwt})
+            )
+        self.assertEqual(cm.exception.status_code, 401)
+        self.assertEqual(cm.exception.headers, {"WWW-Authenticate": "Basic"})
+
+        # x-requested-with suppresses WWW-Authenticate on invalid Basic
+        with self.assertRaises(HTTPException) as cm_xrw:
+            auth.current_user(
+                _req(
+                    [(b"authorization", _basic_header("basic_alice", "wrongpw")), (b"x-requested-with", b"fetch")],
+                    {"session": alice_jwt},
+                )
+            )
+        self.assertEqual(cm_xrw.exception.status_code, 401)
+        self.assertIsNone(cm_xrw.exception.headers)
+
+        # Missing Authorization header still authenticates via valid session cookie
+        u_cookie = auth.current_user(_req([], {"session": alice_jwt}))
+        self.assertEqual(u_cookie["id"], alice_id)
+
 
 if __name__ == "__main__":
     unittest.main()
