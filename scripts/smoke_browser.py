@@ -569,6 +569,12 @@ def main() -> int:
                 except httpx.HTTPError:
                     time.sleep(0.3)
             if not ready:
+                srv.terminate()
+                try:
+                    srv.wait(timeout=5)
+                except Exception:
+                    srv.kill()
+                    srv.wait(timeout=5)
                 err = srv.stderr.read() if srv.stderr else ""
                 raise RuntimeError(f"uvicorn failed to start on {base}: {err[:400]}")
             state = seed_data(base, args.admin_user, args.admin_pass)

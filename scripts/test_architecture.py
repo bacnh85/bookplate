@@ -74,8 +74,9 @@ def _find_private_accesses(
     *,
     allowlist: set[tuple[str, str]],
     include_relative: bool,
-) -> list[str]:
+) -> tuple[list[str], set[tuple[str, str]]]:
     violations: list[str] = []
+    used_allowlist: set[tuple[str, str]] = set()
     for path in paths:
         rel = path.relative_to(ROOT).as_posix()
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
@@ -89,7 +90,9 @@ def _find_private_accesses(
                     for alias in node.names:
                         if alias.name.startswith("_") and not alias.name.startswith("__"):
                             key = f"{mod_short}.{alias.name}" if mod_short else alias.name
-                            if (rel, key) not in allowlist:
+                            if (rel, key) in allowlist:
+                                used_allowlist.add((rel, key))
+                            else:
                                 violations.append(f"{rel}:{node.lineno} imports private {key}")
                         elif (include_relative and node.level > 0 and not mod) or (
                             not include_relative and mod in {"app", "app.routers", "app.sources"}
@@ -108,9 +111,11 @@ def _find_private_accesses(
                 and node.value.id in imported_mods
             ):
                 key = f"{imported_mods[node.value.id]}.{node.attr}"
-                if (rel, key) not in allowlist:
+                if (rel, key) in allowlist:
+                    used_allowlist.add((rel, key))
+                else:
                     violations.append(f"{rel}:{node.lineno} accesses private {key}")
-    return violations
+    return violations, used_allowlist
 
 
 def _invalid_samples_for_field(field_info) -> list[tuple[str, object]]:
@@ -281,7 +286,7 @@ class TestDomainImportBoundaries(unittest.TestCase):
         )
 
     def test_no_new_cross_module_private_access(self):
-        violations = _find_private_accesses(
+        violations, used = _find_private_accesses(
             sorted((ROOT / "app").rglob("*.py")),
             allowlist=ALLOWED_CROSS_MODULE_PRIVATE_ACCESS,
             include_relative=True,
@@ -291,9 +296,16 @@ class TestDomainImportBoundaries(unittest.TestCase):
             [],
             "Cross-module private symbol accesses must use public APIs:\n" + "\n".join(violations),
         )
+        stale = sorted(ALLOWED_CROSS_MODULE_PRIVATE_ACCESS - used)
+        self.assertEqual(
+            stale,
+            [],
+            "Remove stale ALLOWED_CROSS_MODULE_PRIVATE_ACCESS entries:\n"
+            + "\n".join(f"{f}: {sym}" for f, sym in stale),
+        )
 
     def test_no_new_test_private_access(self):
-        violations = _find_private_accesses(
+        violations, used = _find_private_accesses(
             sorted((ROOT / "scripts").glob("test_*.py")),
             allowlist=ALLOWED_TEST_PRIVATE_ACCESS,
             include_relative=False,
@@ -302,6 +314,13 @@ class TestDomainImportBoundaries(unittest.TestCase):
             violations,
             [],
             "New test private app.* accesses must use public seams:\n" + "\n".join(violations),
+        )
+        stale = sorted(ALLOWED_TEST_PRIVATE_ACCESS - used)
+        self.assertEqual(
+            stale,
+            [],
+            "Remove stale ALLOWED_TEST_PRIVATE_ACCESS entries:\n"
+            + "\n".join(f"{f}: {sym}" for f, sym in stale),
         )
 
     def test_no_stale_ruff_per_file_ignores(self):

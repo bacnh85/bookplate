@@ -37,9 +37,15 @@ Any `scripts/test_*.py` calling FastAPI route functions directly in Python witho
 - `metadata.build_metadata` mixes sync CPU/ZIP/PDF work with async network I/O and must run off the serving event loop (`asyncio.to_thread(lambda: asyncio.run(...))`, asserted by `scripts/test_ai.py`).
 - `app/main.py` keeps module-level `MAX_UPLOAD_BYTES` for HTTP streaming enforcement (patched by `scripts/test_security.py`).
 
+## Mechanical test contracts
+
+- `scripts/test_reading_activity.py` forbids `app/reading_activity.py` from importing `app.services`.
+- `scripts/test_frontend.py` enforces 1:1 `put`/`get` key pairing in `web/reader.js`, forbids eager `<link rel="preload">` of `Literata-VF-viet.woff2`, and requires every `@mcp.tool()` name to appear as `<code>tool_name</code>` in `web/docs.html`.
+- `scripts/test_frontend_architecture.mjs` enforces zero native `alert`/`prompt`/`confirm`, single `"bookplate-api-v1"` owner (`web/js/offline_book_cache.js`), zero raw `fetch()` outside transport/offline-cache adapters, guarded `localStorage`, and Node-importable relative `./` imports in `web/js/*.js`.
+
 ## Sandboxed git and searches in linked worktrees
 
-- For targeted single-test runs in linked worktrees (which lack their own `.venv`), use `bash scripts/check.sh --only <test-file>` (resolves the shared `.venv`).
+- For targeted test runs in linked worktrees (which lack their own `.venv`), use `bash scripts/check.sh --only <test-file> [...]` (resolves the shared `.venv`).
 - Repo `.git/config` already carries author identity. Prefix git commands with `GIT_CONFIG_GLOBAL=/dev/null` to avoid sandbox errors reading `~/.gitconfig`.
 - Git write operations in linked worktrees (`worktree add/remove`, `commit`, `merge`, `branch`) lock files under `<main-repo>/.git/worktrees/` and `.git/refs/`; keep them isolated from build/test chains since they require `BypassSandbox: true`.
 - Prefer `/usr/bin/grep -rn` over `rg` inside the sandbox.
@@ -47,5 +53,5 @@ Any `scripts/test_*.py` calling FastAPI route functions directly in Python witho
 
 ## Local Live Testing & Release CI
 
-- `./data/` holds a personal library (`ebook.db`, `books/`, `covers/`, `serve.pid`); always isolate live local servers and `scripts/selftest.py` with `BOOKPLATE_DATA_DIR=$(mktemp -d)` or use `bash scripts/check.sh --e2e` / `bash scripts/check.sh --browser`.
+- `./data/` holds a personal library (`ebook.db`, `books/`, `covers/`, `serve.pid`); always isolate live local servers and `scripts/selftest.py` with `BOOKPLATE_DATA_DIR=$(mktemp -d)` or use `bash scripts/check.sh --e2e` / `bash scripts/check.sh --browser`. Note: `--e2e` and `--browser` require `BypassSandbox: true` (loopback port binding / headless Chrome); `scripts/check.sh`, `--lint-only`, and `--only` run sandboxed.
 - `.github/workflows/docker.yml` publishes `:latest` only on `main` pushes and semver tags (`:X.Y.Z`, `:X.Y`) only on `v*` tag pushes; wait for both CI runs to succeed before pulling `:latest` in prod.
