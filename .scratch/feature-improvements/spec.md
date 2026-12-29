@@ -1,6 +1,6 @@
 # Bookplate Feature Quality, Coherence & Domain Alignment
 
-**Status:** ready-for-agent
+**Status:** resolved
 
 ## Problem Statement
 
@@ -88,3 +88,10 @@ Explicitly deferred net-new capabilities captured during the review for future s
 - **Book Store & AI:** Hard per-user daily Z-Library quota caps; server-synced multi-thread **AI Assistant** conversation history.
 - **Device Sync:** Multi-device **Kobo Sync** tokens with independent shelf scopes; over-the-wire Kobo annotations and ratings sync; MOBI/AZW3/CBZ → Kindle format conversion.
 - **Auth, Admin & Integrations:** Full user deletion/offboarding with ownership transfer and erasure; self-service SMTP password reset flow; full library archive (`.zip`) backup and restore; two-way **Hardcover** pull/import; Admin MCP tools.
+
+## Comments
+
+- Resolved all 12 Tier 1 tickets (`01`–`12`) on `feat/feature-improvements`.
+- Addressed all two-axis code review findings (Standards + Spec) in `0c4560f` (merged in `f9eea98`).
+- Fixed time-of-day timezone window flake in `scripts/test_stats.py` in `64d6db4`.
+- Verification: `scripts/check.sh` PASS (ruff, `node --check`, 23/23 Node UI suites, 41/41 Python suites), `scripts/check.sh --e2e` PASS (87 passed, 0 failed on `f9eea98`), `scripts/check.sh --browser` PASS (50 passed, 0 failed on `f9eea98`).
