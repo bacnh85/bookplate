@@ -669,6 +669,17 @@ div.queue-cover.generated {
 .ai-user { align-self: flex-end; background: var(--accent); color: var(--accent-ink); }
 .ai-ai { align-self: flex-start; background: var(--paper); }
 .ai-actions { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }
+.ai-actions-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.ai-actions-head button { padding: 4px 10px; font-size: var(--fs-sm); }
+.ai-card-badges { display: flex; flex-wrap: wrap; gap: 4px; margin: 2px 0; }
+.ai-shelf-badge { color: var(--accent); }
+.ai-error-row { display: flex; align-items: center; gap: 8px; }
+.ai-error-row .error-line { flex: 1; }
+.ai-error-row button { padding: 3px 10px; font-size: var(--fs-sm); flex: none; }
+.ai-typing .ai-tool-status {
+  width: auto; height: auto; border-radius: 0; background: none;
+  animation: none; font-size: var(--fs-sm); color: var(--ink-soft); font-style: italic;
+}
 .ai-action {
   display: flex; align-items: center; gap: 8px;
   background: var(--card); border-radius: var(--r-sm); box-shadow: var(--e-sm);

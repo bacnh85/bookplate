@@ -876,4 +876,211 @@ await test("book endpoints encode book_id with encodeURIComponent", async () => 
   assert.ok(seen.some((r) => r.method === "POST" && r.path === "/api/books/c%23d/cover"));
 });
 
+// --- Slice 7: Expanded Action Cards, applyAll, toolStatus, persisted cards, retry ---
+await test("journal_update, wishlist_add, collection_remove, and series update_meta cards execute against public APIs", async () => {
+  const seen = [];
+  let shelfChanges = 0;
+  let collChanges = 0;
+  let wishChanges = 0;
+  let firstRemoveFail = true;
+  const transport = makeTransport({
+    async requestImpl(path, opts = {}) {
+      seen.push({ method: opts.method || "GET", path, json: opts.json });
+      if (path === "/api/books/7" && (!opts.method || opts.method === "GET")) {
+        return { series: "Old", series_index: 1 };
+      }
+      if (path === "/api/collections/5/books/20" && opts.method === "DELETE" && firstRemoveFail) {
+        firstRemoveFail = false;
+        throw new Error("temporary failure");
+      }
+      return { ok: true };
+    },
+    async *streamImpl() {
+      yield {
+        type: "done",
+        reply: "Proposals ready.",
+        actions: [
+          { type: "journal_update", book_id: 7, status: "read", rating: 4.5, tags: "sci-fi, fav" },
+          { type: "wishlist_add", title: "Dune Messiah", authors: "Frank Herbert", series: "Dune", series_index: 2, notes: "next" },
+          { type: "collection_remove", collection_id: 5, book_ids: [10, 20] },
+          { type: "update_meta", book_id: 7, fields: { series: "Dune Saga", series_index: 1.5 } },
+          { type: "queue", source: "libgen", id: "lg-1", name: "Already Owned", in_library: true, book_id: 42 },
+        ],
+      };
+    },
+  });
+  const ai = createAiAssistant({
+    transport,
+    downloadQueue: makeQueue(),
+    storage: makeStorage(),
+    onShelfChanged: () => shelfChanges++,
+    onCollectionsChanged: () => collChanges++,
+    onWishlistChanged: () => wishChanges++,
+  });
+  await ai.send("update everything");
+  await new Promise((r) => setTimeout(r, 0));
+
+  const cards = ai.getSnapshot().messages[1].actions;
+  assert.equal(cards.length, 5);
+  assert.equal(cards[4].source, "libgen");
+  assert.equal(cards[4].inLibrary, true);
+  assert.equal(cards[4].bookId, 42);
+  assert.deepEqual(cards[3].diff, [
+    { field: "series", before: "Old", after: "Dune Saga", hasBefore: true },
+    { field: "series_index", before: 1, after: 1.5, hasBefore: true },
+  ]);
+
+  await ai.applyAction(cards[0].id);
+  await ai.applyAction(cards[1].id);
+  await ai.applyAction(cards[2].id);
+  await ai.applyAction(cards[3].id);
+
+  assert.ok(seen.some((r) => r.method === "PUT" && r.path === "/api/books/7/meta" && r.json.status === "read" && r.json.rating === 4.5 && r.json.tags === "sci-fi, fav"));
+  assert.ok(seen.some((r) => r.method === "POST" && r.path === "/api/wishlist" && r.json.title === "Dune Messiah" && r.json.series_index === 2 && r.json.source === "ai"));
+  assert.ok(seen.some((r) => r.method === "PATCH" && r.path === "/api/books/7" && r.json.series === "Dune Saga" && r.json.series_index === 1.5));
+
+  // collection_remove partially failed on book 20 -> retry only retries book 20
+  let snap = ai.getSnapshot();
+  assert.equal(snap.messages[1].actions[2].status, "warn");
+  assert.equal(snap.messages[1].actions[2].resolved, false);
+  await ai.applyAction(cards[2].id);
+  snap = ai.getSnapshot();
+  assert.equal(snap.messages[1].actions[2].status, "done");
+  assert.equal(snap.messages[1].actions[2].resolved, true);
+  assert.equal(shelfChanges, 2);
+  assert.equal(collChanges, 2);
+  assert.equal(wishChanges, 1);
+});
+
+await test("applyAll runs every unresolved, non-dismissed card in a message", async () => {
+  const queue = makeQueue();
+  const transport = makeTransport({
+    async *streamImpl() {
+      yield {
+        type: "done",
+        reply: "Batch.",
+        actions: [
+          { type: "queue", source: "libgen", id: "1", name: "One" },
+          { type: "queue", source: "libgen", id: "2", name: "Two" },
+          { type: "wishlist_add", title: "Three" },
+        ],
+      };
+    },
+  });
+  const ai = createAiAssistant({ transport, downloadQueue: queue, storage: makeStorage() });
+  await ai.send("batch");
+  const msg = ai.getSnapshot().messages[1];
+  ai.dismissAction(msg.actions[1].id);
+  await ai.applyAll(msg.id);
+
+  const after = ai.getSnapshot().messages[1].actions;
+  assert.equal(after[0].resolved, true);
+  assert.equal(after[1].dismissed, true);
+  assert.equal(after[1].resolved, false);
+  assert.equal(after[2].resolved, true);
+  assert.deepEqual(queue.calls.map((c) => c.id), ["1"]);
+});
+
+await test("streaming tool events expose live toolStatus and clear on delta/done", async () => {
+  const gate1 = deferred();
+  const gate2 = deferred();
+  const transport = makeTransport({
+    async *streamImpl() {
+      yield { type: "tool", tool: "search_store", status: "Searching LibGen…", query: "dune" };
+      await gate1.promise;
+      yield { type: "delta", delta: "Found " };
+      await gate2.promise;
+      yield { type: "done", reply: "Found it.", actions: [] };
+    },
+  });
+  const ai = createAiAssistant({ transport, downloadQueue: makeQueue(), storage: makeStorage() });
+  const p = ai.send("find dune");
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(ai.getSnapshot().toolStatus, "Searching LibGen…");
+
+  gate1.resolve();
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(ai.getSnapshot().toolStatus, "");
+
+  gate2.resolve();
+  await p;
+  assert.equal(ai.getSnapshot().toolStatus, "");
+});
+
+await test("action cards persist across reload while outbound chat payload stays clean", async () => {
+  const storage = makeStorage();
+  const queue = makeQueue();
+  const transport1 = makeTransport({
+    async *streamImpl() {
+      yield {
+        type: "done",
+        reply: "Here are two.",
+        actions: [
+          { type: "queue", source: "libgen", id: "10", name: "Keep Unapplied" },
+          { type: "queue", source: "libgen", id: "11", name: "Apply Me" },
+          { type: "queue", source: "libgen", id: "12", name: "Dismiss Me" },
+        ],
+      };
+    },
+  });
+  const ai1 = createAiAssistant({ transport: transport1, downloadQueue: queue, storage });
+  await ai1.send("two books");
+  const cards1 = ai1.getSnapshot().messages[1].actions;
+  await ai1.applyAction(cards1[1].id);
+  ai1.dismissAction(cards1[2].id);
+
+  // Reload a fresh instance from the same storage
+  const transport2 = makeTransport({
+    async *streamImpl() {
+      yield { type: "done", reply: "Follow up.", actions: [] };
+    },
+  });
+  const ai2 = createAiAssistant({ transport: transport2, downloadQueue: queue, storage });
+  const reloadedCards = ai2.getSnapshot().messages[1].actions;
+  assert.equal(reloadedCards.length, 3);
+  assert.equal(reloadedCards[0].resolved, false);
+  assert.equal(reloadedCards[0].dismissed, false);
+  assert.equal(reloadedCards[1].resolved, true);
+  assert.equal(reloadedCards[1].status, "done");
+  assert.equal(reloadedCards[2].dismissed, true);
+
+  // Outbound payload sends only {role, content}
+  await ai2.send("follow up");
+  assert.deepEqual(
+    transport2.streams[0].json.messages.map((m) => Object.keys(m).sort()),
+    [["content", "role"], ["content", "role"], ["content", "role"]],
+  );
+});
+
+await test("retry() replays failed prompt without duplicating user message", async () => {
+  let attempt = 0;
+  const transport = makeTransport({
+    async *streamImpl() {
+      attempt++;
+      if (attempt === 1) {
+        yield { type: "error", error: "network blip" };
+        return;
+      }
+      yield { type: "done", reply: "Recovered!", actions: [] };
+    },
+  });
+  const storage = makeStorage();
+  const ai = createAiAssistant({ transport, downloadQueue: makeQueue(), storage });
+  await ai.send("hello");
+  let snap = ai.getSnapshot();
+  assert.equal(snap.error, "network blip");
+  assert.equal(snap.canRetry, true);
+  assert.equal(snap.messages.length, 1);
+
+  await ai.retry();
+  snap = ai.getSnapshot();
+  assert.equal(snap.error, "");
+  assert.equal(snap.canRetry, false);
+  assert.equal(snap.messages.length, 2);
+  assert.equal(snap.messages[0].content, "hello");
+  assert.equal(snap.messages[1].content, "Recovered!");
+  assert.equal(transport.streams.length, 2);
+  assert.equal(transport.streams[1].json.messages.length, 1);
+});
+
 console.log(`${passed} AI assistant tests passed`);

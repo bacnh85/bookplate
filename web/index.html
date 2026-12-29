@@ -508,12 +508,16 @@ addEventListener("load", () => setTimeout(() => {
                 <span class="result-sub" id="libgen-test-result"></span>
               </div>
               <p class="result-sub">No account or daily quota needed. Bookplate automatically fails over across configured mirrors.</p>
-              <h3>AI metadata assist</h3>
+              <h3>AI Assistant &amp; metadata</h3>
               <label class="check-row"><input type="checkbox" id="set-ai-enabled"> enabled</label>
               <div class="secret-row"><input type="password" id="set-ai-key" placeholder="API key" autocomplete="new-password">
                 <button type="button" class="btn-ghost link" data-clear="ai.api_key">clear</button></div>
               <input type="url" id="set-ai-base" placeholder="base URL (default https://api.z.ai/api/paas/v4)">
               <input type="text" id="set-ai-model" placeholder="model (default glm-4.6)">
+              <div class="secret-row">
+                <button type="button" class="btn-ghost" id="ai-test-btn">Test connection</button>
+                <span class="result-sub" id="ai-test-result"></span>
+              </div>
               <h3>Neural TTS (Read Aloud)</h3>
               <label class="check-row"><input type="checkbox" id="set-tts-enabled"> enabled</label>
               <div class="secret-row"><input type="password" id="set-tts-key" placeholder="API key (optional if AI key set)" autocomplete="new-password">
@@ -1021,7 +1025,10 @@ addEventListener("load", () => setTimeout(() => {
     <button class="btn-ghost ai-starter" type="button">Organize my shelf into collections</button>
     <button class="btn-ghost ai-starter" type="button">What should I read next?</button>
   </div>
-  <div class="error-line" id="ai-error" role="alert"></div>
+  <div class="ai-error-row">
+    <div class="error-line" id="ai-error" role="alert"></div>
+    <button class="btn-ghost" id="ai-retry" type="button" hidden>Retry</button>
+  </div>
   <form id="ai-form">
     <input type="text" id="ai-input" placeholder="Ask about your library, or find books to queue…" autocomplete="off">
     <button class="btn-ghost" id="ai-stop" type="button" hidden>Stop</button>

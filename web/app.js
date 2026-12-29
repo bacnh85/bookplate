@@ -65,6 +65,7 @@ const aiAssistant = createAiAssistant({
   storage: appStorage,
   onCollectionsChanged: () => loadCollections(),
   onShelfChanged: () => rerenderView(),
+  onWishlistChanged: () => { if (currentView === "wishlist") loadWishlist(); },
 });
 
 function api(path, opts = {}) {
@@ -4623,6 +4624,29 @@ function renderAiActionCard(card) {
   title.textContent = card.label;
   main.append(title);
 
+  let onShelf = false;
+  let shelfBookId = card.bookId;
+  if (card.type === "queue") {
+    const job = downloadQueue.getJob?.(card.action?.id, card.source);
+    onShelf = Boolean(card.inLibrary || job?.in_library);
+    if (shelfBookId == null && job?.book_id != null) shelfBookId = job.book_id;
+    const badges = document.createElement("div");
+    badges.className = "ai-card-badges";
+    if (card.source) {
+      const srcBadge = document.createElement("span");
+      srcBadge.className = "badge";
+      srcBadge.textContent = SOURCES[card.source]?.badge || card.source;
+      badges.append(srcBadge);
+    }
+    if (onShelf) {
+      const shelfBadge = document.createElement("span");
+      shelfBadge.className = "badge ai-shelf-badge";
+      shelfBadge.textContent = "On shelf ✓";
+      badges.append(shelfBadge);
+    }
+    if (badges.childElementCount) main.append(badges);
+  }
+
   if (card.subtitle && card.status === "idle") {
     const sub = document.createElement("div");
     sub.className = "result-sub";
@@ -4644,7 +4668,7 @@ function renderAiActionCard(card) {
     main.append(diffBox);
   }
 
-  if (card.detail && (card.status === "done" || card.status === "warn")) {
+  if (card.detail && (card.status === "done" || card.status === "warn" || card.status === "error")) {
     const status = document.createElement("div");
     status.className = card.status === "done" ? "ai-done" : "ai-warn";
     if (card.type === "remetadata" && card.metaResult && card.metaResult.beforeTitle !== card.metaResult.afterTitle) {
@@ -4663,9 +4687,20 @@ function renderAiActionCard(card) {
     const apply = document.createElement("button");
     apply.className = "btn-primary";
     apply.type = "button";
-    apply.textContent = card.applyLabel;
-    apply.disabled = card.busy;
-    apply.onclick = () => aiAssistant.applyAction(card.id);
+    if (card.type === "queue" && onShelf) {
+      apply.textContent = shelfBookId != null ? "Open" : "On shelf ✓";
+      apply.disabled = card.busy || shelfBookId == null;
+      apply.onclick = () => {
+        if (shelfBookId != null) {
+          $("#ai-dialog").close();
+          openShelfBookById(shelfBookId);
+        }
+      };
+    } else {
+      apply.textContent = card.applyLabel;
+      apply.disabled = card.busy;
+      apply.onclick = () => aiAssistant.applyAction(card.id);
+    }
 
     const dismiss = document.createElement("button");
     dismiss.className = "btn-ghost";
@@ -4685,6 +4720,8 @@ function renderAi(snap) {
   $("#ai-input").disabled = snap.pending;
   $("#ai-stop").hidden = !snap.pending;
   $("#ai-error").textContent = snap.error;
+  const retryBtn = $("#ai-retry");
+  if (retryBtn) retryBtn.hidden = !snap.canRetry;
   $("#ai-starters").hidden = snap.messages.length > 0 || snap.pending;
 
   const activeIds = new Set(snap.messages.map((m) => m.id));
@@ -4727,19 +4764,45 @@ function renderAi(snap) {
           cardsBox.className = "ai-actions";
           wrap.append(cardsBox);
         }
-        cardsBox.replaceChildren(...visibleActions.map(renderAiActionCard));
+        const nodes = [];
+        const pendingCards = visibleActions.filter((c) => !c.resolved);
+        if (pendingCards.length >= 2) {
+          const head = document.createElement("div");
+          head.className = "ai-actions-head";
+          const countEl = document.createElement("span");
+          countEl.className = "result-sub";
+          countEl.textContent = `${pendingCards.length} proposed actions`;
+          const applyAllBtn = document.createElement("button");
+          applyAllBtn.className = "btn-primary";
+          applyAllBtn.type = "button";
+          applyAllBtn.textContent = "Apply all";
+          applyAllBtn.disabled = pendingCards.some((c) => c.busy);
+          applyAllBtn.onclick = () => aiAssistant.applyAll(m.id);
+          head.append(countEl, applyAllBtn);
+          nodes.push(head);
+        }
+        nodes.push(...visibleActions.map(renderAiActionCard));
+        cardsBox.replaceChildren(...nodes);
       } else if (cardsBox) {
         cardsBox.remove();
       }
     }
   }
 
-  if (snap.typing) {
+  if (snap.typing || snap.toolStatus) {
     if (!aiTyping) {
       aiTyping = document.createElement("div");
       aiTyping.className = "ai-msg ai-ai ai-typing";
+    }
+    if (snap.toolStatus) {
+      aiTyping.setAttribute("aria-label", snap.toolStatus);
+      const statusEl = document.createElement("span");
+      statusEl.className = "ai-tool-status";
+      statusEl.textContent = snap.toolStatus;
+      aiTyping.replaceChildren(statusEl);
+    } else {
       aiTyping.setAttribute("aria-label", "AI is thinking");
-      aiTyping.append(...[0, 1, 2].map(() => document.createElement("span")));
+      aiTyping.replaceChildren(...[0, 1, 2].map(() => document.createElement("span")));
     }
     box.append(aiTyping);
   } else if (aiTyping) {
@@ -4750,8 +4813,14 @@ function renderAi(snap) {
   const textLen = snap.messages.reduce((n, m) => n + (m.content ? m.content.length : 0), 0);
   const grew = msgCount > aiLastScrollKey.count
     || textLen > aiLastScrollKey.textLen
-    || (Boolean(snap.typing) && !aiLastScrollKey.typing);
-  aiLastScrollKey = { count: msgCount, textLen, typing: Boolean(snap.typing) };
+    || (Boolean(snap.typing) && !aiLastScrollKey.typing)
+    || (snap.toolStatus || "") !== (aiLastScrollKey.toolStatus || "");
+  aiLastScrollKey = {
+    count: msgCount,
+    textLen,
+    typing: Boolean(snap.typing),
+    toolStatus: snap.toolStatus || "",
+  };
   if (grew) scrollAi();
 }
 
@@ -4766,6 +4835,8 @@ $("#ai-btn").onclick = () => {
 $("#ai-close").onclick = () => $("#ai-dialog").close();
 $("#ai-clear").onclick = () => aiAssistant.clear();
 $("#ai-stop").onclick = () => aiAssistant.stop();
+const _aiRetryBtn = $("#ai-retry");
+if (_aiRetryBtn) _aiRetryBtn.onclick = () => aiAssistant.retry();
 $("#ai-dialog").addEventListener("click", (e) => {
   if (e.target === e.currentTarget) e.currentTarget.close();  // backdrop click
 });
@@ -5589,6 +5660,25 @@ $("#oidc-test-btn").onclick = async () => {
   $("#oidc-test-btn").disabled = false;
 };
 
+$("#ai-test-btn").onclick = async () => {
+  const resEl = $("#ai-test-result");
+  resEl.textContent = "Testing…";
+  $("#ai-test-btn").disabled = true;
+  try {
+    const payload = {
+      base_url: $("#set-ai-base").value.trim() || null,
+      model: $("#set-ai-model").value.trim() || null,
+    };
+    const typedKey = $("#set-ai-key").value.trim();
+    if (typedKey) payload.api_key = typedKey;
+    const out = await api("/api/admin/ai/test", { method: "POST", json: payload });
+    resEl.textContent = `OK — ${out.model} (${out.latency_ms}ms)`;
+  } catch (e) {
+    resEl.textContent = `Failed: ${e.message}`;
+  }
+  $("#ai-test-btn").disabled = false;
+};
+
 $("#libgen-test-btn").onclick = async () => {
   const resEl = $("#libgen-test-result");
   resEl.textContent = "Testing mirrors…";
@@ -5628,6 +5718,7 @@ async function loadAdminSettings() {
   $("#libgen-test-result").textContent = "";
   $("#set-ai-base").value = s["ai.base_url"] || "";
   $("#set-ai-model").value = s["ai.model"] || "";
+  $("#ai-test-result").textContent = "";
   $("#set-tts-enabled").checked = s["tts.enabled"] === "1";
   $("#set-tts-base").value = s["tts.base_url"] || "";
   $("#set-tts-model").value = s["tts.model"] || "";

@@ -1423,13 +1423,28 @@ def _ai_throttle(uid: int) -> bool:
     return ok
 
 
+def _fmt_series_idx(idx) -> str:
+    if idx is None:
+        return ""
+    f = float(idx)
+    return str(int(f)) if f.is_integer() else str(f)
+
+
 def _library_context(user_id: int) -> str:
     """Compact shelf snapshot for the system prompt: visible books (own + shared,
-    same rule as /api/books), most recent first, capped at 200 lines."""
+    same rule as /api/books), most recent first, capped at 200 lines, enriched
+    with Series, Reading Status, Reading Progress, rating, Personal Tags,
+    Collections, Wishlist, and Reading Goals."""
     with db.conn() as con:
         rows = con.execute(
-            f"""SELECT b.id, b.title, b.authors, b.categories, b.year, b.ext
-               FROM books b WHERE b.id IN ({services.visible_book_ids_sql(':uid')})
+            f"""SELECT b.id, b.title, b.authors, b.categories, b.year, b.ext,
+                       b.series, b.series_index,
+                       m.status AS status, m.rating AS rating,
+                       COALESCE(m.tags, '') AS tags, rp.pct AS progress_pct
+               FROM books b
+               LEFT JOIN user_book_meta m ON m.book_id=b.id AND m.user_id=:uid
+               LEFT JOIN reading_progress rp ON rp.book_id=b.id AND rp.user_id=:uid
+               WHERE b.id IN ({services.visible_book_ids_sql(':uid')})
                ORDER BY b.created_at DESC, b.id DESC LIMIT 200""",
             {"uid": user_id}).fetchall()
         total = con.execute(
@@ -1441,35 +1456,146 @@ def _library_context(user_id: int) -> str:
                     AND cb.book_id IN ({services.visible_book_ids_sql(':uid')})
                WHERE c.user_id=:uid GROUP BY c.id ORDER BY c.name COLLATE NOCASE""",
             {"uid": user_id}).fetchall()
-    lines = [f"{r['id']}|{r['title']}" + (f" — {r['authors']}" if r["authors"] else "")
-             + (f" [{r['categories']}]" if r["categories"] else "")
-             + (f" ({r['year']})" if r["year"] else "")
-             + (f" .{r['ext']}" if r["ext"] else "")
-             for r in rows]
+        wishes = con.execute(
+            """SELECT id, title, authors, series, series_index, notes
+               FROM wishlist WHERE user_id=? ORDER BY id DESC LIMIT 50""",
+            (user_id,)).fetchall()
+        goals = reading_activity.get_reading_goals(user_id, con=con)
+
+    lines = []
+    for r in rows:
+        base = (
+            f"{r['id']}|{r['title']}"
+            + (f" — {r['authors']}" if r["authors"] else "")
+            + (
+                f" {{{r['series']}"
+                + (f" #{_fmt_series_idx(r['series_index'])}" if r["series_index"] is not None else "")
+                + "}"
+                if r["series"]
+                else ""
+            )
+            + (f" [{r['categories']}]" if r["categories"] else "")
+            + (f" ({r['year']})" if r["year"] else "")
+            + (f" .{r['ext']}" if r["ext"] else "")
+        )
+        extras = []
+        if r["status"]:
+            extras.append(f"status={r['status']}")
+        if r["progress_pct"] is not None:
+            extras.append(f"{int(round(r['progress_pct']))}%")
+        rating = services.normalize_rating(r["rating"])
+        if rating is not None:
+            r_str = str(int(rating)) if float(rating).is_integer() else str(rating)
+            extras.append(f"{r_str}★")
+        if r["tags"]:
+            extras.append(f"tags:{r['tags']}")
+        if extras:
+            base += " | " + " ".join(extras)
+        lines.append(base)
+
     coll_lines = [f"{c['id']}|{c['name']} ({c['n']} books)" for c in colls]
+    wish_lines = []
+    for w in wishes:
+        wl = f"{w['id']}|{w['title']}"
+        if w["authors"]:
+            wl += f" — {w['authors']}"
+        if w["series"]:
+            idx = _fmt_series_idx(w["series_index"])
+            wl += f" {{{w['series']}" + (f" #{idx}" if idx else "") + "}"
+        if w["notes"]:
+            wl += f" [{str(w['notes']).replace(chr(10), ' ')[:80]}]"
+        wish_lines.append(wl)
+
     parts = []
     if lines:
-        trunc = f"\n(shelf truncated — showing the {len(lines)} most recent of {total})" if total > len(lines) else ""
-        parts.append("User's shelf (id|title — authors [category] (year) .ext):\n"
-                     + "\n".join(lines) + trunc)
+        trunc = (
+            f"\n(shelf truncated — showing the {len(lines)} most recent of {total}; "
+            "use search_library for older books)"
+            if total > len(lines) else ""
+        )
+        parts.append(
+            "User's shelf (id|title — authors {series #n} [category] (year) .ext | status=% rating tags):\n"
+            + "\n".join(lines) + trunc
+        )
     else:
         parts.append("User's shelf is empty.")
     if coll_lines:
         parts.append("User's collections (id|name (count)):\n" + "\n".join(coll_lines))
+    if wish_lines:
+        parts.append("User's wishlist (id|title — authors {series #n} [notes]):\n" + "\n".join(wish_lines))
+    goal_parts = []
+    if goals["yearly_books"] > 0:
+        goal_parts.append(
+            f"{goals['finished_year']}/{goals['yearly_books']} books this year ({goals['yearly_pct']}%)"
+        )
+    elif goals["finished_year"] > 0:
+        goal_parts.append(f"{goals['finished_year']} books finished this year")
+    if goals["daily_minutes"] > 0:
+        goal_parts.append(
+            f"{goals['minutes_today']}/{goals['daily_minutes']} min today ({goals['daily_pct']}%)"
+        )
+    elif goals["minutes_today"] > 0:
+        goal_parts.append(f"{goals['minutes_today']} min read today")
+    if goal_parts:
+        parts.append("Reading goals: " + "; ".join(goal_parts) + ".")
     return "\n\n".join(parts)
+
+
+def _zlib_quota_exhausted() -> bool:
+    adapter = registry.get("zlibrary")
+    if adapter is None or not adapter.enabled or not adapter.has_quota:
+        return False
+    try:
+        qsum = adapter.quota_summary()
+    except Exception:
+        return False
+    accts = qsum.get("accounts") or []
+    if not accts:
+        return False
+    known = [a.get("daily_remaining") for a in accts if isinstance(a.get("daily_remaining"), int)]
+    return bool(known) and qsum.get("total_remaining", 0) <= 0
 
 
 def _build_ai_chat_inputs(req: ChatReq, user_id: int):
     async def search_store(query: str, source: str | None = None,
-                           ext: str = "") -> list[dict]:
-        src_id = source or registry.default_id()
+                           ext: str = "", lang: str = "") -> list[dict] | dict:
+        eff_ext = ext.strip().lower()
+        eff_lang = lang.strip()
+        raw_src = (source or "").strip().lower()
+        if raw_src == "all":
+            res = await registry.search_all(query, count=8, page=1, ext=eff_ext, lang=eff_lang)
+            rows = _mark_shelf_rows(user_id, list(res.get("results") or []))
+            if _zlib_quota_exhausted():
+                return {
+                    "results": rows[:8],
+                    "note": "Z-Library daily quota is 0 remaining; prefer LibGen / no-quota alternatives.",
+                }
+            return rows[:8]
+        src_id = raw_src or registry.default_id()
         adapter = registry.get(src_id)
         if adapter is None:
             raise SourceConfigError(f"unknown source '{src_id}'")
-        return await adapter.search(query, count=8, ext=ext)
+        if src_id == "zlibrary" and _zlib_quota_exhausted():
+            lg = registry.get("libgen")
+            if lg is not None and lg.enabled:
+                rows = _mark_shelf_rows(
+                    user_id,
+                    await lg.search(query, count=8, ext=eff_ext, lang=eff_lang),
+                )
+                return {
+                    "results": rows[:8],
+                    "source": lg.id,
+                    "fallback_from": "zlibrary",
+                    "note": "Z-Library daily quota is 0 remaining; searched LibGen (no quota) instead.",
+                }
+        rows = await adapter.search(query, count=8, ext=eff_ext, lang=eff_lang)
+        return _mark_shelf_rows(user_id, list(rows or []))
 
     def search_notebook(query: str, kind: str = "all") -> dict:
         return notebook.search_notebook_for_ai(user_id, query, kind=kind, limit=8)
+
+    def search_library(query: str, status: str | None = None, limit: int = 10) -> list[dict]:
+        return library.search_library_for_ai(user_id, query, status=status, limit=limit)
 
     src_enum = "|".join(f'"{s}"' for s in registry.ids())
     src_labels = " / ".join(s.label for s in registry.all())
@@ -1478,12 +1604,16 @@ def _build_ai_chat_inputs(req: ChatReq, user_id: int):
         f"{datetime.now().strftime('%Y-%m-%d')}. "
         "Help the user find books, organize their shelf into collections, and answer "
         "questions about their library. Ground every claim about their shelf in the "
-        "context below — never invent book ids.\n\n"
+        "context below or search_library results — never invent book ids.\n\n"
         + _library_context(user_id)
         + "\n\nTools:\n"
-        f"- search_store queries the real download stores ({src_labels}) "
-        "for books the user could add to their download queue. Use it whenever the user "
-        "wants NEW books, not for questions about their shelf.\n"
+        "- search_library searches the user's entire Shelf (beyond the 200-book context summary) "
+        "by title, author, series, category, personal tag, or reading status. Use it for "
+        "'Do I have X?' or status-filtered questions.\n"
+        f"- search_store queries the real download stores ({src_labels}) or 'all' "
+        "for books the user could add to their download queue (supports optional ext and lang filters). "
+        "Use it whenever the user wants NEW books, not for questions about their shelf. "
+        "If Z-Library quota is 0, search_store automatically falls back to LibGen.\n"
         "- search_notebook searches the user's personal Notebook (book highlights, notes, "
         "tags, and saved vocabulary). Use it when asked what they highlighted, noted, "
         "learned, or read about a topic.\n"
@@ -1493,13 +1623,16 @@ def _build_ai_chat_inputs(req: ChatReq, user_id: int):
         '"name":"","authors":"","cover":"","extension":"","size":"","isbn":"","year":"","language":"","publisher":""} — propose queueing '
         "search results (copy fields verbatim from the tool rows; source is REQUIRED "
         "and must be the store you searched — never queue an id without it).\n"
+        '- {"type":"wishlist_add","title":"","authors":"","isbn":"","series":"","series_index":1,"cover_url":"","notes":""} — propose adding an unowned book to the Wishlist.\n'
         '- {"type":"collection_create","name":"<new collection>","book_ids":[<shelf ids>]}\n'
         '- {"type":"collection_add","collection_id":<id>,"book_ids":[<shelf ids>]}\n'
+        '- {"type":"collection_remove","collection_id":<id>,"book_ids":[<shelf ids>]}\n'
+        '- {"type":"journal_update","book_id":<shelf id>,"status":"want|reading|read|dnf","rating":4.5,"tags":"tag1, tag2"} — propose updating Reading Status, rating (0–5 in 0.5 steps), Personal Tags, or review.\n'
         '- {"type":"remetadata","book_id":<shelf id>,"query":"Author - Title"} — re-run '
         "metadata extraction/enrichment for a shelf book with a junk title or missing "
         "thumbnail; pass the best search hint as query.\n"
         '- {"type":"refetch_cover","book_id":<shelf id>} — re-fetch a book thumbnail.\n'
-        '- {"type":"update_meta","book_id":<shelf id>,"fields":{"title":"...","authors":"...","categories":"...","year":1999}} — propose explicit field corrections (whitelisted fields only).\n'
+        '- {"type":"update_meta","book_id":<shelf id>,"fields":{"title":"...","authors":"...","series":"...","series_index":1,"categories":"...","year":1999}} — propose explicit field corrections (whitelisted fields only).\n'
         "Metadata actions apply only to books on the user's shelf (ids from the context); "
         "the user confirms every action before it runs.\n"
         "Only propose actions the user asked for; keep the actions block last; otherwise "
@@ -1509,7 +1642,7 @@ def _build_ai_chat_inputs(req: ChatReq, user_id: int):
             if m.role in ("user", "assistant") and m.content.strip()]
     if not msgs or msgs[-1]["role"] != "user":
         raise HTTPException(400, "last message must be from the user")
-    return system, msgs, search_store, search_notebook
+    return system, msgs, search_store, search_notebook, search_library
 
 
 def _clean_define_word(word: str) -> str:
@@ -1559,15 +1692,30 @@ async def define_word(word: str, user=UserDep):
         raise HTTPException(404, "no definition found")
 
 
+def _mark_queue_actions(user_id: int, actions: list[dict]) -> list[dict]:
+    queue_actions = [a for a in actions if a.get("type") == "queue"]
+    if queue_actions:
+        _mark_shelf_rows(user_id, queue_actions)
+    return actions
+
+
 @app.post("/api/ai/chat")
 async def ai_chat_endpoint(req: ChatReq, user=UserDep):
     if not ai.ai_enabled():
         raise HTTPException(403, "AI assist is not configured (Admin → Settings)")
     if not _ai_throttle(user["id"]):
         raise HTTPException(429, "too many AI requests — wait a minute")
-    system, msgs, search_store, search_notebook = _build_ai_chat_inputs(req, user["id"])
+    system, msgs, search_store, search_notebook, search_library = _build_ai_chat_inputs(req, user["id"])
     try:
-        return await ai.ai_chat(system, msgs, search_store, search_notebook=search_notebook)
+        out = await ai.ai_chat(
+            system,
+            msgs,
+            search_store,
+            search_notebook=search_notebook,
+            search_library=search_library,
+        )
+        _mark_queue_actions(user["id"], out.get("actions") or [])
+        return out
     except ai.AIUnavailable as e:
         raise HTTPException(503, str(e))
 
@@ -1579,10 +1727,18 @@ async def ai_chat_stream_endpoint(req: ChatReq, user=UserDep):
         raise HTTPException(403, "AI assist is not configured (Admin → Settings)")
     if not _ai_throttle(user["id"]):
         raise HTTPException(429, "too many AI requests — wait a minute")
-    system, msgs, search_store, search_notebook = _build_ai_chat_inputs(req, user["id"])
+    system, msgs, search_store, search_notebook, search_library = _build_ai_chat_inputs(req, user["id"])
 
     async def event_gen():
-        async for ev in ai.ai_chat_stream(system, msgs, search_store, search_notebook=search_notebook):
+        async for ev in ai.ai_chat_stream(
+            system,
+            msgs,
+            search_store,
+            search_notebook=search_notebook,
+            search_library=search_library,
+        ):
+            if ev.get("done") and ev.get("actions"):
+                _mark_queue_actions(user["id"], ev["actions"])
             yield f"data: {_json.dumps(ev)}\n\n"
 
     return StreamingResponse(
@@ -1748,6 +1904,24 @@ async def admin_oidc_test(req: OidcTestReq | None = None, admin=AdminDep):
     try:
         return await oidc.test_connection(req.issuer if req else None)
     except oidc.OidcError as e:
+        raise HTTPException(400, str(e))
+
+
+class AiTestReq(BaseModel):
+    base_url: str | None = None
+    model: str | None = None
+    api_key: str | None = None
+
+
+@app.post("/api/admin/ai/test")
+async def admin_ai_test(req: AiTestReq | None = None, admin=AdminDep):
+    try:
+        return await ai.test_connection(
+            base_url=req.base_url if req else None,
+            model=req.model if req else None,
+            api_key=req.api_key if req else None,
+        )
+    except ai.AIUnavailable as e:
         raise HTTPException(400, str(e))
 
 
