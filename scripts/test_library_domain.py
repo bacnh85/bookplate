@@ -308,6 +308,25 @@ class LibraryShelfTests(unittest.TestCase):
         self.assertEqual(grouped_tags[0]["count"], 2)
 
         self.assertEqual(library.ungroup_book(alice, b2), {"ok": True})
+
+        # search_library_for_ai escapes % and _ LIKE wildcards
+        b_lit, _ = _mk_book(alice["id"], title="Literal Percent", authors="Lit Author", ext="epub")
+        b_decoy, _ = _mk_book(alice["id"], title="Decoy Percent", authors="Decoy Author", ext="epub")
+        with db.conn() as con:
+            con.execute(
+                "INSERT INTO user_book_meta(user_id, book_id, tags) VALUES(?,?,?)",
+                (alice["id"], b_lit, "100%, a_b"),
+            )
+            con.execute(
+                "INSERT INTO user_book_meta(user_id, book_id, tags) VALUES(?,?,?)",
+                (alice["id"], b_decoy, "1000, axb"),
+            )
+        res_pct_ids = {r["id"] for r in library.search_library_for_ai(alice["id"], query="%")}
+        self.assertIn(b_lit, res_pct_ids)
+        self.assertNotIn(b_decoy, res_pct_ids)
+        res_us_ids = {r["id"] for r in library.search_library_for_ai(alice["id"], query="_")}
+        self.assertIn(b_lit, res_us_ids)
+        self.assertNotIn(b_decoy, res_us_ids)
         self.assertEqual(library.get_book(alice["id"], b1)["work_group_id"], None)
 
         # After ungrouping, b2 preserves its synced snapshot (ADR 0002) so b1, b2, b3 all carry sci-fi

@@ -845,6 +845,156 @@ class JournalAndImportTests(unittest.TestCase):
         self.assertEqual(cfg_ok["last_error"], "")
         self.assertIsNone(cfg_ok["last_error_at"])
 
+        # 2b. Re-scrobbling the same book must NOT duplicate already-synced reading_log entries
+        calls.clear()
+        with patch.object(journal_router.httpx, "AsyncClient", MatchSecondAndReadsClient):
+            ok_repeat = asyncio.run(
+                journal_router.scrobble_to_hardcover(
+                    self.u1["id"],
+                    {"id": bid, "title": "The Left Hand of Darkness", "authors": "Ursula K. Le Guin", "isbn": ""},
+                    {"status": "read", "rating": 5.0, "review": "Still unforgettable."},
+                )
+            )
+        self.assertTrue(ok_repeat)
+        self.assertFalse(
+            any("InsertUserBookRead" in c[2]["query"] for c in calls),
+            "already-synced reading_log rows must not be re-inserted on repeated scrobble",
+        )
+
+        # 2c. Concurrent overlapping scrobbles serialize and send InsertUserBookRead only once
+        with db.conn() as con:
+            con.execute(
+                "INSERT INTO reading_log(user_id, book_id, started_at, finished_at, rating, notes) "
+                "VALUES(?, ?, '2025-01-01', '2025-01-10', 4.5, 'concurrent')",
+                (self.u1["id"], bid),
+            )
+        conc_calls = []
+
+        class SlowReadClient:
+            def __init__(self, *a, **kw):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *a):
+                return False
+
+            async def post(self, url, headers=None, json=None):
+                conc_calls.append(json["query"])
+                await asyncio.sleep(0)
+                q = json["query"]
+                if "SearchBooks" in q:
+                    return FakeResp({
+                        "data": {
+                            "search": {
+                                "results": {
+                                    "hits": [
+                                        {"document": {"id": 222, "title": "The Left Hand of Darkness", "author_names": ["Ursula K. Le Guin"]}},
+                                    ]
+                                }
+                            }
+                        }
+                    })
+                if "InsertUserBookRead" in q:
+                    return FakeResp({"data": {"insert_user_book_read": {"id": 99}}})
+                return FakeResp({"data": {"insert_user_book": {"id": 55}}})
+
+        from app import hardcover
+        async def run_concurrent_scrobbles():
+            return await asyncio.gather(
+                hardcover.scrobble_to_hardcover(
+                    self.u1["id"],
+                    {"id": bid, "title": "The Left Hand of Darkness", "authors": "Ursula K. Le Guin", "isbn": ""},
+                    {"status": "read", "rating": 4.5},
+                    client_factory=SlowReadClient,
+                ),
+                hardcover.scrobble_to_hardcover(
+                    self.u1["id"],
+                    {"id": bid, "title": "The Left Hand of Darkness", "authors": "Ursula K. Le Guin", "isbn": ""},
+                    {"status": "read", "rating": 4.5},
+                    client_factory=SlowReadClient,
+                ),
+            )
+
+        res_conc = asyncio.run(run_concurrent_scrobbles())
+        self.assertEqual(res_conc, [True, True])
+        self.assertEqual(
+            sum(1 for q in conc_calls if "InsertUserBookRead" in q),
+            1,
+            "overlapping scrobbles must serialize and emit InsertUserBookRead only once",
+        )
+
+        # 2d. Work Group sibling editions share hardcover_synced_at so scrobbling edition B skips mirrored entry
+        wg_id = "wg-lhod-hc"
+        with db.conn() as con:
+            con.execute("UPDATE books SET work_group_id=? WHERE id=?", (wg_id, bid))
+            cur_sib = con.execute(
+                """INSERT INTO books(sha256, ext, size, title, norm_title, authors, work_group_id, added_by)
+                   VALUES(?, 'epub', 100, 'The Left Hand of Darkness', 'the left hand of darkness',
+                          'Ursula K. Le Guin', ?, ?)""",
+                ("a1" * 32, wg_id, self.u1["id"]),
+            )
+            sib_bid = cur_sib.lastrowid
+            con.execute("INSERT INTO user_books(user_id, book_id) VALUES(?, ?)", (self.u1["id"], sib_bid))
+        from app import reading_activity
+        reading_activity.create_read_log(
+            self.u1["id"], bid, started_at="2025-06-01", finished_at="2025-06-09", notes="sibling reread"
+        )
+        wg_calls = []
+
+        class WgReadClient:
+            def __init__(self, *a, **kw):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *a):
+                return False
+
+            async def post(self, url, headers=None, json=None):
+                wg_calls.append(json["query"])
+                q = json["query"]
+                if "SearchBooks" in q:
+                    return FakeResp({
+                        "data": {
+                            "search": {
+                                "results": {
+                                    "hits": [
+                                        {"document": {"id": 222, "title": "The Left Hand of Darkness", "author_names": ["Ursula K. Le Guin"]}},
+                                    ]
+                                }
+                            }
+                        }
+                    })
+                if "InsertUserBookRead" in q:
+                    return FakeResp({"data": {"insert_user_book_read": {"id": 101}}})
+                return FakeResp({"data": {"insert_user_book": {"id": 55}}})
+
+        ok_a = asyncio.run(
+            hardcover.scrobble_to_hardcover(
+                self.u1["id"],
+                {"id": bid, "title": "The Left Hand of Darkness", "authors": "Ursula K. Le Guin", "isbn": ""},
+                {"status": "read"},
+                client_factory=WgReadClient,
+            )
+        )
+        ok_b = asyncio.run(
+            hardcover.scrobble_to_hardcover(
+                self.u1["id"],
+                {"id": sib_bid, "title": "The Left Hand of Darkness", "authors": "Ursula K. Le Guin", "isbn": ""},
+                {"status": "read"},
+                client_factory=WgReadClient,
+            )
+        )
+        self.assertTrue(ok_a and ok_b)
+        self.assertEqual(
+            sum(1 for q in wg_calls if "InsertUserBookRead" in q),
+            1,
+            "sibling edition scrobble must not re-insert mirrored Work Group Read Entry",
+        )
+
         # 3. User & admin test connection endpoints
         class MeClient:
             def __init__(self, *a, **kw):

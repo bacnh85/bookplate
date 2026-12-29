@@ -470,6 +470,22 @@ class Phase3Tests(unittest.TestCase):
             )
         self.assertEqual(out_re, {"ok": True, "affected": 2})
 
+        # remetadata isolates per-book errors and continues the batch
+        async def _flaky_remeta(_user, bid):
+            if bid == bids[0]:
+                raise RuntimeError("boom on first book")
+            return {"changed": ["description"]}
+
+        with mock.patch("app.ingestion.remetadata_book", side_effect=_flaky_remeta):
+            out_re_err = main.bulk_books(
+                main.BulkBooksReq(book_ids=bids[:2], action="remetadata"),
+                user=self.u1,
+            )
+        self.assertTrue(out_re_err["ok"])
+        self.assertEqual(out_re_err["affected"], 1)
+        self.assertEqual(len(out_re_err["failed"]), 1)
+        self.assertEqual(out_re_err["failed"][0]["book_id"], bids[0])
+
 
 if __name__ == "__main__":
     unittest.main()

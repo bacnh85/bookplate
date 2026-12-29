@@ -222,7 +222,7 @@ class NotebookFeatureTests(unittest.TestCase):
         self.assertEqual(obs.status_code, 200)
         self.assertIn("> [!quote]", obs.text)
         js = self.client.get("/api/notebook/export?format=json&q=compound", headers=self.h1)
-        self.assertEqual(len(js.json()), 1)
+        self.assertEqual(len(js.json()["highlights"]), 1)
 
     def test_vocab_crud_merge_and_exports(self):
         # Save from Define
@@ -617,9 +617,9 @@ The impediment to action advances action.
         # Shared export attributes non-own highlights properly
         md = self.client.get("/api/notebook/export?format=markdown&source=shared", headers=self.h2).text
         self.assertIn("shared by alice", md)
-        js = self.client.get("/api/notebook/export?format=json&source=shared", headers=self.h2).json()
+        js = self.client.get("/api/notebook/export?format=json&source=shared", headers=self.h2).json()["highlights"]
         self.assertEqual(js[0]["username"], "alice")
-        self.assertFalse(js[0]["favorited"])
+        self.assertIs(js[0]["favorited"], False)
 
     def test_book_replace_and_delete_preserve_highlights_and_vocab_attribution(self):
         self.client.post(
@@ -688,9 +688,9 @@ The impediment to action advances action.
                 "INSERT INTO annotations(user_id, book_id, cfi, text, favorited, kind) VALUES(?,?,?,?,?,?)",
                 [(self.u1, self.b1, f"c{i}", f"Bulk quote {i}", 1 if i < 2 else 0, "highlight") for i in range(520)],
             )
-        fav_only = self.client.get("/api/notebook/export?format=json&favorited=1", headers=self.h1).json()
+        fav_only = self.client.get("/api/notebook/export?format=json&favorited=1", headers=self.h1).json()["highlights"]
         self.assertEqual(len(fav_only), 2)
-        all_items = self.client.get("/api/notebook/export?format=json", headers=self.h1).json()
+        all_items = self.client.get("/api/notebook/export?format=json", headers=self.h1).json()["highlights"]
         self.assertEqual(len(all_items), 520)
 
     def test_sm2_overflow_cap_and_bookmark_reject(self):
@@ -942,7 +942,7 @@ Wrong author should not link.
         self.assertEqual({t["tag"] for t in shared_tags}, {"theme", "craft"})
 
         # Export respects member and tag on source=shared
-        exp = self.client.get("/api/notebook/export?format=json&source=shared&member=alice&tag=theme", headers=self.h2).json()
+        exp = self.client.get("/api/notebook/export?format=json&source=shared&member=alice&tag=theme", headers=self.h2).json()["highlights"]
         self.assertEqual([x["text"] for x in exp], ["Alice yellow club"])
 
 

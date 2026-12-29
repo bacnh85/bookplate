@@ -846,6 +846,27 @@ async def remetadata_book(
     return {"before": before, "after": after, "changed": changed}
 
 
+async def bulk_remetadata(user: dict, book_ids: list[int]) -> dict:
+    """Re-run metadata enrichment across 1..200 books, isolating per-book failures."""
+    if not book_ids or len(book_ids) > 200:
+        raise errors.ValidationError("book_ids must contain 1..200 items")
+    ids = list(dict.fromkeys(int(b) for b in book_ids))
+    affected = 0
+    failed: list[dict] = []
+    for bid in ids:
+        try:
+            await remetadata_book(user, bid)
+            affected += 1
+        except (errors.NotFoundError, errors.ForbiddenError):
+            continue
+        except Exception as e:  # noqa: BLE001 — isolate per-book failures in batch
+            failed.append({"book_id": bid, "error": str(e)[:300]})
+    out: dict = {"ok": True, "affected": affected}
+    if failed:
+        out["failed"] = failed
+    return out
+
+
 async def refetch_book_cover(
     user: dict,
     book_id: int,

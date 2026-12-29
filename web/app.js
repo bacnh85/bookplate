@@ -3878,7 +3878,7 @@ function renderSourceCards() {
             `<p class="result-sub">No account or daily quota required. Automatic mirror failover enabled.</p>`)
         : sourceCard(it.label || "LibGen", it.status || "Disabled",
             `<p class="result-sub">${admin
-              ? "Enable LibGen under Settings → App settings → LibGen."
+              ? "Enable LibGen under Settings → App settings → Sources & AI."
               : "Ask the admin to enable LibGen."}</p>`);
     }
     return sourceCard(it.label || it.id, it.status || (it.enabled ? "Enabled" : "Disabled"));
@@ -5643,7 +5643,7 @@ $("#device-form").onsubmit = async (e) => {
   } catch (err) { adminFail(err); }
 };
 
-/* ----- Kobo Sync card (under Settings -> Kindle devices) ----- */
+/* ----- Kobo Sync card (under Settings -> Devices & Sync) ----- */
 let koboConfigState = null;
 let koboShelfChoices = { collections: [], smart_shelves: [] };
 

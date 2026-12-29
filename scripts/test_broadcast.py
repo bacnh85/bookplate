@@ -541,6 +541,22 @@ class BroadcastTests(unittest.TestCase):
         self.assertEqual([r["email"] for r in pk["recipients"]], ["b@kindle.com"])
         self.assertTrue(any(s["username"] == "alice_b" and s.get("reason") == "kindle_opt_out" for s in pk["skipped"]))
 
+        # When target=both and a user has no email + opted out of kindle, reason is kindle_opt_out
+        u3_row, u3_tok = _create_user("carol_noemail", "user", "active", "")
+        with db.conn() as con:
+            con.execute("INSERT INTO kindle_devices(user_id, label, email) VALUES(?,?,?)", (u3_row["id"], "K3", "c@kindle.com"))
+        self.client.put(
+            "/api/me/broadcast-preferences",
+            headers={"Authorization": f"Bearer {u3_tok}"},
+            json={"kindle_opt_out": True},
+        )
+        prev_both = self.client.get(
+            f"/api/admin/books/{pdf['id']}/broadcast/preview?target=both&user_ids={u3_row['id']}",
+            headers=self.admin_headers,
+        ).json()
+        self.assertEqual(prev_both["recipients"], [])
+        self.assertEqual(prev_both["skipped"][0]["reason"], "kindle_opt_out")
+
         # Preview scoped to user_ids=[u1] with target=email selects only u1
         prev_scoped = self.client.get(
             f"/api/admin/books/{pdf['id']}/broadcast/preview?target=email&user_ids={u1}",

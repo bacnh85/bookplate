@@ -9,7 +9,9 @@ import {
   clearOfflineApiCache,
   createOfflineOutbox,
   generateClientId,
+  isTransientError,
   offlineFileUrl,
+  tempAnnotationId,
 } from "/js/offline_book_cache.js";
 import { createNoopFormat, createReaderFormat, parseCbzPageIndex } from "/js/reader_format.js";
 import { createReaderProgress } from "/js/reader_progress.js";
@@ -47,17 +49,6 @@ function setSyncStatus(msg = "", { autoClearMs = 0 } = {}) {
       if (el.textContent === msg) { el.textContent = ""; el.hidden = true; }
     }, autoClearMs);
   }
-}
-function isOfflineOrTransient(err) {
-  const s = err?.status;
-  if (typeof s !== "number") return true;
-  return s === 408 || s === 429 || s >= 500;
-}
-function tempAnnoId(clientId) {
-  let h = 0;
-  const s = String(clientId || "");
-  for (let i = 0; i < s.length; i++) h = ((h << 5) - h + s.charCodeAt(i)) | 0;
-  return -(Math.abs(h) || 1);
 }
 async function drainOutboxAndRefresh() {
   const res = await outbox.drain({ transport }).catch(() => ({ synced: 0, remaining: 0, stopped: true }));
@@ -565,13 +556,13 @@ async function saveHighlightWithColor(color, kind = "highlight") {
     });
   } catch (err) {
     if (err?.status === 401) return;
-    if (!isOfflineOrTransient(err)) {
+    if (!isTransientError(err)) {
       setSyncStatus(`Could not save highlight: ${err?.message || "error"}`, { autoClearMs: 4000 });
       return;
     }
     await outbox.enqueue({ op: "annotation_create", bookId: Number(rawId), clientId, clientTs, payload });
     a = {
-      id: tempAnnoId(clientId),
+      id: tempAnnotationId(clientId),
       _clientId: clientId,
       _offlinePending: true,
       book_id: Number(rawId),
@@ -820,18 +811,20 @@ async function deleteAnnotationOfflineAware(a) {
   const isTemp = a._offlinePending && a._clientId && a.id < 0;
   if (isTemp) {
     await outbox.enqueue({ op: "annotation_delete", bookId: Number(rawId), annotationId: null, clientId: a._clientId, clientTs });
-    return;
+    return true;
   }
   try {
     await transport.request(`/api/annotations/${a.id}?client_ts=${encodeURIComponent(clientTs)}`, { method: "DELETE" });
+    return true;
   } catch (err) {
-    if (err?.status === 401) return;
-    if (!isOfflineOrTransient(err)) {
+    if (err?.status === 401) return false;
+    if (!isTransientError(err)) {
       setSyncStatus(`Could not delete: ${err?.message || "error"}`, { autoClearMs: 4000 });
-      return;
+      return false;
     }
     await outbox.enqueue({ op: "annotation_delete", bookId: Number(rawId), annotationId: a.id, clientId: a._clientId || null, clientTs });
     setSyncStatus("Saved offline — will sync");
+    return true;
   }
 }
 
@@ -839,7 +832,7 @@ $("#note-del").onclick = async () => {
   const a = noteTarget;
   if (!a) return;
   hideNotePop();
-  await deleteAnnotationOfflineAware(a);
+  if (!(await deleteAnnotationOfflineAware(a))) return;
   unindexAnnotation(a);
   readerFormat.removeAnnotation(a);
 };
@@ -872,7 +865,7 @@ $("#note-save").onclick = async () => {
       hideNotePop();
     } catch (err) {
       if (err?.status === 401) return;
-      if (isOfflineOrTransient(err)) {
+      if (isTransientError(err)) {
         await outbox.enqueue({ op: "annotation_update", bookId: Number(rawId), annotationId: a.id, clientId: a._clientId || null, clientTs, patch });
         a.note = note; a.color = noteColor; a.kind = noteKind; a.shared = shared ? 1 : 0; a.tags = tags; a._offlinePending = true;
         readerFormat.redrawAnnotation(a);
@@ -902,10 +895,10 @@ $("#note-save").onclick = async () => {
     hideSelPop(); getActiveSelection()?.removeAllRanges?.();
   } catch (err) {
     if (err?.status === 401) return;
-    if (isOfflineOrTransient(err)) {
+    if (isTransientError(err)) {
       await outbox.enqueue({ op: "annotation_create", bookId: Number(rawId), clientId, clientTs, payload });
       const a = {
-        id: tempAnnoId(clientId),
+        id: tempAnnotationId(clientId),
         _clientId: clientId,
         _offlinePending: true,
         book_id: Number(rawId),
@@ -940,7 +933,7 @@ async function toggleBookmark() {
   if (!cfi) return;
   const existing = [...annos.values()].find(a => a.is_own !== false && a.kind === "bookmark" && a.cfi === cfi);
   if (existing) {
-    await deleteAnnotationOfflineAware(existing);
+    if (!(await deleteAnnotationOfflineAware(existing))) return;
     unindexAnnotation(existing);
     $("#btn-bookmark").classList.remove("active");
   } else {
@@ -954,13 +947,13 @@ async function toggleBookmark() {
       });
     } catch (err) {
       if (err?.status === 401) return;
-      if (!isOfflineOrTransient(err)) {
+      if (!isTransientError(err)) {
         setSyncStatus(`Could not save bookmark: ${err?.message || "error"}`, { autoClearMs: 4000 });
         return;
       }
       await outbox.enqueue({ op: "annotation_create", bookId: Number(rawId), clientId, clientTs, payload });
       a = {
-        id: tempAnnoId(clientId),
+        id: tempAnnotationId(clientId),
         _clientId: clientId,
         _offlinePending: true,
         book_id: Number(rawId),
@@ -1040,7 +1033,7 @@ function renderAnnoList() {
       del.type = "button"; del.className = "anno-del"; del.textContent = "×"; del.setAttribute("aria-label", "Delete");
       del.onclick = async (e) => {
         e.stopPropagation();
-        await deleteAnnotationOfflineAware(a);
+        if (!(await deleteAnnotationOfflineAware(a))) return;
         unindexAnnotation(a);
         readerFormat.removeAnnotation(a);
         renderAnnoList(); syncBookmarkBtn();
@@ -1270,8 +1263,12 @@ if (typeof speechSynthesis !== "undefined") {
   speechSynthesis.onvoiceschanged = () => { ttsVoice = null; populateVoices(); };
 }
 
+let ttsRateRefreshTimer = null;
+
 function ttsStop() {
   ttsGen++; ttsLastDoc = null; ttsPaused = false; ttsLastSsml = "";
+  clearTimeout(ttsRateRefreshTimer);
+  ttsRateRefreshTimer = null;
   ttsAbort?.abort(); ttsAbort = null;
   clearNeuralQueue();
   pdfTts = null;
@@ -1933,7 +1930,13 @@ $("#tts-rate-val").textContent = `${savedRate}×`;
 $("#tts-rate").oninput = (e) => {
   lsSet("reader-tts-rate", e.target.value);
   $("#tts-rate-val").textContent = `${e.target.value}×`;
-  if (ttsOn && neuralTtsActive()) refreshNeuralQueueAudio();
+  if (ttsOn && neuralTtsActive()) {
+    clearTimeout(ttsRateRefreshTimer);
+    ttsRateRefreshTimer = setTimeout(() => {
+      ttsRateRefreshTimer = null;
+      if (ttsOn && neuralTtsActive()) refreshNeuralQueueAudio();
+    }, 200);
+  }
 };
 $("#tts-voice").onchange = (e) => {
   lsSet("reader-tts-voice", e.target.value);

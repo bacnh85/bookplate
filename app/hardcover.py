@@ -7,6 +7,7 @@ raises; persists last_error/last_error_at in user_integrations).
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 import json
 import re
 import sqlite3
@@ -28,6 +29,27 @@ HARDCOVER_STATUS_IDS = {
 
 # Keep strong references to fire-and-forget scrobble tasks spawned from MCP.
 _BACKGROUND_TASKS: set[asyncio.Task[Any]] = set()
+_SCROBBLE_LOCKS: dict[tuple[int, str], asyncio.Lock] = {}
+_SCROBBLE_LOCK_REFS: dict[tuple[int, str], int] = {}
+
+
+@asynccontextmanager
+async def _scrobble_lock(key: tuple[int, str]):
+    lock = _SCROBBLE_LOCKS.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _SCROBBLE_LOCKS[key] = lock
+    _SCROBBLE_LOCK_REFS[key] = _SCROBBLE_LOCK_REFS.get(key, 0) + 1
+    try:
+        async with lock:
+            yield
+    finally:
+        rem = _SCROBBLE_LOCK_REFS.get(key, 1) - 1
+        if rem <= 0:
+            _SCROBBLE_LOCK_REFS.pop(key, None)
+            _SCROBBLE_LOCKS.pop(key, None)
+        else:
+            _SCROBBLE_LOCK_REFS[key] = rem
 
 
 def clean_token(raw: str | None) -> str:
@@ -335,139 +357,178 @@ async def scrobble_to_hardcover(
     """Best-effort scrobble of status/rating/dates/review/read logs to Hardcover. Never raises."""
     token = ""
     try:
-        with db.conn() as con:
-            integ = con.execute(
-                "SELECT token, enabled FROM user_integrations WHERE user_id=? AND provider='hardcover'",
-                (user_id,),
-            ).fetchone()
-            read_rows = []
-            if book.get("id"):
-                read_rows = [
-                    dict(r)
-                    for r in con.execute(
-                        "SELECT started_at, finished_at, notes FROM reading_log "
-                        "WHERE user_id=? AND book_id=? ORDER BY COALESCE(finished_at, started_at, '') ASC, id ASC",
-                        (user_id, book["id"]),
-                    ).fetchall()
-                ]
-        if not integ or not integ["enabled"] or not (integ["token"] or "").strip():
-            return False
-        token = integ["token"].strip()
-        status_id = HARDCOVER_STATUS_IDS.get(meta.get("status") or "")
-        rating = meta.get("rating")
-        review = (meta.get("review") or "").strip()
-        if status_id is None and rating is None and not review and not read_rows:
-            return False
+        wg = ""
+        bid = book.get("id")
+        if bid:
+            with db.conn() as con:
+                brow = con.execute("SELECT work_group_id FROM books WHERE id=?", (bid,)).fetchone()
+                wg = (brow["work_group_id"] or "").strip() if brow else ""
+            lock_key = (user_id, f"wg:{wg}" if wg else f"book:{bid}")
+        else:
+            lock_key = (user_id, "nobook")
 
-        isbn = shelf_matcher.clean_isbn(book.get("isbn"))
-        query_str = isbn or f"{book.get('title') or ''} {book.get('authors') or ''}".strip()
-        if not query_str:
-            record_sync_error(user_id, "missing ISBN, title, and author for Hardcover lookup", token=token)
-            return False
+        async with _scrobble_lock(lock_key):
+            with db.conn() as con:
+                integ = con.execute(
+                    "SELECT token, enabled FROM user_integrations WHERE user_id=? AND provider='hardcover'",
+                    (user_id,),
+                ).fetchone()
+                read_rows = []
+                if bid:
+                    read_rows = [
+                        dict(r)
+                        for r in con.execute(
+                            "SELECT id, started_at, finished_at, notes FROM reading_log "
+                            "WHERE user_id=? AND book_id=? AND hardcover_synced_at IS NULL "
+                            "ORDER BY COALESCE(finished_at, started_at, '') ASC, id ASC",
+                            (user_id, bid),
+                        ).fetchall()
+                    ]
+            if not integ or not integ["enabled"] or not (integ["token"] or "").strip():
+                return False
+            token = integ["token"].strip()
+            status_id = HARDCOVER_STATUS_IDS.get(meta.get("status") or "")
+            rating = meta.get("rating")
+            review = (meta.get("review") or "").strip()
+            if status_id is None and rating is None and not review and not read_rows:
+                return False
 
-        factory = client_factory or httpx.AsyncClient
-        headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
-        search_gql = (
-            "query SearchBooks($q: String!) { "
-            'search(query: $q, query_type: "Book", per_page: 5) { results } }'
-        )
-        async with factory(timeout=6.0) as cx:
-            sr = await cx.post(
-                HARDCOVER_GRAPHQL_URL,
-                headers=headers,
-                json={"query": search_gql, "variables": {"q": query_str}},
+            isbn = shelf_matcher.clean_isbn(book.get("isbn"))
+            query_str = isbn or f"{book.get('title') or ''} {book.get('authors') or ''}".strip()
+            if not query_str:
+                record_sync_error(user_id, "missing ISBN, title, and author for Hardcover lookup", token=token)
+                return False
+
+            factory = client_factory or httpx.AsyncClient
+            headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+            search_gql = (
+                "query SearchBooks($q: String!) { "
+                'search(query: $q, query_type: "Book", per_page: 5) { results } }'
             )
-            if sr.status_code != 200:
-                record_sync_error(user_id, f"Hardcover search returned HTTP {sr.status_code}", token=token)
-                return False
-            spayload = sr.json() or {}
-            if spayload.get("errors"):
-                err_msg = "; ".join(
-                    str(e.get("message") or e) for e in spayload["errors"] if isinstance(e, dict)
+            async with factory(timeout=6.0) as cx:
+                sr = await cx.post(
+                    HARDCOVER_GRAPHQL_URL,
+                    headers=headers,
+                    json={"query": search_gql, "variables": {"q": query_str}},
                 )
-                record_sync_error(user_id, f"Hardcover search error: {err_msg}", token=token)
-                return False
-            docs = _parse_search_docs(spayload)
-            hc_book_id = match_book_doc(docs, book)
-            if hc_book_id is None:
-                record_sync_error(
-                    user_id,
-                    f"no verified ISBN or title+author match on Hardcover for '{book.get('title') or query_str}'",
-                    token=token,
-                )
-                return False
-
-            obj: dict[str, Any] = {"book_id": hc_book_id}
-            if status_id is not None:
-                obj["status_id"] = status_id
-            if rating is not None:
-                obj["rating"] = float(rating)
-            if meta.get("started_at"):
-                obj["date_started"] = meta["started_at"]
-            if meta.get("finished_at"):
-                obj["date_finished"] = meta["finished_at"]
-            if review:
-                obj["review_raw"] = review
-
-            mut_gql = (
-                "mutation UpsertUserBook($object: UserBookCreateInput!) { "
-                "insert_user_book(object: $object) { id } }"
-            )
-            mr = await cx.post(
-                HARDCOVER_GRAPHQL_URL,
-                headers=headers,
-                json={"query": mut_gql, "variables": {"object": obj}},
-            )
-            if mr.status_code != 200:
-                record_sync_error(user_id, f"Hardcover update returned HTTP {mr.status_code}", token=token)
-                return False
-            mpayload = mr.json() or {}
-            if mpayload.get("errors"):
-                err_msg = "; ".join(
-                    str(e.get("message") or e) for e in mpayload["errors"] if isinstance(e, dict)
-                )
-                record_sync_error(user_id, f"Hardcover update error: {err_msg}", token=token)
-                return False
-
-            user_book_id = _extract_user_book_id(mpayload)
-            if user_book_id and read_rows:
-                read_mut_gql = (
-                    "mutation InsertUserBookRead($user_book_id: Int!, $user_book_read: DatesReadInput!) { "
-                    "insert_user_book_read(user_book_id: $user_book_id, user_book_read: $user_book_read) { id } }"
-                )
-                for entry in read_rows:
-                    read_obj: dict[str, Any] = {}
-                    if entry.get("started_at"):
-                        read_obj["started_at"] = entry["started_at"]
-                    if entry.get("finished_at"):
-                        read_obj["finished_at"] = entry["finished_at"]
-                    if not read_obj:
-                        continue
-                    rr = await cx.post(
-                        HARDCOVER_GRAPHQL_URL,
-                        headers=headers,
-                        json={
-                            "query": read_mut_gql,
-                            "variables": {
-                                "user_book_id": user_book_id,
-                                "user_book_read": read_obj,
-                            },
-                        },
+                if sr.status_code != 200:
+                    record_sync_error(user_id, f"Hardcover search returned HTTP {sr.status_code}", token=token)
+                    return False
+                spayload = sr.json() or {}
+                if spayload.get("errors"):
+                    err_msg = "; ".join(
+                        str(e.get("message") or e) for e in spayload["errors"] if isinstance(e, dict)
                     )
-                    if rr.status_code != 200:
-                        record_sync_error(
-                            user_id,
-                            f"Hardcover read-log sync returned HTTP {rr.status_code}",
-                            token=token,
+                    record_sync_error(user_id, f"Hardcover search error: {err_msg}", token=token)
+                    return False
+                docs = _parse_search_docs(spayload)
+                hc_book_id = match_book_doc(docs, book)
+                if hc_book_id is None:
+                    record_sync_error(
+                        user_id,
+                        f"no verified ISBN or title+author match on Hardcover for '{book.get('title') or query_str}'",
+                        token=token,
+                    )
+                    return False
+
+                obj: dict[str, Any] = {"book_id": hc_book_id}
+                if status_id is not None:
+                    obj["status_id"] = status_id
+                if rating is not None:
+                    obj["rating"] = float(rating)
+                if meta.get("started_at"):
+                    obj["date_started"] = meta["started_at"]
+                if meta.get("finished_at"):
+                    obj["date_finished"] = meta["finished_at"]
+                if review:
+                    obj["review_raw"] = review
+
+                mut_gql = (
+                    "mutation UpsertUserBook($object: UserBookCreateInput!) { "
+                    "insert_user_book(object: $object) { id } }"
+                )
+                mr = await cx.post(
+                    HARDCOVER_GRAPHQL_URL,
+                    headers=headers,
+                    json={"query": mut_gql, "variables": {"object": obj}},
+                )
+                if mr.status_code != 200:
+                    record_sync_error(user_id, f"Hardcover update returned HTTP {mr.status_code}", token=token)
+                    return False
+                mpayload = mr.json() or {}
+                if mpayload.get("errors"):
+                    err_msg = "; ".join(
+                        str(e.get("message") or e) for e in mpayload["errors"] if isinstance(e, dict)
+                    )
+                    record_sync_error(user_id, f"Hardcover update error: {err_msg}", token=token)
+                    return False
+
+                user_book_id = _extract_user_book_id(mpayload)
+                if user_book_id and read_rows:
+                    read_mut_gql = (
+                        "mutation InsertUserBookRead($user_book_id: Int!, $user_book_read: DatesReadInput!) { "
+                        "insert_user_book_read(user_book_id: $user_book_id, user_book_read: $user_book_read) { id } }"
+                    )
+                    for entry in read_rows:
+                        read_obj: dict[str, Any] = {}
+                        if entry.get("started_at"):
+                            read_obj["started_at"] = entry["started_at"]
+                        if entry.get("finished_at"):
+                            read_obj["finished_at"] = entry["finished_at"]
+                        if not read_obj:
+                            continue
+                        rr = await cx.post(
+                            HARDCOVER_GRAPHQL_URL,
+                            headers=headers,
+                            json={
+                                "query": read_mut_gql,
+                                "variables": {
+                                    "user_book_id": user_book_id,
+                                    "user_book_read": read_obj,
+                                },
+                            },
                         )
-                        return False
-                    rpayload = rr.json() or {}
-                    if rpayload.get("errors"):
-                        err_msg = "; ".join(
-                            str(e.get("message") or e) for e in rpayload["errors"] if isinstance(e, dict)
-                        )
-                        record_sync_error(user_id, f"Hardcover read-log error: {err_msg}", token=token)
-                        return False
+                        if rr.status_code != 200:
+                            record_sync_error(
+                                user_id,
+                                f"Hardcover read-log sync returned HTTP {rr.status_code}",
+                                token=token,
+                            )
+                            return False
+                        rpayload = rr.json() or {}
+                        if rpayload.get("errors"):
+                            err_msg = "; ".join(
+                                str(e.get("message") or e) for e in rpayload["errors"] if isinstance(e, dict)
+                            )
+                            record_sync_error(user_id, f"Hardcover read-log error: {err_msg}", token=token)
+                            return False
+                        if entry.get("id") is not None:
+                            with db.conn() as con:
+                                if wg:
+                                    con.execute(
+                                        """UPDATE reading_log
+                                           SET hardcover_synced_at=datetime('now')
+                                           WHERE id=?
+                                              OR (user_id=?
+                                                  AND hardcover_synced_at IS NULL
+                                                  AND COALESCE(started_at, '')=?
+                                                  AND COALESCE(finished_at, '')=?
+                                                  AND COALESCE(notes, '')=?
+                                                  AND book_id IN (SELECT id FROM books WHERE work_group_id=?))""",
+                                        (
+                                            entry["id"],
+                                            user_id,
+                                            entry.get("started_at") or "",
+                                            entry.get("finished_at") or "",
+                                            entry.get("notes") or "",
+                                            wg,
+                                        ),
+                                    )
+                                else:
+                                    con.execute(
+                                        "UPDATE reading_log SET hardcover_synced_at=datetime('now') WHERE id=?",
+                                        (entry["id"],),
+                                    )
 
         record_sync_success(user_id)
         return True

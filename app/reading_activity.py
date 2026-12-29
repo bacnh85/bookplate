@@ -1155,7 +1155,7 @@ def create_read_log(
             new_reread = cur_reread + 1
         else:
             new_reread = cur_reread
-        if meta_row is not None or existing_count >= 1:
+        if meta_row is not None or existing_count >= 1 or val_started is not None or val_finished is not None:
             _, old_meta = _read_meta_row(active_con, user_id, book_id)
             new_status = old_meta["status"]
             new_started = old_meta["started_at"]
@@ -1265,7 +1265,7 @@ def update_read_log(
                 )
 
         meta_row, old_meta = _read_meta_row(active_con, user_id, book_id)
-        if meta_row is not None:
+        if meta_row is not None or new_started is not None or new_finished is not None:
             m_status = old_meta["status"]
             m_started = old_meta["started_at"]
             m_finished = old_meta["finished_at"]
@@ -1404,7 +1404,6 @@ def _finished_this_year(
     all_groups = prog_groups | set(meta_fin_by_group.keys()) | set(per_group_book_counts.keys())
     total = 0
     for gkey in all_groups:
-        has_prog = gkey in prog_groups
         meta_fin = meta_fin_by_group.get(gkey)
         by_book = per_group_book_counts.get(gkey)
         if not by_book:
@@ -1416,13 +1415,9 @@ def _finished_this_year(
                 if cnt > max_per_sig.get(sig, 0):
                     max_per_sig[sig] = cnt
         log_count = sum(max_per_sig.values())
-        if (has_prog or meta_fin) and log_count == 1:
-            only_sig = next(iter(max_per_sig))
-            entry_fin = only_sig[1]
-            if meta_fin and meta_fin != entry_fin:
-                total += 2
-            else:
-                total += 1
+        entry_fins = {sig[1] for sig in max_per_sig if sig[1]}
+        if meta_fin and meta_fin not in entry_fins:
+            total += 1 + log_count
         else:
             total += log_count
     return total

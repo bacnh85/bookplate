@@ -666,4 +666,187 @@ function makeMemoryStorage(initial = {}) {
   progress.dispose();
 }
 
+// 15. Live PUT success must not subtract live minutes from an older queued outbox entry
+//     and must not clear sync status while other outbox ops remain pending.
+{
+  const storage = makeMemoryStorage();
+  const baseMs = Date.parse("2026-04-02T12:00:00.000Z");
+  const clock = makeFakeClock(baseMs);
+  const statuses = [];
+  const clearedArgs = [];
+  const pendingOps = [
+    { key: "progress:55", op: "progress", bookId: 55, cfi: "c-old", pct: 10, clientTs: "2026-04-02T11:55:00.000Z", sessionMinutes: 5 },
+    { key: "anno-create:c1", op: "annotation_create", bookId: 55, clientId: "c1" },
+  ];
+  const outbox = {
+    async enqueue(op) { pendingOps.push(op); },
+    async list() { return pendingOps; },
+    async clearProgress(_bookId, opts) { clearedArgs.push(opts); },
+    async drain() { return { synced: 0, remaining: pendingOps.length, stopped: true }; },
+  };
+  const transport = {
+    async request() {
+      return { updated_at: "2026-04-02 12:03:00" };
+    },
+  };
+  const progress = createReaderProgress({
+    bookId: 55,
+    transport,
+    storage,
+    clock,
+    outbox,
+    onStatus: (s) => statuses.push(s),
+    debounceMs: 500,
+  });
+  progress.recordLocation({ cfi: "c-new", pct: 25 });
+  await clock.advance(3 * 60_000);
+  progress.recordLocation({ cfi: "c-new-2", pct: 30 });
+  await clock.advance(500);
+
+  assert.ok(clearedArgs.length >= 1, "clearProgress should be invoked on live PUT success");
+  assert.equal(clearedArgs.at(-1).sentSessionMinutes, 0, "live PUT must not subtract its live minutes from queued outbox entry");
+  assert.equal(statuses.includes(""), false, "must not clear status while outbox ops remain pending");
+  progress.dispose();
+}
+
+// 16. Repeated outbox drain failure reschedules retry with bounded backoff
+{
+  const storage = makeMemoryStorage();
+  const baseMs = Date.parse("2026-04-02T13:00:00.000Z");
+  const clock = makeFakeClock(baseMs);
+  let drainCalls = 0;
+  const outbox = {
+    async enqueue() {},
+    async list() { return [{ key: "progress:66", op: "progress", bookId: 66 }]; },
+    async clearProgress() {},
+    async drain() {
+      drainCalls += 1;
+      return { synced: 0, remaining: 1, stopped: true };
+    },
+  };
+  const transport = {
+    async request() {
+      throw new TypeError("offline");
+    },
+  };
+  const progress = createReaderProgress({
+    bookId: 66,
+    transport,
+    storage,
+    clock,
+    outbox,
+    debounceMs: 100,
+    retryMs: 1000,
+  });
+  progress.recordLocation({ cfi: "c-off", pct: 15 });
+  await clock.advance(100);
+  assert.equal(drainCalls, 0);
+  await clock.advance(1000);
+  assert.equal(drainCalls, 1, "first drain attempt fires after retryMs");
+  await clock.advance(1000);
+  assert.equal(drainCalls, 1, "second attempt backs off past retryMs");
+  await clock.advance(1000);
+  assert.equal(drainCalls, 2, "second drain attempt fires after 2x backoff");
+  progress.dispose();
+}
+
+// 17. Drain retry uses a separate timer from debounced PUTs so neither clobbers the other
+{
+  const storage = makeMemoryStorage();
+  const baseMs = Date.parse("2026-04-02T14:00:00.000Z");
+  const clock = makeFakeClock(baseMs);
+  const putPayloads = [];
+  let releaseDrain = null;
+  let drainCalls = 0;
+  let failFirst = true;
+  const outbox = {
+    async enqueue() {},
+    async list() { return [{ key: "progress:77", op: "progress", bookId: 77 }]; },
+    async clearProgress() {},
+    drain() {
+      drainCalls += 1;
+      return new Promise((resolve) => {
+        releaseDrain = () => resolve({ synced: 0, remaining: 1, stopped: true });
+      });
+    },
+  };
+  const transport = {
+    async request(_path, opts) {
+      if (failFirst) {
+        failFirst = false;
+        throw new TypeError("offline");
+      }
+      putPayloads.push(opts.json);
+      return { updated_at: "2026-04-02 14:00:10" };
+    },
+  };
+  const progress = createReaderProgress({
+    bookId: 77,
+    transport,
+    storage,
+    clock,
+    outbox,
+    debounceMs: 500,
+    retryMs: 1000,
+  });
+
+  // Trigger offline enqueue + schedule first drain retry
+  progress.recordLocation({ cfi: "c-off", pct: 10 });
+  await clock.advance(500);
+  await clock.advance(1000);
+  assert.equal(drainCalls, 1);
+
+  // While drain() is in flight, record a new location (debounced flush on putTimer)
+  progress.recordLocation({ cfi: "c-live", pct: 20 });
+  // Resolving drain with remaining > 0 must NOT cancel putTimer
+  releaseDrain();
+  await clock.advance(500);
+  assert.equal(putPayloads.length, 1, "debounced live PUT must not be clobbered by drain retry");
+  assert.equal(putPayloads[0].cfi, "c-live");
+  progress.dispose();
+}
+
+// 18. Successful live PUT while outbox items remain still arms drain retry
+{
+  const storage = makeMemoryStorage();
+  const baseMs = Date.parse("2026-04-02T15:00:00.000Z");
+  const clock = makeFakeClock(baseMs);
+  let remainingOps = [{ key: "anno-create:c1", op: "annotation_create", bookId: 88, clientId: "c1" }];
+  let drainCalls = 0;
+  const statuses = [];
+  const outbox = {
+    async enqueue() {},
+    async list() { return remainingOps; },
+    async clearProgress() {},
+    async drain() {
+      drainCalls += 1;
+      remainingOps = [];
+      return { synced: 1, remaining: 0, stopped: false };
+    },
+  };
+  const transport = {
+    async request() {
+      return { updated_at: "2026-04-02 15:00:05" };
+    },
+  };
+  const progress = createReaderProgress({
+    bookId: 88,
+    transport,
+    storage,
+    clock,
+    outbox,
+    onStatus: (s) => statuses.push(s),
+    debounceMs: 200,
+    retryMs: 500,
+  });
+
+  progress.recordLocation({ cfi: "c-live", pct: 40 });
+  await clock.advance(200);
+  assert.equal(drainCalls, 0);
+  await clock.advance(500);
+  assert.equal(drainCalls, 1, "live PUT with remaining outbox ops must arm drainTimer");
+  assert.equal(statuses.at(-1), "");
+  progress.dispose();
+}
+
 console.log("test_reader_progress OK");

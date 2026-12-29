@@ -103,8 +103,12 @@ def list_audit_log(
     q_clean = (q or "").strip()
     action_clean = (action or "").strip()
     if q_clean:
-        like = f"%{q_clean}%"
-        clauses.append("(actor_name LIKE ? OR action LIKE ? OR target LIKE ? OR detail LIKE ?)")
+        escaped = services.escape_like(q_clean)
+        like = f"%{escaped}%"
+        clauses.append(
+            "(actor_name LIKE ? ESCAPE '\\' OR action LIKE ? ESCAPE '\\' "
+            "OR target LIKE ? ESCAPE '\\' OR detail LIKE ? ESCAPE '\\')"
+        )
         params.extend([like, like, like, like])
     if action_clean:
         clauses.append("action = ?")
@@ -137,7 +141,7 @@ def system_diagnostics(admin=AdminDep):
         books_count = con.execute("SELECT COUNT(*) c FROM books").fetchone()["c"]
         users_count = con.execute("SELECT COUNT(*) c FROM users WHERE status='active'").fetchone()["c"]
         download_queued = con.execute(
-            "SELECT COUNT(*) c FROM download_jobs WHERE status IN ('queued','downloading','retry')"
+            "SELECT COUNT(*) c FROM download_jobs WHERE status IN ('queued','waiting_quota','downloading','processing')"
         ).fetchone()["c"]
         broadcast_queued = con.execute(
             "SELECT COUNT(*) c FROM email_broadcasts WHERE status IN ('queued','sending')"
@@ -198,6 +202,7 @@ def download_backup(admin=AdminDep):
 
 
 _GC_GRACE_SEC = 300
+_FAILED_RETENTION_SEC = 7 * 86400
 
 
 @router.post("/admin/gc")
@@ -237,14 +242,10 @@ def garbage_collect_files(dry_run: bool = False, admin=AdminDep):
                 reclaimed += st.st_size
                 breakdown[cat] += 1
 
-    # Stale tmp/ and quarantined ingest/_failed/ files older than grace window
-    for cat, root in (
-        ("tmp", db.DATA_DIR / "tmp"),
-        ("failed", ingest_watch.ingest_dir_path() / "_failed"),
-    ):
-        if not root.is_dir():
-            continue
-        for p in root.rglob("*"):
+    # Stale tmp/ files older than grace window
+    tmp_root = db.DATA_DIR / "tmp"
+    if tmp_root.is_dir():
+        for p in tmp_root.rglob("*"):
             if p.is_symlink() or not p.is_file():
                 continue
             try:
@@ -255,7 +256,32 @@ def garbage_collect_files(dry_run: bool = False, admin=AdminDep):
                 continue
             orphans.append(p)
             reclaimed += st.st_size
-            breakdown[cat] += 1
+            breakdown["tmp"] += 1
+
+    # Quarantined ingest/_failed/ files: keep for _FAILED_RETENTION_SEC (7 days)
+    # and pair each book file with its .err.json sidecar so GC never leaves orphans.
+    failed_root = ingest_watch.ingest_dir_path() / "_failed"
+    if failed_root.is_dir():
+        groups: dict[str, list[tuple[Path, os.stat_result]]] = {}
+        for p in failed_root.rglob("*"):
+            if p.is_symlink() or not p.is_file():
+                continue
+            try:
+                st = p.stat()
+            except OSError:
+                continue
+            rel = str(p.relative_to(failed_root))
+            err_sfx = ingest_watch.ERR_SUFFIX
+            base = rel[: -len(err_sfx)] if rel.endswith(err_sfx) else rel
+            groups.setdefault(base, []).append((p, st))
+        for entries in groups.values():
+            newest_mtime = max(st.st_mtime for _, st in entries)
+            if (now_ts - newest_mtime) < _FAILED_RETENTION_SEC:
+                continue
+            for p, st in entries:
+                orphans.append(p)
+                reclaimed += st.st_size
+                breakdown["failed"] += 1
 
     if not dry_run:
         for p in orphans:

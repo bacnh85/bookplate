@@ -257,10 +257,6 @@ _NUM_OPS = {
 _STATUS_VALUES = {"want", "reading", "read", "dnf", "unset"}
 
 
-def _like_esc(s: str) -> str:
-    return s.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-
-
 def _parse_int(val: Any, field: str, *, min_v: int | None = None, max_v: int | None = None) -> int:
     if isinstance(val, bool) or val is None:
         raise ValidationError(f"invalid integer for {field}")
@@ -377,10 +373,10 @@ def _compile_rule(rule: Any, idx: int, params: dict[str, Any]) -> str:
             params[pname] = s
             return f"LOWER(COALESCE(b.language, '')) != :{pname}"
         if op == "contains":
-            params[pname] = f"%{_like_esc(s)}%"
+            params[pname] = f"%{services.escape_like(s)}%"
             return f"LOWER(COALESCE(b.language, '')) LIKE :{pname} ESCAPE '\\'"
         if op == "not_contains":
-            params[pname] = f"%{_like_esc(s)}%"
+            params[pname] = f"%{services.escape_like(s)}%"
             return f"LOWER(COALESCE(b.language, '')) NOT LIKE :{pname} ESCAPE '\\'"
         raise ValidationError(f"invalid op '{op}' for language")
 
@@ -394,10 +390,10 @@ def _compile_rule(rule: Any, idx: int, params: dict[str, Any]) -> str:
             params[pname] = s
             return f"LOWER(COALESCE(b.title, '')) = :{pname}"
         if op == "contains":
-            params[pname] = f"%{_like_esc(s)}%"
+            params[pname] = f"%{services.escape_like(s)}%"
             return f"LOWER(COALESCE(b.title, '')) LIKE :{pname} ESCAPE '\\'"
         if op == "not_contains":
-            params[pname] = f"%{_like_esc(s)}%"
+            params[pname] = f"%{services.escape_like(s)}%"
             return f"LOWER(COALESCE(b.title, '')) NOT LIKE :{pname} ESCAPE '\\'"
         raise ValidationError(f"invalid op '{op}' for title")
 
@@ -409,7 +405,7 @@ def _compile_rule(rule: Any, idx: int, params: dict[str, Any]) -> str:
         if op not in ("contains", "not_contains"):
             raise ValidationError(f"invalid op '{op}' for authors")
         s = _parse_nonempty_str(val, "authors").lower()
-        params[pname] = f"%{_like_esc(s)}%"
+        params[pname] = f"%{services.escape_like(s)}%"
         kw = "LIKE" if op == "contains" else "NOT LIKE"
         return f"LOWER(COALESCE(b.authors, '')) {kw} :{pname} ESCAPE '\\'"
 
@@ -421,7 +417,7 @@ def _compile_rule(rule: Any, idx: int, params: dict[str, Any]) -> str:
         if op not in ("contains", "not_contains"):
             raise ValidationError(f"invalid op '{op}' for categories")
         s = _parse_nonempty_str(val, "categories").lower()
-        params[pname] = f"%{_like_esc(s)}%"
+        params[pname] = f"%{services.escape_like(s)}%"
         kw = "LIKE" if op == "contains" else "NOT LIKE"
         return f"LOWER(COALESCE(b.categories, '')) {kw} :{pname} ESCAPE '\\'"
 
@@ -432,7 +428,7 @@ def _compile_rule(rule: Any, idx: int, params: dict[str, Any]) -> str:
             return "(b.series IS NULL OR TRIM(b.series) = '')"
         if op in ("contains", "not_contains"):
             s = _parse_nonempty_str(val, "series").lower()
-            params[pname] = f"%{_like_esc(s)}%"
+            params[pname] = f"%{services.escape_like(s)}%"
             kw = "LIKE" if op == "contains" else "NOT LIKE"
             return f"LOWER(COALESCE(b.series, '')) {kw} :{pname} ESCAPE '\\'"
         raise ValidationError(f"invalid op '{op}' for series")
@@ -484,7 +480,7 @@ def _compile_rule(rule: Any, idx: int, params: dict[str, Any]) -> str:
             return exact_sql if op == "eq" else f"NOT {exact_sql}"
         if op in ("contains", "not_contains"):
             s = _parse_nonempty_str(val, "tags").lower()
-            params[pname] = f"%{_like_esc(s)}%"
+            params[pname] = f"%{services.escape_like(s)}%"
             kw = "LIKE" if op == "contains" else "NOT LIKE"
             return f"LOWER(COALESCE(m.tags, '')) {kw} :{pname} ESCAPE '\\'"
         raise ValidationError(f"invalid op '{op}' for tags")
@@ -626,6 +622,7 @@ def evaluate_smart_shelf(
         SELECT b.*,
                EXISTS(SELECT 1 FROM user_books ub2
                       WHERE ub2.user_id=:uid AND ub2.book_id=b.id AND ub2.deleted_at IS NULL) AS own,
+               EXISTS(SELECT 1 FROM shares s WHERE s.book_id=b.id AND s.to_user=:uid) AS direct_shared,
                {services.shared_by_sql(':uid')} AS shared_by,
                rp.pct AS progress_pct, rp.updated_at AS progress_at,
                m.status AS status, m.rating AS rating, COALESCE(m.tags, '') AS tags

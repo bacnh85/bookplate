@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 
@@ -374,6 +375,168 @@ class DownloadQueueDomainTests(unittest.TestCase):
         cleared_f = download_queue.clear_queue_jobs(self.alice["id"], "failed")
         self.assertEqual(cleared_f["deleted"], 1)
 
+    def test_claim_next_job_skips_job_when_concurrent_update_wins(self):
+        from app import download_queue
+
+        j1 = download_queue.enqueue_for_source(self.alice["id"], "libgen", book_id="a1" * 16, name="Race1")
+        j2 = download_queue.enqueue_for_source(self.alice["id"], "libgen", book_id="a2" * 16, name="Race2")
+
+        real_conn = db.conn
+
+        class _RacingConn:
+            def __init__(self, inner):
+                self._inner = inner
+                self._raced = False
+
+            def __enter__(self):
+                self._inner.__enter__()
+                return self
+
+            def __exit__(self, *args):
+                return self._inner.__exit__(*args)
+
+            def execute(self, sql, params=()):
+                if not self._raced and sql.lstrip().upper().startswith("UPDATE DOWNLOAD_JOBS"):
+                    self._raced = True
+                    # Simulate a concurrent worker claiming j1 right before our UPDATE
+                    with real_conn() as other:
+                        other.execute("UPDATE download_jobs SET status='downloading' WHERE id=?", (j1["id"],))
+                return self._inner.execute(sql, params)
+
+            def __getattr__(self, name):
+                return getattr(self._inner, name)
+
+        with mock.patch("app.download_queue.db.conn", side_effect=lambda: _RacingConn(real_conn())):
+            claimed = download_queue.claim_next_job("libgen")
+
+        self.assertIsNotNone(claimed)
+        self.assertEqual(claimed["id"], j2["id"])
+
+    def test_claim_next_job_skips_job_moved_to_future_waiting_quota(self):
+        from app import download_queue
+
+        j1 = download_queue.enqueue_for_source(self.alice["id"], "libgen", book_id="b1" * 16, name="QuotaRace1")
+        j2 = download_queue.enqueue_for_source(self.alice["id"], "libgen", book_id="b2" * 16, name="QuotaRace2")
+        future_ts = download_queue.now_str(30)
+
+        real_conn = db.conn
+
+        class _QuotaRacingConn:
+            def __init__(self, inner):
+                self._inner = inner
+                self._raced = False
+
+            def __enter__(self):
+                self._inner.__enter__()
+                return self
+
+            def __exit__(self, *args):
+                return self._inner.__exit__(*args)
+
+            def execute(self, sql, params=()):
+                if not self._raced and sql.lstrip().upper().startswith("UPDATE DOWNLOAD_JOBS"):
+                    self._raced = True
+                    with real_conn() as other:
+                        other.execute(
+                            "UPDATE download_jobs SET status='waiting_quota', next_attempt_at=? WHERE id=?",
+                            (future_ts, j1["id"]),
+                        )
+                return self._inner.execute(sql, params)
+
+            def __getattr__(self, name):
+                return getattr(self._inner, name)
+
+        with mock.patch("app.download_queue.db.conn", side_effect=lambda: _QuotaRacingConn(real_conn())):
+            claimed = download_queue.claim_next_job("libgen")
+
+        self.assertIsNotNone(claimed)
+        self.assertEqual(claimed["id"], j2["id"])
+
+    def test_queue_cancel_threadsafe_and_worker_shutdown_cancels_active_job(self):
+        import asyncio
+        from app import download_queue, main
+        import app.sources as sources
+        from app.sources import registry
+
+        class _BlockingSource(sources.BookSource):
+            id = "test_blocking"
+            label = "Test Blocking"
+            badge = "TB"
+            book_source_tag = "test_blocking"
+            has_quota = False
+
+            def __init__(self):
+                self.started = None
+                self.cancelled = None
+
+            @property
+            def enabled(self) -> bool:
+                return True
+
+            def validate_id(self, book_id):
+                return str(book_id)
+
+            async def search_page(self, q, count=20, page=1, ext="", lang=""):
+                return {"results": [], "page": page, "total_pages": 1, "has_more": False}
+
+            async def download(self, *_args, **_kwargs):
+                self.started.set()
+                try:
+                    await asyncio.sleep(60)
+                except asyncio.CancelledError:
+                    self.cancelled.set()
+                    raise
+
+        fake = _BlockingSource()
+        registry.register(fake)
+        try:
+            async def run_shutdown_case():
+                j = download_queue.enqueue_for_source(
+                    self.alice["id"], "test_blocking", book_id="shut-1", name="ShutdownJob", extension="epub"
+                )
+                fake.started = asyncio.Event()
+                fake.cancelled = asyncio.Event()
+                worker = asyncio.create_task(main.download_worker("test_blocking"))
+                try:
+                    await asyncio.wait_for(fake.started.wait(), timeout=2)
+                    worker.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await worker
+                    self.assertTrue(fake.cancelled.is_set(), "shutdown must cancel and await active job task")
+                finally:
+                    if not worker.done():
+                        worker.cancel()
+                        try:
+                            await worker
+                        except asyncio.CancelledError:
+                            pass
+                    download_queue.cancel_queue_job(self.alice["id"], j["id"])
+                    download_queue.remove_queue_job(self.alice["id"], j["id"])
+
+            async def run_threadsafe_cancel_case():
+                j = download_queue.enqueue_for_source(
+                    self.alice["id"], "test_blocking", book_id="cancel-1", name="CancelJob", extension="epub"
+                )
+                fake.started = asyncio.Event()
+                fake.cancelled = asyncio.Event()
+                worker = asyncio.create_task(main.download_worker("test_blocking"))
+                try:
+                    await asyncio.wait_for(fake.started.wait(), timeout=2)
+                    # Call sync route from a separate thread, matching FastAPI's threadpool
+                    res = await asyncio.to_thread(main.sources_queue_cancel, j["id"], user=self.alice)
+                    self.assertEqual(res["status"], "canceled")
+                    await asyncio.wait_for(fake.cancelled.wait(), timeout=2)
+                finally:
+                    worker.cancel()
+                    try:
+                        await worker
+                    except asyncio.CancelledError:
+                        pass
+
+            asyncio.run(run_shutdown_case())
+            asyncio.run(run_threadsafe_cancel_case())
+        finally:
+            registry.unregister("test_blocking")
 
 
 class KindleDomainImportTest(unittest.TestCase):

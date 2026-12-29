@@ -615,6 +615,10 @@ def list_annotations(user_id: int, book_id: int, *, include_shared: bool | int =
     return [dict(r) for r in rows]
 
 
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+
+
 def _parse_client_ts(raw: str | None) -> tuple[float, str] | None:
     """Validate and parse an ISO-8601 or SQLite UTC timestamp -> (epoch_sec, normalized_utc_iso)."""
     if raw is None:
@@ -699,16 +703,15 @@ def create_annotation(
             if existing:
                 return dict(existing)
         next_rev = "datetime('now', '+1 day')" if kind in ("highlight", "underline") else "NULL"
-        updated_expr = "?" if parsed_ts is not None else "datetime('now')"
+        default_ts = _utc_now_iso()
         params: list = [
             user_id, book_id, cfi, text, note, color, kind, 1 if shared else 0, norm_tags, cid,
+            parsed_ts[1] if parsed_ts is not None else default_ts,
         ]
-        if parsed_ts is not None:
-            params.append(parsed_ts[1])
         try:
             cur = con.execute(
                 f"""INSERT INTO annotations(user_id, book_id, cfi, text, note, color, kind, shared, tags, client_id, updated_at, next_review_at)
-                   VALUES(?,?,?,?,?,?,?,?,?,?,{updated_expr},{next_rev})""",
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,{next_rev})""",
                 tuple(params),
             )
             row = con.execute("SELECT * FROM annotations WHERE id=?", (cur.lastrowid,)).fetchone()
@@ -774,7 +777,7 @@ def update_annotation(
                 return dict(existing)
             fields["updated_at"] = parsed_ts[1]
         else:
-            fields["updated_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
+            fields["updated_at"] = _utc_now_iso()
         sets = ", ".join(f"{k}=?" for k in fields)
         con.execute(f"UPDATE annotations SET {sets} WHERE id=?", (*fields.values(), annotation_id))
         row = con.execute("SELECT * FROM annotations WHERE id=?", (annotation_id,)).fetchone()
@@ -1055,14 +1058,14 @@ def export_notebook(
                 "kind": r["kind"],
                 "source_kind": r["source_kind"],
                 "is_external": r["is_external"],
-                "favorited": r["favorited"] if r["is_own"] else False,
+                "favorited": bool(r["favorited"]) if r["is_own"] else False,
                 "highlighted_at": r["created_at"],
                 **({"username": r["username"], "is_own": r["is_own"]} if eff_source == "shared" else {}),
             }
             for r in items
         ]
         return ExportFile(
-            body=json.dumps(payload, ensure_ascii=False, indent=2),
+            body=json.dumps({"highlights": payload}, ensure_ascii=False, indent=2),
             media_type="application/json; charset=utf-8",
             filename="bookplate-notebook.json",
             items=payload,

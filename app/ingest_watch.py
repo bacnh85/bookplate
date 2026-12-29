@@ -142,9 +142,6 @@ def resolve_target_user_id() -> int | None:
         return row["id"] if row else None
 
 
-_resolve_target_user_id = resolve_target_user_id
-
-
 def _iter_ingest_files(ingest_dir: Path):
     base = ingest_dir.resolve()
     for p in sorted(ingest_dir.rglob("*")):

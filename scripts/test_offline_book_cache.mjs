@@ -7,6 +7,8 @@ import {
   createOfflineBookCache,
   createOfflineOutbox,
   generateClientId,
+  isTransientError,
+  tempAnnotationId,
 } from "../web/js/offline_book_cache.js";
 
 function makeMemoryCaches() {
@@ -516,6 +518,62 @@ function makeFakeIndexedDB() {
   const left = await outbox.list();
   assert.equal(left[0].op, "progress");
   assert.equal(left[0].sessionMinutes, 3);
+}
+
+// 12. Folding an older annotation_update into pending annotation_create must not overwrite newer fields
+{
+  const outbox = createOfflineOutbox({ indexedDBImpl: null });
+  const cid = await outbox.enqueue({
+    op: "annotation_create",
+    bookId: 9,
+    clientId: "cid-newer",
+    clientTs: "2026-04-01T12:05:00.000Z",
+    payload: { cfi: "c1", text: "quote", note: "newer note", color: "green", tags: "fresh" },
+  });
+  await outbox.enqueue({
+    op: "annotation_update",
+    bookId: 9,
+    clientId: cid,
+    clientTs: "2026-04-01T12:01:00.000Z",
+    patch: { note: "stale note", color: "yellow", tags: "old" },
+  });
+  const items = await outbox.list();
+  assert.equal(items.length, 1);
+  assert.equal(items[0].clientTs, "2026-04-01T12:05:00.000Z");
+  assert.equal(items[0].payload.note, "newer note");
+  assert.equal(items[0].payload.color, "green");
+  assert.equal(items[0].payload.tags, "fresh");
+}
+
+// 13. clearProgress preserves unrelated queued sessionMinutes when sentSessionMinutes is 0
+{
+  const outbox = createOfflineOutbox({ indexedDBImpl: null });
+  await outbox.enqueue({
+    op: "progress",
+    bookId: 12,
+    cfi: "c-old",
+    pct: 20,
+    clientTs: "2026-04-01T12:00:00.000Z",
+    sessionMinutes: 5,
+  });
+  await outbox.clearProgress(12, { sentSessionMinutes: 0, sentClientTs: "2026-04-01T12:05:00.000Z" });
+  const left = await outbox.list();
+  assert.equal(left.length, 1, "older queued progress with unsynced minutes must remain");
+  assert.equal(left[0].sessionMinutes, 5);
+}
+
+// 14. Exported offline helpers tempAnnotationId and isTransientError
+{
+  assert.ok(tempAnnotationId("cid-abc") < 0);
+  assert.equal(tempAnnotationId("cid-abc"), tempAnnotationId("cid-abc"));
+  assert.equal(isTransientError(new TypeError("offline")), true);
+  assert.equal(isTransientError({ status: 408 }), true);
+  assert.equal(isTransientError({ status: 429 }), true);
+  assert.equal(isTransientError({ status: 503 }), true);
+  assert.equal(isTransientError({ status: 400 }), false);
+  assert.equal(isTransientError({ status: 401 }), false);
+  assert.equal(isTransientError({ status: 401 }, { includeAuth: true }), true);
+  assert.equal(isTransientError({ status: 404 }), false);
 }
 
 console.log("test_offline_book_cache OK");
