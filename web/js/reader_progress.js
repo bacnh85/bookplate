@@ -41,10 +41,13 @@ export function createReaderProgress({
   idleTimeoutMs = 120 * 1000,
 } = {}) {
   const MAX_HEARTBEAT_SEC = 1800;
+  const MAX_DRAIN_BACKOFF_MS = 60_000;
   const progressKey = `progress-${bookId}`;
   let putTimer = null;
+  let drainTimer = null;
   let deepLinkTimer = null;
   let heartbeatTimer = null;
+  let drainRetryAttempt = 0;
   let pendingPos = null;
   let lastPos = null;
   let inFlightFlush = null;
@@ -155,6 +158,13 @@ export function createReaderProgress({
     }
   }
 
+  function clearDrainTimer() {
+    if (drainTimer !== null) {
+      clock.clearTimeout(drainTimer);
+      drainTimer = null;
+    }
+  }
+
   function clearDeepLinkTimer() {
     if (deepLinkTimer !== null) {
       clock.clearTimeout(deepLinkTimer);
@@ -191,6 +201,31 @@ export function createReaderProgress({
 
   function isSuppressed() {
     return suppressProgressSave;
+  }
+
+  function scheduleDrainRetry() {
+    if (disposed || !outbox) return;
+    clearDrainTimer();
+    const delay = Math.min(MAX_DRAIN_BACKOFF_MS, retryMs * (2 ** drainRetryAttempt));
+    drainRetryAttempt += 1;
+    drainTimer = clock.setTimeout(() => {
+      drainTimer = null;
+      if (disposed) return;
+      Promise.resolve(outbox.drain?.({ transport }))
+        .then((res) => {
+          if (disposed) return;
+          if (res && res.remaining === 0) {
+            clearDrainTimer();
+            drainRetryAttempt = 0;
+            onStatus?.("");
+          } else if (res && res.remaining > 0) {
+            scheduleDrainRetry();
+          }
+        })
+        .catch(() => {
+          if (!disposed) scheduleDrainRetry();
+        });
+    }, delay);
   }
 
   function flush() {
@@ -236,10 +271,17 @@ export function createReaderProgress({
         if (outbox) {
           if (!useHeartbeat) sessionMinutesAcc = Math.max(0, sessionMinutesAcc - sentMin);
           await outbox.clearProgress?.(bookId, {
-            sentSessionMinutes: sentMin,
+            sentSessionMinutes: 0,
             sentClientTs: pos.clientTs,
           });
-          onStatus?.("");
+          const remaining = await outbox.list?.();
+          if (!remaining || remaining.length === 0) {
+            clearDrainTimer();
+            drainRetryAttempt = 0;
+            onStatus?.("");
+          } else if (drainTimer === null) {
+            scheduleDrainRetry();
+          }
         }
         if (pendingPos === pos) pendingPos = null;
         const serverMs = parseServerTimestamp(data?.updated_at);
@@ -269,12 +311,7 @@ export function createReaderProgress({
           });
           if (pendingPos === pos) pendingPos = null;
           onStatus?.("Saved offline — will sync");
-          if (!disposed) {
-            clearPutTimer();
-            putTimer = clock.setTimeout(() => {
-              outbox.drain?.({ transport }).catch(() => {});
-            }, retryMs);
-          }
+          scheduleDrainRetry();
           return false;
         }
         if (!disposed && pendingPos === pos) {
@@ -324,6 +361,7 @@ export function createReaderProgress({
   function dispose() {
     disposed = true;
     clearPutTimer();
+    clearDrainTimer();
     clearDeepLinkTimer();
     clearHeartbeatTimer();
   }

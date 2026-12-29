@@ -6,6 +6,7 @@ import pathlib
 import sys
 import tempfile
 import unittest
+import uuid
 import zipfile
 from datetime import datetime, timezone
 from unittest import mock
@@ -826,6 +827,82 @@ class KoboSyncTests(unittest.TestCase):
                 for r in con.execute("SELECT action FROM audit_log WHERE actor_id=?", (b_user["id"],)).fetchall()
             ]
         self.assertIn("kobo.token.revoke", rev_actions)
+
+    def test_08_pagination_ts_changed_no_loop_and_split_authors(self):
+        u, tok_auth = _create_user("kobo_pag_user", "user")
+        h = {"Authorization": f"Bearer {tok_auth}"}
+        tok = self.client.post("/api/kobo/token", headers=h).json()["token"]
+
+        # Seed 105 books already synced at an old timestamp, then bump progress_updated_at on all 105
+        # plus give one book a "Last, First" author.
+        old_ts = "2026-01-01 00:00:00"
+        new_ts = "2026-01-02 00:00:00"
+        with db.conn() as con:
+            con.execute("UPDATE kobo_tokens SET last_sync_at=? WHERE user_id=?", (old_ts, u["id"]))
+            for i in range(105):
+                authors = "Le Guin, Ursula K." if i == 0 else "Ada Lovelace, Grace Hopper"
+                cur = con.execute(
+                    """INSERT INTO books(sha256, ext, size, title, norm_title, authors, added_by, created_at)
+                       VALUES(?, 'epub', 100, ?, ?, ?, ?, ?)""",
+                    (f"{i:064x}", f"Pag Book {i}", f"pag book {i}", authors, u["id"], old_ts),
+                )
+                bid = cur.lastrowid
+                con.execute("INSERT INTO user_books(user_id, book_id) VALUES(?, ?)", (u["id"], bid))
+                con.execute(
+                    "INSERT INTO kobo_synced_books(user_id, book_id, synced_at, archived, meta_hash) VALUES(?, ?, ?, 0, '')",
+                    (u["id"], bid, old_ts),
+                )
+                con.execute(
+                    "INSERT INTO reading_progress(user_id, book_id, cfi, pct, updated_at) VALUES(?, ?, 'p1', 10, ?)",
+                    (u["id"], bid, new_ts),
+                )
+            first_bid = con.execute(
+                "SELECT id FROM books WHERE title='Pag Book 0' AND added_by=?", (u["id"],)
+            ).fetchone()["id"]
+            second_bid = con.execute(
+                "SELECT id FROM books WHERE title='Pag Book 1' AND added_by=?", (u["id"],)
+            ).fetchone()["id"]
+
+        # Verify split_authors on metadata endpoint ("Last, First" preserved, multi-author split)
+        first_uuid = str(uuid.uuid5(uuid.NAMESPACE_URL, f"bookplate:book:{first_bid}"))
+        second_uuid = str(uuid.uuid5(uuid.NAMESPACE_URL, f"bookplate:book:{second_bid}"))
+        meta_res = self.client.get(f"/kobo/{tok}/v1/library/{first_uuid}/metadata")
+        self.assertEqual(meta_res.status_code, 200)
+        self.assertEqual(meta_res.json()[0]["Contributors"], ["Le Guin, Ursula K."])
+
+        meta_res2 = self.client.get(f"/kobo/{tok}/v1/library/{second_uuid}/metadata")
+        self.assertEqual(meta_res2.status_code, 200)
+        self.assertEqual(meta_res2.json()[0]["Contributors"], ["Ada Lovelace", "Grace Hopper"])
+
+        # Paginate through sync with default page size 100 -> must finish in 2 pages with 105 unique events
+        sync_tok = ""
+        seen_ids = set()
+        pages = 0
+        # Prime initial synctoken at old_ts with empty fp so ts_changed triggers on all 105 books
+        r_seed = self.client.get(f"/kobo/{tok}/v1/library/sync")
+        self.assertEqual(r_seed.status_code, 200)
+        # Re-backdate synced_at and last_sync_at to old_ts while keeping token at old_ts
+        with db.conn() as con:
+            con.execute("UPDATE kobo_tokens SET last_sync_at=? WHERE user_id=?", (old_ts, u["id"]))
+            con.execute("UPDATE kobo_synced_books SET synced_at=? WHERE user_id=?", (old_ts, u["id"]))
+            con.execute("UPDATE reading_progress SET updated_at=? WHERE user_id=?", (new_ts, u["id"]))
+        import base64
+        import json as _json
+        sync_tok = base64.b64encode(_json.dumps({"ts": old_ts, "fp": {}}).encode()).decode()
+
+        while pages < 5:
+            pages += 1
+            r = self.client.get(f"/kobo/{tok}/v1/library/sync", headers={"x-kobo-synctoken": sync_tok})
+            self.assertEqual(r.status_code, 200)
+            for ev in r.json():
+                rs = ev.get("ChangedReadingState", {}).get("ReadingState")
+                if rs:
+                    seen_ids.add(rs["EntitlementId"])
+            sync_tok = r.headers.get("x-kobo-synctoken") or ""
+            if r.headers.get("x-kobo-sync") == "done":
+                break
+        self.assertEqual(pages, 2, f"expected 2 sync pages, stopped at {pages} (infinite loop?)")
+        self.assertEqual(len(seen_ids), 105)
 
 
 if __name__ == "__main__":

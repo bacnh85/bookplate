@@ -1261,6 +1261,92 @@ class TestEapiProbing(BaseZlibTest):
         self.assertEqual(bl["items"][0]["id"], "7")
         self.assertEqual(bl["items"][0]["name"], "Sci-Fi")
 
+    def test_eapi_winner_eviction_on_patch_and_remove_via_transport(self):
+        a = self.src.create_account("A", "a@example.com", "pw", "https://a.test")
+        b = self.src.create_account("B", "b@example.com", "pw", "https://b.test")
+        self._seed_session(a["id"], "https://a.test/", {"remix_userid": "11", "remix_userkey": "ka"})
+        self._seed_session(b["id"], "https://b.test/", {"remix_userid": "22", "remix_userkey": "kb"})
+
+        winner_path = {"a": "/eapi/user/book/saved", "b": "/eapi/user/book/saved"}
+
+        async def on_http(url, *, params=None, cookies=None, headers=None, timeout=20.0):
+            who = "a" if url.startswith("https://a.test") else "b"
+            if url.endswith(winner_path[who]):
+                return 200, json.dumps({
+                    "success": 1,
+                    "books": [],
+                    "pagination": {"current": 1, "total_pages": 1},
+                })
+            return 404, json.dumps({"success": 0, "error": "Requested page not found"})
+
+        self.transport.on_http_get(on_http)
+        self.assertTrue(run(self.src.library(account_id=a["id"]))["available"])
+        self.assertTrue(run(self.src.library(account_id=b["id"]))["available"])
+
+        # Switch account A's backend winner and patch A with the same domain -> must evict A's cache
+        # while leaving B's cached winner intact (1 direct call with no re-probe).
+        winner_path["a"] = self.src.LIBRARY_CANDIDATES[2]
+        run(self.src.patch_account(a["id"], label="A updated"))
+        self._seed_session(a["id"], "https://a.test/", {"remix_userid": "11", "remix_userkey": "ka"})
+
+        self.transport.http_calls.clear()
+        self.assertTrue(run(self.src.library(account_id=a["id"]))["available"])
+        a_urls = [c["url"] for c in self.transport.http_calls]
+        self.assertGreater(len(a_urls), 1, "patched account must re-probe EAPI candidates")
+        self.assertTrue(a_urls[-1].endswith(self.src.LIBRARY_CANDIDATES[2]))
+
+        self.transport.http_calls.clear()
+        self.assertTrue(run(self.src.library(account_id=b["id"]))["available"])
+        self.assertEqual(len(self.transport.http_calls), 1, "unpatched account must keep cached winner")
+
+        # Removing account A clears its state and subsequent library() fails
+        run(self.src.remove_account(a["id"]))
+        with self.assertRaises(SourceUnavailable):
+            run(self.src.library(account_id=a["id"]))
+
+    def test_eapi_fetch_does_not_repopulate_stale_winner_after_concurrent_domain_patch(self):
+        a = self.src.create_account("Race", "race@example.com", "pw", "https://old.test")
+        self._seed_session(a["id"], "https://old.test/", {"remix_userid": "1", "remix_userkey": "k"})
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def scenario_strict():
+            self.src.update_account(a["id"], domain="https://old.test")
+            self._seed_session(a["id"], "https://old.test/", {"remix_userid": "1", "remix_userkey": "k"})
+            started.clear()
+            release.clear()
+            phase = {"second": False}
+
+            async def on_http_strict(url, *, params=None, cookies=None, headers=None, timeout=20.0):
+                if url.startswith("https://old.test") and url.endswith("/eapi/user/book/saved"):
+                    if not phase["second"]:
+                        started.set()
+                        await release.wait()
+                        return 200, json.dumps({"success": 1, "books": [], "pagination": {"current": 1, "total_pages": 1}})
+                    return 404, json.dumps({"success": 0, "error": "gone"})
+                if url.startswith("https://old.test") and url.endswith(self.src.LIBRARY_CANDIDATES[2]):
+                    return 200, json.dumps({"success": 1, "books": [], "pagination": {"current": 1, "total_pages": 1}})
+                return 404, json.dumps({"success": 0, "error": "not found"})
+
+            self.transport.on_http_get(on_http_strict)
+            task = asyncio.create_task(self.src.library(account_id=a["id"]))
+            await asyncio.wait_for(started.wait(), timeout=2)
+            await self.src.patch_account(a["id"], domain="https://new.test")
+            release.set()
+            await task
+            # Restore DB domain directly (without calling patch_account/evict) so we observe
+            # whether the racing task persisted a winner under (a.id, "https://old.test", "library").
+            self.src.update_account(a["id"], domain="https://old.test")
+            self._seed_session(a["id"], "https://old.test/", {"remix_userid": "1", "remix_userkey": "k"})
+            phase["second"] = True
+            self.transport.http_calls.clear()
+            res = await self.src.library(account_id=a["id"])
+            self.assertTrue(res["available"])
+            urls = [c["url"] for c in self.transport.http_calls]
+            self.assertGreater(len(urls), 1, "stale winner must not have been stored after domain patch")
+
+        run(scenario_strict())
+
     def test_negative_probe_caches_with_ttl_and_scopes_per_account_domain(self):
         a = self.src.create_account("A", "a@example.com", "pw", "https://m1.test")
         b = self.src.create_account("B", "b@example.com", "pw", "https://m2.test")

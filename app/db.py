@@ -235,6 +235,7 @@ CREATE TABLE IF NOT EXISTS reading_log(
   finished_at TEXT,
   rating REAL CHECK(rating BETWEEN 0 AND 5),
   notes TEXT NOT NULL DEFAULT '',
+  hardcover_synced_at TEXT,
   created_at TEXT DEFAULT (datetime('now'))
 );
 CREATE TABLE IF NOT EXISTS wishlist(
@@ -795,6 +796,9 @@ def init() -> None:
                 c.execute("ALTER TABLE user_integrations ADD COLUMN last_error TEXT NOT NULL DEFAULT ''")
             if "last_error_at" not in ui_cols:
                 c.execute("ALTER TABLE user_integrations ADD COLUMN last_error_at TEXT")
+        rl_cols = {r["name"] for r in c.execute("PRAGMA table_info(reading_log)")}
+        if rl_cols and "hardcover_synced_at" not in rl_cols:
+            c.execute("ALTER TABLE reading_log ADD COLUMN hardcover_synced_at TEXT")
         fts_cols = {r["name"] for r in c.execute("PRAGMA table_info(books_fts)")}
         if not {"series", "description", "language", "year", "ext"}.issubset(fts_cols):
             for stmt in (

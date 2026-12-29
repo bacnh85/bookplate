@@ -6,7 +6,7 @@ import time
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from .. import auth, db, ingestion, reading_activity, services, settings
 from ..auth import UserDep
@@ -27,7 +27,12 @@ def _parse_db_ts(raw: str | None) -> int:
     if not raw:
         return int(time.time())
     try:
-        return int(datetime.fromisoformat(str(raw).replace("Z", "+00:00")).replace(tzinfo=timezone.utc).timestamp())
+        dt = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        else:
+            dt = dt.astimezone(timezone.utc)
+        return int(dt.timestamp())
     except Exception:
         return int(time.time())
 
@@ -66,6 +71,14 @@ KoUserDep = Depends(_koreader_user)
 
 class KoConfigReq(BaseModel):
     sync_key: str = Field(min_length=6, max_length=128)
+
+    @field_validator("sync_key")
+    @classmethod
+    def _non_blank_sync_key(cls, v: str) -> str:
+        stripped = v.strip()
+        if len(stripped) < 6:
+            raise ValueError("sync_key must contain at least 6 non-whitespace characters")
+        return stripped
 
 
 class KoProgressReq(BaseModel):

@@ -182,27 +182,38 @@ def claim_next_job(source_id: str | None = None, *, round_robin: bool = False) -
             ).fetchall()
         if not rows:
             return None
-        chosen = rows[0]
-        if round_robin and source_id is not None:
-            first_by_user: dict[int, object] = {}
-            for r in rows:
-                uid = int(r["user_id"])
-                if uid not in first_by_user:
-                    first_by_user[uid] = r
-            user_ids = sorted(first_by_user)
-            last_uid = _rr_last_user.get(source_id)
-            if last_uid is not None and len(user_ids) > 1:
-                next_uids = [u for u in user_ids if u > last_uid]
-                pick_uid = next_uids[0] if next_uids else user_ids[0]
-            else:
-                pick_uid = user_ids[0]
-            chosen = first_by_user[pick_uid]
-            _rr_last_user[source_id] = pick_uid
-        con.execute(
-            "UPDATE download_jobs SET status='downloading', updated_at=? WHERE id=?",
-            (now, chosen["id"]),
-        )
-        return dict(chosen)
+        remaining = list(rows)
+        while remaining:
+            chosen = remaining[0]
+            pick_uid = None
+            if round_robin and source_id is not None:
+                first_by_user: dict[int, object] = {}
+                for r in remaining:
+                    uid = int(r["user_id"])
+                    if uid not in first_by_user:
+                        first_by_user[uid] = r
+                user_ids = sorted(first_by_user)
+                last_uid = _rr_last_user.get(source_id)
+                if last_uid is not None and len(user_ids) > 1:
+                    next_uids = [u for u in user_ids if u > last_uid]
+                    pick_uid = next_uids[0] if next_uids else user_ids[0]
+                else:
+                    pick_uid = user_ids[0]
+                chosen = first_by_user[pick_uid]
+            cur = con.execute(
+                """UPDATE download_jobs SET status='downloading', updated_at=?
+                   WHERE id=?
+                     AND ((status IN ('queued','waiting_quota')
+                           AND (next_attempt_at IS NULL OR next_attempt_at <= ?))
+                          OR (status IN ('downloading','processing') AND updated_at < ?))""",
+                (now, chosen["id"], now, stale_before),
+            )
+            if cur.rowcount == 1:
+                if pick_uid is not None and source_id is not None:
+                    _rr_last_user[source_id] = pick_uid
+                return dict(chosen)
+            remaining = [r for r in remaining if r["id"] != chosen["id"]]
+        return None
 
 
 def is_job_canceled(job_id: int) -> bool:

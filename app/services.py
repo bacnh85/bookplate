@@ -125,11 +125,12 @@ def book_has_references(con, book_id: int) -> bool:
 
 def prune_orphan_collection_memberships(con, book_id: int) -> None:
     """Remove collection_books rows for book_id where the collection owner lacks
-    grounded visibility (active user_books row, direct shares row, or
+    grounded visibility (user_books row regardless of deleted_at so trashed copies
+    preserve collection memberships until permanent purge, direct shares row, or
     transitive collection_shares from a grounded owner)."""
     con.execute(
         """WITH RECURSIVE grounded(user_id) AS (
-             SELECT user_id FROM user_books WHERE book_id=? AND deleted_at IS NULL
+             SELECT user_id FROM user_books WHERE book_id=?
              UNION
              SELECT to_user FROM shares WHERE book_id=?
              UNION
@@ -150,10 +151,20 @@ def prune_orphan_collection_memberships(con, book_id: int) -> None:
     )
 
 
+def escape_like(s: str) -> str:
+    """Escape SQL LIKE wildcards (\\, %, _) for use with ``ESCAPE '\\'``."""
+    return s.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 def prune_book_collection_memberships(con, book_id: int, user_id: int) -> None:
     """Remove book_id from collections owned by user_id when user_id no longer has
-    any remaining visibility, and prune any downstream orphan collections."""
-    if not book_visible(con, user_id, book_id):
+    an owned copy (including trashed copies) or remaining visibility, and prune any
+    downstream orphan collections."""
+    has_own_row = con.execute(
+        "SELECT 1 FROM user_books WHERE user_id=? AND book_id=?",
+        (user_id, book_id),
+    ).fetchone()
+    if not has_own_row and not book_visible(con, user_id, book_id):
         con.execute(
             "DELETE FROM collection_books WHERE book_id=? AND collection_id IN "
             "(SELECT id FROM collections WHERE user_id=?)",

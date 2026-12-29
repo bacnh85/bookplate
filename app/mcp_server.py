@@ -667,17 +667,7 @@ async def bulk_books(
     'collection_add', 'collection_remove', 'tag_add', 'tag_remove', 'group', or 'remetadata'."""
     user = _tool_user(ctx)
     if action == "remetadata":
-        if not book_ids or len(book_ids) > 200:
-            raise errors.ValidationError("book_ids must contain 1..200 items")
-        ids = list(dict.fromkeys(int(b) for b in book_ids))
-        affected = 0
-        for bid in ids:
-            try:
-                await ingestion.remetadata_book(user, bid)
-                affected += 1
-            except (errors.NotFoundError, errors.ForbiddenError):
-                continue
-        return {"ok": True, "affected": affected}
+        return await ingestion.bulk_remetadata(user, book_ids)
     affected, scrobbles = library.bulk_books(
         user,
         book_ids,

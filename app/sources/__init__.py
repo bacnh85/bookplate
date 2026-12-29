@@ -198,6 +198,9 @@ class SourceRegistry:
     def register(self, source: BookSource) -> None:
         self._sources[source.id] = source
 
+    def unregister(self, source_id: str) -> None:
+        self._sources.pop(source_id, None)
+
     def get(self, source_id: str) -> BookSource | None:
         sid = (source_id or "").strip().lower()
         sid = _ALIASES.get(sid, sid)

@@ -419,12 +419,17 @@ class ZLibrarySource(BookSource):
                 raise errors.ConflictError("email already configured in pool") from e
             self.delete_session_cache(account_id)
 
+    def _evict_eapi_winners(self, account_id: int) -> None:
+        for k in [key for key in self._eapi_winners if key[0] == account_id]:
+            self._eapi_winners.pop(k, None)
+
     def delete_account(self, account_id: int) -> None:
         with db.conn() as con:
             con.execute("DELETE FROM zlib_accounts WHERE id=?", (account_id,))
             con.execute("DELETE FROM zlib_usage WHERE account_id=?", (account_id,))
         shutil.rmtree(self.account_dir(account_id), ignore_errors=True)
         self._quota.pop(account_id, None)
+        self._evict_eapi_winners(account_id)
 
     async def remove_account(self, account_id: int) -> None:
         async with self._lock:
@@ -614,6 +619,7 @@ class ZLibrarySource(BookSource):
     def delete_session_cache(self, account_id: int) -> None:
         shutil.rmtree(self.account_dir(account_id) / ".config", ignore_errors=True)
         self._quota.pop(account_id, None)
+        self._evict_eapi_winners(account_id)
 
     def quota_summary(self) -> dict:
         total_remaining = 0
@@ -1059,6 +1065,20 @@ class ZLibrarySource(BookSource):
             return {"available": False}
         return {"available": False}
 
+    async def _store_eapi_winner(
+        self,
+        account_id: int,
+        cache_key: tuple[int, str, str],
+        value: tuple[str | None, float | None],
+    ) -> None:
+        async with self._lock:
+            cur = self.get_account(account_id)
+            if cur is None:
+                return
+            if self._effective_domain(self.account_context(cur)).rstrip("/") != cache_key[1]:
+                return
+            self._eapi_winners[cache_key] = value
+
     async def _eapi_fetch(
         self,
         kind: str,
@@ -1104,7 +1124,7 @@ class ZLibrarySource(BookSource):
                 elif self._looks_auth_error(text, status):
                     auth_err = True
             if winner:
-                self._eapi_winners[cache_key] = (winner, None)
+                await self._store_eapi_winner(ctx.id, cache_key, (winner, None))
                 return await self._eapi_call(ctx, winner, page)
             if auth_err and attempt == 1:
                 try:
@@ -1115,7 +1135,7 @@ class ZLibrarySource(BookSource):
                     return {"available": False}
                 continue
             break
-        self._eapi_winners[cache_key] = (None, self._now() + self.EAPI_FAIL_TTL)
+        await self._store_eapi_winner(ctx.id, cache_key, (None, self._now() + self.EAPI_FAIL_TTL))
         return {"available": False}
 
     async def library(self, page: int = 1, account_id: int | None = None) -> dict:

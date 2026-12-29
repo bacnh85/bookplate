@@ -29,13 +29,20 @@ function roundMinutes(n) {
   return Math.round(v * 100) / 100;
 }
 
-function tempAnnotationId(clientId) {
+export function tempAnnotationId(clientId) {
   let h = 0;
   const s = String(clientId || "");
   for (let i = 0; i < s.length; i++) {
     h = ((h << 5) - h + s.charCodeAt(i)) | 0;
   }
   return -(Math.abs(h) || 1);
+}
+
+export function isTransientError(err, { includeAuth = false } = {}) {
+  const s = err?.status;
+  if (typeof s !== "number") return true;
+  if (includeAuth && s === 401) return true;
+  return s === 408 || s === 429 || s >= 500;
 }
 
 export function offlineFileUrl(book) {
@@ -316,7 +323,9 @@ export function createOfflineOutbox({ indexedDBImpl, dbName = OUTBOX_DB_NAME } =
           await withStore((s) => s.put({
             ...existing,
             clientTs: useIncoming ? clientTs : existing.clientTs,
-            payload: { ...existing.payload, ...(rawOp.patch || {}) },
+            payload: useIncoming
+              ? { ...existing.payload, ...(rawOp.patch || {}) }
+              : { ...(rawOp.patch || {}), ...existing.payload },
           }));
           return createKey;
         }
@@ -430,12 +439,6 @@ export function createOfflineOutbox({ indexedDBImpl, dbName = OUTBOX_DB_NAME } =
     return [...merged, ...creates];
   }
 
-  function isTransientError(err) {
-    const s = err?.status;
-    if (typeof s !== "number") return true;
-    return s === 401 || s === 408 || s === 429 || s >= 500;
-  }
-
   function drain({ transport } = {}) {
     if (!transport || typeof transport.request !== "function") {
       return Promise.resolve({ synced: 0, remaining: 0, stopped: false, idMap: {} });
@@ -502,7 +505,7 @@ export function createOfflineOutbox({ indexedDBImpl, dbName = OUTBOX_DB_NAME } =
             synced++;
           }
         } catch (err) {
-          if (isTransientError(err)) {
+          if (isTransientError(err, { includeAuth: true })) {
             stopped = true;
             break;
           }

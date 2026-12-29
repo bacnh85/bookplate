@@ -892,9 +892,14 @@ class UnifiedExporterTests(unittest.TestCase):
         self.assertIn("*Note:* Ext line 1\nExt line 2", nb_md.body)
         self.assertIn("*Tags:* Homer, Invocation", nb_md.body)
 
-        # Extended 12-field JSON export (includes external)
+        # Extended 12-field JSON export (includes external) wrapped in {"highlights": [...]}
         nb_json = notebook.export_notebook(self.alice, format="json")
         self.assertEqual(nb_json.filename, "bookplate-notebook.json")
+        nb_parsed = json.loads(nb_json.body)
+        self.assertIsInstance(nb_parsed, dict)
+        self.assertEqual(list(nb_parsed.keys()), ["highlights"])
+        self.assertEqual(len(nb_parsed["highlights"]), 4)
+        self.assertIsInstance(nb_parsed["highlights"][0]["favorited"], bool)
         self.assertEqual(len(nb_json.items), 4)
         self.assertEqual(
             set(nb_json.items[0].keys()),
@@ -951,6 +956,11 @@ class TestOfflineAnnotationIdempotencyAndLWW(unittest.TestCase):
 
     def tearDown(self):
         clear_db()
+
+    def test_create_annotation_default_updated_at_is_iso_utc(self):
+        # Default updated_at uses ISO-8601 UTC format matching update_annotation
+        a_def = notebook.create_annotation(self.alice, self.book, cfi="epubcfi(/6/99)", text="ISO TS")
+        self.assertRegex(a_def["updated_at"], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$")
 
     def test_create_annotation_idempotent_by_client_id(self):
         a1 = notebook.create_annotation(

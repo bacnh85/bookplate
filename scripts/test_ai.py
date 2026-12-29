@@ -636,17 +636,17 @@ class EndpointTests(unittest.TestCase):
         out2 = asyncio.run(main.admin_ai_test(None, admin={"id": 1, "role": "admin"}))
         self.assertTrue(out2["ok"])
 
-        # error translates to HTTP 400
+        # error translates to HTTP 503
         self.stub.steps = [{"status": 401, "body": "invalid key"}]
         with self.assertRaises(HTTPException) as cm:
             asyncio.run(main.admin_ai_test(None, admin={"id": 1, "role": "admin"}))
-        self.assertEqual(cm.exception.status_code, 400)
+        self.assertEqual(cm.exception.status_code, 503)
 
-        # missing key translates to HTTP 400
+        # missing key translates to HTTP 503
         settings.set("ai.api_key", "")
         with self.assertRaises(HTTPException) as cm:
             asyncio.run(main.admin_ai_test(None, admin={"id": 1, "role": "admin"}))
-        self.assertEqual(cm.exception.status_code, 400)
+        self.assertEqual(cm.exception.status_code, 503)
 
 
 class MetadataEndpointTests(unittest.TestCase):

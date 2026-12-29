@@ -594,12 +594,15 @@ class ReadingActivityTests(unittest.TestCase):
         self.assertIs(type(log1["rating"]), int)
         self.assertEqual(log1["notes"], "first pass")
         with db.conn() as con:
-            self.assertIsNone(
-                con.execute(
-                    "SELECT 1 FROM user_book_meta WHERE user_id=? AND book_id=?",
-                    (self.u1, self.b1),
-                ).fetchone()
-            )
+            meta_row = con.execute(
+                "SELECT status, started_at, finished_at, reread_count FROM user_book_meta WHERE user_id=? AND book_id=?",
+                (self.u1, self.b1),
+            ).fetchone()
+        self.assertIsNotNone(meta_row)
+        self.assertEqual(meta_row["status"], "read")
+        self.assertEqual(meta_row["started_at"], "2024-01-01")
+        self.assertEqual(meta_row["finished_at"], "2024-01-15")
+        self.assertEqual(meta_row["reread_count"], 0)
 
         # Second log increments reread_count to 1
         log2 = ra.create_read_log(
@@ -1015,6 +1018,59 @@ class WorkGroupJournalAndReadLogSyncTests(unittest.TestCase):
             notes="3rd pass",
         )
         self.assertEqual(ra.get_reading_stats(self.u1)["finished_year"], 2)
+
+    def test_first_read_log_syncs_meta_and_finished_year_counts_distinct_meta_with_multiple_logs(self):
+        b_fresh = mk_book("Fresh Log Book", self.u1, f"sha-fresh-log-{self.u1}")
+        cur_yr = datetime.now(timezone.utc).year
+        # No prior user_book_meta row exists; creating a finished read log syncs status='read' + dates
+        log = ra.create_read_log(
+            self.u1,
+            b_fresh,
+            started_at=f"{cur_yr}-01-02",
+            finished_at=f"{cur_yr}-01-10",
+            rating=4.5,
+            notes="First read",
+        )
+        with db.conn() as con:
+            m = con.execute(
+                "SELECT status, started_at, finished_at FROM user_book_meta WHERE user_id=? AND book_id=?",
+                (self.u1, b_fresh),
+            ).fetchone()
+        self.assertIsNotNone(m, "create_read_log must create user_book_meta summary row")
+        self.assertEqual(m["status"], "read")
+        self.assertEqual(m["started_at"], f"{cur_yr}-01-02")
+        self.assertEqual(m["finished_at"], f"{cur_yr}-01-10")
+
+        # Updating a read log when no user_book_meta exists also creates & syncs summary
+        with db.conn() as con:
+            con.execute("DELETE FROM user_book_meta WHERE user_id=? AND book_id=?", (self.u1, b_fresh))
+        ra.update_read_log(self.u1, b_fresh, log["id"], finished_at=f"{cur_yr}-01-15")
+        with db.conn() as con:
+            m2 = con.execute(
+                "SELECT status, finished_at FROM user_book_meta WHERE user_id=? AND book_id=?",
+                (self.u1, b_fresh),
+            ).fetchone()
+        self.assertIsNotNone(m2, "update_read_log must create user_book_meta summary row")
+        self.assertEqual(m2["status"], "read")
+        self.assertEqual(m2["finished_at"], f"{cur_yr}-01-15")
+
+        # Book with meta.finished_at distinct from 2 read-log dates in current year counts 1 + 2 = 3
+        b_multi = mk_book("Multi Reread Book", self.u1, f"sha-multi-reread-{self.u1}")
+        with db.conn() as con:
+            con.execute(
+                "INSERT INTO user_book_meta(user_id, book_id, status, finished_at) VALUES(?, ?, 'read', ?)",
+                (self.u1, b_multi, f"{cur_yr}-01-05"),
+            )
+            con.execute(
+                "INSERT INTO reading_log(user_id, book_id, finished_at, notes) VALUES(?, ?, ?, 'r2')",
+                (self.u1, b_multi, f"{cur_yr}-03-05"),
+            )
+            con.execute(
+                "INSERT INTO reading_log(user_id, book_id, finished_at, notes) VALUES(?, ?, ?, 'r3')",
+                (self.u1, b_multi, f"{cur_yr}-06-05"),
+            )
+        # b_fresh contributes 1, b_multi contributes 3 -> total 4
+        self.assertEqual(ra.get_reading_stats(self.u1)["finished_year"], 4)
 
 
 if __name__ == "__main__":

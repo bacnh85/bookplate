@@ -565,6 +565,23 @@ class SmartShelfAndAuthorTests(unittest.TestCase):
             self.assertEqual(spy.call_count, 1)
             self.assertEqual(r_cnt.json()[0]["book_count"], 1)
 
+    def test_08_smart_shelf_projection_includes_direct_shared(self):
+        b_shared = _seed_book(self.u1["id"], "d" * 63 + "1", title="Directly Shared", ext="epub")
+        self.client.post(
+            f"/api/books/{b_shared}/share",
+            headers=self.h1,
+            json={"username": self.u2["username"]},
+        )
+        sid = self.client.post(
+            "/api/smart-shelves",
+            headers=self.h2,
+            json={"name": "Shared Shelf", "rules": {"match": "all", "rules": [{"field": "ext", "op": "eq", "value": "epub"}]}},
+        ).json()["id"]
+        rows = self.client.get(f"/api/smart-shelves/{sid}/books", headers=self.h2).json()["books"]
+        target = next(r for r in rows if r["id"] == b_shared)
+        self.assertIn("direct_shared", target)
+        self.assertEqual(target["direct_shared"], 1)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -1050,15 +1050,7 @@ def bulk_books(
     background_tasks: BackgroundTasks = None,
 ):
     if req.action == "remetadata":
-        ids = list(dict.fromkeys(req.book_ids))
-        affected = 0
-        for bid in ids:
-            try:
-                asyncio.run(ingestion.remetadata_book(user, bid))
-                affected += 1
-            except (errors.NotFoundError, errors.ForbiddenError):
-                continue
-        return {"ok": True, "affected": affected}
+        return asyncio.run(ingestion.bulk_remetadata(user, req.book_ids))
     affected, scrobbles = library.bulk_books(
         user,
         req.book_ids,
@@ -1258,12 +1250,19 @@ def sources_queue_remove(job_id: int, user=UserDep):
     return download_queue.remove_queue_job(user["id"], job_id)
 
 
+def _cancel_active_job_task(job_id: int) -> None:
+    task = _ACTIVE_JOB_TASKS.get(job_id)
+    if task is not None and not task.done():
+        try:
+            task.get_loop().call_soon_threadsafe(task.cancel)
+        except RuntimeError:
+            pass
+
+
 @app.post("/api/sources/queue/{job_id}/cancel")
 def sources_queue_cancel(job_id: int, user=UserDep):
     res = download_queue.cancel_queue_job(user["id"], job_id)
-    task = _ACTIVE_JOB_TASKS.get(job_id)
-    if task is not None and not task.done():
-        task.cancel()
+    _cancel_active_job_task(job_id)
     return res
 
 
@@ -1391,9 +1390,7 @@ def zlib_queue_remove(job_id: int, user=UserDep):
 @app.post("/api/zlib/queue/{job_id}/cancel")
 def zlib_queue_cancel(job_id: int, user=UserDep):
     res = download_queue.cancel_queue_job(user["id"], job_id)
-    task = _ACTIVE_JOB_TASKS.get(job_id)
-    if task is not None and not task.done():
-        task.cancel()
+    _cancel_active_job_task(job_id)
     return res
 
 
@@ -1961,7 +1958,7 @@ async def admin_ai_test(req: AiTestReq | None = None, admin=AdminDep):
             api_key=req.api_key if req else None,
         )
     except ai.AIUnavailable as e:
-        raise HTTPException(400, str(e))
+        raise HTTPException(503, str(e))
 
 
 # ---------- admin: z-library account management ----------
@@ -2340,7 +2337,12 @@ async def download_worker(source_id: str | None = None, *, round_robin: bool = F
                 try:  # a poisoned job must fail alone, never kill the queue task
                     await task
                 except asyncio.CancelledError:
-                    if not download_queue.is_job_canceled(jid):
+                    if not task.done():
+                        task.cancel()
+                        with suppress(asyncio.CancelledError):
+                            await task
+                    curr = asyncio.current_task()
+                    if (curr is not None and curr.cancelling() > 0) or not download_queue.is_job_canceled(jid):
                         raise
                 except Exception as e:  # noqa: BLE001
                     if not download_queue.is_job_canceled(jid):

@@ -797,19 +797,20 @@ def search_library_for_ai(
         params["status"] = clean_status
     if clean_q:
         terms = services.fts_query(clean_q)
-        like_pat = f"%{clean_q.lower()}%"
+        escaped_q = services.escape_like(clean_q.lower())
+        like_pat = f"%{escaped_q}%"
         params["tag_like"] = like_pat
         if terms:
             where.append(
                 "(b.id IN (SELECT rowid FROM books_fts WHERE books_fts MATCH :q) "
-                "OR LOWER(COALESCE(m.tags, '')) LIKE :tag_like)"
+                "OR LOWER(COALESCE(m.tags, '')) LIKE :tag_like ESCAPE '\\')"
             )
             params["q"] = terms
         else:
             where.append(
-                "(LOWER(b.title) LIKE :tag_like OR LOWER(b.authors) LIKE :tag_like "
-                "OR LOWER(COALESCE(b.series, '')) LIKE :tag_like "
-                "OR LOWER(COALESCE(m.tags, '')) LIKE :tag_like)"
+                "(LOWER(b.title) LIKE :tag_like ESCAPE '\\' OR LOWER(b.authors) LIKE :tag_like ESCAPE '\\' "
+                "OR LOWER(COALESCE(b.series, '')) LIKE :tag_like ESCAPE '\\' "
+                "OR LOWER(COALESCE(m.tags, '')) LIKE :tag_like ESCAPE '\\')"
             )
 
     sql = f"""SELECT b.id, b.title, b.authors, b.series, b.series_index,

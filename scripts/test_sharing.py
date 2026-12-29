@@ -449,6 +449,27 @@ class SharingTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(con.execute("SELECT 1 FROM books WHERE id=?", (b2,)).fetchone())
             self.assertFalse(book_path(sha2, "epub", mkdir=False).exists())
 
+    async def test_recipient_removing_share_preserves_trashed_owner_collection(self):
+        bid = _mk_book("Trash Col Preserved", self.alice_id, "d" * 64)
+        async with self._client() as cx:
+            c = (await cx.post("/api/collections", headers=self.alice_hdrs, json={"name": "Alice Keep"})).json()
+            await cx.post(f"/api/collections/{c['id']}/books", headers=self.alice_hdrs, json={"book_id": bid})
+            await cx.post(f"/api/books/{bid}/share", headers=self.alice_hdrs, json={"username": "bob"})
+            # Bob also has a direct copy of the book (e.g. co-owner / recipient before trash)
+            with db.conn() as con:
+                con.execute("INSERT INTO user_books(user_id, book_id) VALUES(?, ?)", (self.bob_id, bid))
+            # Alice trashes the book (her collection_books row is preserved in Trash)
+            self.assertEqual((await cx.delete(f"/api/books/{bid}?trash=1", headers=self.alice_hdrs)).status_code, 200)
+            # Bob removes his copy of the book
+            self.assertEqual((await cx.delete(f"/api/books/{bid}", headers=self.bob_hdrs)).status_code, 200)
+            # Alice's collection_books row must STILL be preserved while book is in Trash
+            with db.conn() as con:
+                cb = con.execute(
+                    "SELECT 1 FROM collection_books WHERE collection_id=? AND book_id=?",
+                    (c["id"], bid),
+                ).fetchone()
+            self.assertIsNotNone(cb, "Alice's collection membership must survive while book is in Trash")
+
     async def test_recipient_can_leave_shared_collection(self):
         async with self._client() as cx:
             c = (await cx.post("/api/collections", headers=self.alice_hdrs, json={"name": "Leave Me"})).json()
@@ -589,6 +610,37 @@ class SharingTests(unittest.IsolatedAsyncioTestCase):
             )
             bob_col_b2 = (await cx.get(f"/api/collections/{c_bob['id']}", headers=self.bob_hdrs)).json()
             self.assertEqual([b["id"] for b in bob_col_b2["books"]], [b2])
+
+    async def test_revoke_book_share_preserves_trashed_owner_collection_membership(self):
+        bid = _mk_book("Alice Trashed Copy", self.alice_id, "d" * 64)
+        with db.conn() as con:
+            con.execute("INSERT INTO user_books(user_id, book_id) VALUES(?,?)", (self.bob_id, bid))
+        async with self._client() as cx:
+            c_alice = (await cx.post("/api/collections", headers=self.alice_hdrs, json={"name": "Alice Shelf"})).json()
+            self.assertEqual(
+                (await cx.post(f"/api/collections/{c_alice['id']}/books", headers=self.alice_hdrs, json={"book_id": bid})).status_code,
+                200,
+            )
+            # Alice moves her own copy to Trash, then Bob shares the book directly to Alice and revokes it
+            self.assertEqual(
+                (await cx.delete(f"/api/books/{bid}?trash=1", headers=self.alice_hdrs)).status_code,
+                200,
+            )
+            self.assertEqual(
+                (await cx.post(f"/api/books/{bid}/share", headers=self.bob_hdrs, json={"username": "alice"})).status_code,
+                200,
+            )
+            self.assertEqual(
+                (await cx.delete(f"/api/books/{bid}/shares/{self.alice_id}", headers=self.bob_hdrs)).status_code,
+                200,
+            )
+            # Restoring Alice's copy from Trash must retain her collection membership
+            self.assertEqual(
+                (await cx.post(f"/api/trash/{bid}/restore", headers=self.alice_hdrs)).status_code,
+                200,
+            )
+            alice_col = (await cx.get(f"/api/collections/{c_alice['id']}", headers=self.alice_hdrs)).json()
+            self.assertEqual([b["id"] for b in alice_col["books"]], [bid])
 
 
 if __name__ == "__main__":

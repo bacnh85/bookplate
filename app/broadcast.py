@@ -105,7 +105,7 @@ def resolve_recipients(
         {
             "user_id": u["id"],
             "username": u["username"],
-            "reason": "kindle_opt_out" if (target == "kindle" and u["id"] in opted_out_uids) else "no_address",
+            "reason": "kindle_opt_out" if (target in ("kindle", "both") and u["id"] in opted_out_uids) else "no_address",
         }
         for u in users
         if u["id"] not in covered_uids

@@ -860,6 +860,79 @@ class Phase4Tests(unittest.TestCase):
         self.assertEqual(b3["reread_count"], 2)  # preserved/summed reread_count
         self.assertEqual(len(self.client.get(f"/api/books/{bid3}/reads", headers=self.user_headers).json()), 1)
 
+    def test_12_review_fixes_koreader_and_ops(self):
+        import os
+        import time
+        from datetime import datetime, timezone
+        from app import ingest_watch, services
+
+        # KOReader converts explicit non-UTC offset timestamps in reading_progress to UTC
+        b_ko = self._upload_pdf(self.user_headers, "ko-tz.pdf", _make_pdf_bytes("KO TZ"))
+        with db.conn() as con:
+            con.execute(
+                "INSERT INTO reading_progress(user_id, book_id, cfi, pct, updated_at) VALUES(?, ?, 'p1', 42, '2026-05-01T12:00:00+02:00')",
+                (self.user["id"], b_ko["id"]),
+            )
+        expected_ts = int(datetime(2026, 5, 1, 10, 0, 0, tzinfo=timezone.utc).timestamp())
+        tok_ko = self.client.post("/api/tokens", headers=self.user_headers, json={"label": "KO-TZ"}).json()["token"]
+        r_ko_get = self.client.get(
+            f"/api/koreader/syncs/progress/{b_ko['md5']}",
+            headers={"x-auth-user": self.user["username"], "x-auth-key": tok_ko},
+        )
+        self.assertEqual(r_ko_get.status_code, 200)
+        self.assertEqual(r_ko_get.json()["timestamp"], expected_ts)
+
+        # KOReader rejects whitespace-only sync_key
+        r_ws = self.client.put("/api/koreader/config", headers=self.user_headers, json={"sync_key": "      "})
+        self.assertEqual(r_ws.status_code, 422)
+
+        # Ops diagnostics counts waiting_quota and processing jobs
+        with db.conn() as con:
+            con.execute(
+                "INSERT INTO download_jobs(user_id, zlib_id, title, source, status) VALUES(?, 'wq1', 'WQ', 'zlibrary', 'waiting_quota')",
+                (self.user["id"],),
+            )
+            con.execute(
+                "INSERT INTO download_jobs(user_id, zlib_id, title, source, status) VALUES(?, 'pr1', 'PR', 'zlibrary', 'processing')",
+                (self.user["id"],),
+            )
+        diag = self.client.get("/api/admin/diagnostics", headers=self.admin_headers)
+        self.assertEqual(diag.status_code, 200)
+        self.assertGreaterEqual(diag.json()["workers"]["download_queued"], 2)
+
+        # Audit log escapes SQL LIKE wildcards
+        services.log_audit(self.admin, "test.wildcard", "t_100%", "literal percent")
+        services.log_audit(self.admin, "test.other", "tx100z", "no wildcard")
+        r_aud = self.client.get("/api/admin/audit?q=t_100%25", headers=self.admin_headers)
+        self.assertEqual(r_aud.status_code, 200)
+        targets = [x["target"] for x in r_aud.json()]
+        self.assertIn("t_100%", targets)
+        self.assertNotIn("tx100z", targets)
+
+        # GC does not delete recently quarantined ingest/_failed/ files (5 min grace is too short)
+        # and keeps book + .err.json sidecar paired together.
+        failed_dir = ingest_watch.ingest_dir_path() / "_failed"
+        failed_dir.mkdir(parents=True, exist_ok=True)
+        book_f = failed_dir / "pair.epub"
+        err_f = failed_dir / "pair.epub.err.json"
+        book_f.write_bytes(b"broken")
+        err_f.write_text('{"error":"bad"}', encoding="utf-8")
+        # Make book 10 days old, sidecar 1 hour old -> pair must stay together!
+        old_t = time.time() - 10 * 86400
+        fresh_t = time.time() - 3600
+        os.utime(book_f, (old_t, old_t))
+        os.utime(err_f, (fresh_t, fresh_t))
+        gc_res = self.client.post("/api/admin/gc?dry_run=false", headers=self.admin_headers)
+        self.assertEqual(gc_res.status_code, 200)
+        self.assertTrue(book_f.exists(), "quarantined file paired with recent .err.json must not be deleted")
+        self.assertTrue(err_f.exists(), "quarantined .err.json must remain")
+        # Now age both past 7 days -> both deleted together
+        os.utime(err_f, (old_t, old_t))
+        gc_res2 = self.client.post("/api/admin/gc?dry_run=false", headers=self.admin_headers)
+        self.assertEqual(gc_res2.status_code, 200)
+        self.assertFalse(book_f.exists())
+        self.assertFalse(err_f.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

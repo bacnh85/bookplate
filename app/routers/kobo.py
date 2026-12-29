@@ -15,7 +15,7 @@ from fastapi import APIRouter, BackgroundTasks, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel
 
-from .. import auth, db, epub_tools, kobo as kobo_domain, oidc, reading_activity, services, settings
+from .. import auth, db, epub_tools, kobo as kobo_domain, library, oidc, reading_activity, services, settings
 from ..auth import UserDep
 from ..collections import evaluate_smart_shelf
 from ..storage import book_path, cover_path
@@ -258,7 +258,7 @@ def _book_metadata(b: dict, book_uuid: str, prefix: str, kepub_enabled: bool) ->
     else:
         fmt = ext
     fmt_label = {"kepub": "KEPUB", "epub": "EPUB3", "pdf": "PDF", "cbz": "CBZ"}.get(fmt, fmt.upper())
-    authors = [a.strip() for a in (b.get("authors") or "").split(",") if a.strip()]
+    authors = library.split_authors(b.get("authors") or "")
     categories = [c.strip() for c in (b.get("categories") or "").split(",") if c.strip()]
     year = b.get("year")
     pub_date = f"{int(year):04d}-01-01T00:00:00Z" if year else _kobo_ts(b.get("created_at"))
@@ -343,14 +343,6 @@ def _reading_state(b: dict, book_uuid: str, *, spent_minutes: float = 0.0) -> di
             "TimesStartedReading": 1 if kobo_status in ("Reading", "Finished") else 0,
         },
     }
-
-
-def _scope_is_missing(con: sqlite3.Connection, user_id: int, shelf_type: str, shelf_id: int | None) -> bool:
-    return kobo_domain.scope_is_missing(con, user_id, shelf_type, shelf_id)
-
-
-def _config_response(con: sqlite3.Connection, user_id: int) -> dict:
-    return kobo_domain.config_response(con, user_id)
 
 
 # ---------- Authenticated user config routes (/api/kobo/...) ----------
@@ -580,7 +572,11 @@ def kobo_library_sync(token: str, request: Request):
             elif not srow["archived"]:
                 prev_mfp = srow.get("meta_hash") or ""
                 meta_changed = bool(prev_mfp) and prev_mfp != mfp
-                baseline_ts = tok_ts or cfg.get("last_sync_at") or srow["synced_at"] or ""
+                row_synced_at = srow["synced_at"] or ""
+                if row_synced_at and tok_ts:
+                    baseline_ts = max(row_synced_at, tok_ts)
+                else:
+                    baseline_ts = row_synced_at or tok_ts or cfg.get("last_sync_at") or ""
                 prog_ts = b.get("progress_updated_at") or ""
                 meta_ts = b.get("meta_updated_at") or ""
                 prev_fp = tok_fps.get(bid)
