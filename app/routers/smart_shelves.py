@@ -27,8 +27,8 @@ class SmartShelfPreviewReq(BaseModel):
 
 
 @router.get("/smart-shelves")
-def list_smart_shelves(user=UserDep):
-    return collections.list_smart_shelves(user["id"])
+def list_smart_shelves(include_counts: int = 0, user=UserDep):
+    return collections.list_smart_shelves(user["id"], include_counts=bool(include_counts))
 
 
 @router.post("/smart-shelves/preview")

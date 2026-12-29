@@ -391,6 +391,86 @@ class Phase3Tests(unittest.TestCase):
             self.assertIsNotNone(con.execute("SELECT 1 FROM books WHERE id=?", (owned_bid,)).fetchone())
             self.assertIsNotNone(con.execute("SELECT 1 FROM books WHERE id=?", (other_bid,)).fetchone())
 
+    def test_bulk_collection_remove_tags_group_and_remetadata(self):
+        bids = []
+        with db.conn() as con:
+            for i in range(3):
+                sha = f"b{i}" * 32
+                storage.book_path(sha, "epub").write_bytes(b"data")
+                bid = con.execute(
+                    "INSERT INTO books(sha256, ext, size, title, added_by) VALUES(?,?,?,?,?)",
+                    (sha, "epub", 4, f"Bulk Extra {i}", self.u1["id"]),
+                ).lastrowid
+                con.execute("INSERT INTO user_books(user_id, book_id) VALUES(?,?)", (self.u1["id"], bid))
+                bids.append(bid)
+
+        # collection_add + collection_remove
+        cid = main.create_collection(main.CollectionReq(name="BulkRmCol"), user=self.u1)["id"]
+        main.bulk_books(main.BulkBooksReq(book_ids=bids, action="collection_add", collection_id=cid), user=self.u1)
+        out_rm = main.bulk_books(
+            main.BulkBooksReq(book_ids=bids[:2], action="collection_remove", collection_id=cid),
+            user=self.u1,
+        )
+        self.assertEqual(out_rm, {"ok": True, "affected": 2})
+        with db.conn() as con:
+            rem = [r["book_id"] for r in con.execute("SELECT book_id FROM collection_books WHERE collection_id=?", (cid,))]
+        self.assertEqual(rem, [bids[2]])
+
+        # tag_add + tag_remove (case-insensitive dedup + removal)
+        out_ta = main.bulk_books(
+            main.BulkBooksReq(book_ids=bids[:2], action="tag_add", tag="sci-fi, classic"),
+            user=self.u1,
+        )
+        self.assertEqual(out_ta, {"ok": True, "affected": 2})
+        out_ta2 = main.bulk_books(
+            main.BulkBooksReq(book_ids=[bids[0]], action="tag_add", tag="SCI-FI, favorite"),
+            user=self.u1,
+        )
+        self.assertEqual(out_ta2, {"ok": True, "affected": 1})
+        with db.conn() as con:
+            t0 = con.execute("SELECT tags FROM user_book_meta WHERE user_id=? AND book_id=?", (self.u1["id"], bids[0])).fetchone()["tags"]
+            t1 = con.execute("SELECT tags FROM user_book_meta WHERE user_id=? AND book_id=?", (self.u1["id"], bids[1])).fetchone()["tags"]
+        self.assertEqual({t.strip().lower() for t in t0.split(",")}, {"sci-fi", "classic", "favorite"})
+        self.assertEqual({t.strip().lower() for t in t1.split(",")}, {"sci-fi", "classic"})
+
+        out_tr = main.bulk_books(
+            main.BulkBooksReq(book_ids=bids[:2], action="tag_remove", tag="Classic"),
+            user=self.u1,
+        )
+        self.assertEqual(out_tr, {"ok": True, "affected": 2})
+        with db.conn() as con:
+            t0r = con.execute("SELECT tags FROM user_book_meta WHERE user_id=? AND book_id=?", (self.u1["id"], bids[0])).fetchone()["tags"]
+            t1r = con.execute("SELECT tags FROM user_book_meta WHERE user_id=? AND book_id=?", (self.u1["id"], bids[1])).fetchone()["tags"]
+        self.assertEqual({t.strip().lower() for t in t0r.split(",")}, {"sci-fi", "favorite"})
+        self.assertEqual({t.strip().lower() for t in t1r.split(",")}, {"sci-fi"})
+
+        # group (link as editions)
+        out_grp = main.bulk_books(
+            main.BulkBooksReq(book_ids=bids[:2], action="group"),
+            user=self.u1,
+        )
+        self.assertEqual(out_grp, {"ok": True, "affected": 2})
+        with db.conn() as con:
+            gids = [
+                r["work_group_id"]
+                for r in con.execute("SELECT work_group_id FROM books WHERE id IN (?,?)", (bids[0], bids[1]))
+            ]
+        self.assertTrue(gids[0])
+        self.assertEqual(gids[0], gids[1])
+
+        # group with fewer than 2 books raises HTTPException 400
+        with self.assertRaises(main.HTTPException) as ctx:
+            main.bulk_books(main.BulkBooksReq(book_ids=[bids[0]], action="group"), user=self.u1)
+        self.assertEqual(ctx.exception.status_code, 400)
+
+        # remetadata
+        with mock.patch("app.ingestion.remetadata_book", mock.AsyncMock(return_value={"changed": ["description"]})):
+            out_re = main.bulk_books(
+                main.BulkBooksReq(book_ids=bids[:2], action="remetadata"),
+                user=self.u1,
+            )
+        self.assertEqual(out_re, {"ok": True, "affected": 2})
+
 
 if __name__ == "__main__":
     unittest.main()

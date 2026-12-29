@@ -35,10 +35,14 @@ def list_books(
                   WHERE b.id IN ({services.visible_book_ids_sql(':uid')})"""
     params: dict = {"uid": user_id}
     if q.strip():
-        terms = services.fts_query(q)
-        if terms:
-            base_sql += " AND b.id IN (SELECT rowid FROM books_fts WHERE books_fts MATCH :q)"
-            params["q"] = terms
+        for i, term in enumerate(services.fts_terms(q)):
+            pname = f"q{i}"
+            base_sql += (
+                f" AND (b.id IN (SELECT rowid FROM books_fts WHERE books_fts MATCH :{pname})"
+                f" OR b.id IN (SELECT book_id FROM user_book_meta_fts"
+                f" WHERE user_id=:uid AND user_book_meta_fts MATCH :{pname}))"
+            )
+            params[pname] = term
     select_cols = f"""SELECT b.*, EXISTS(SELECT 1 FROM user_books ub
                          WHERE ub.user_id=:uid AND ub.book_id=b.id AND ub.deleted_at IS NULL) AS own,
                      EXISTS(SELECT 1 FROM shares s WHERE s.book_id=b.id AND s.to_user=:uid) AS direct_shared,

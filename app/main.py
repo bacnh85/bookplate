@@ -890,9 +890,10 @@ def revoke_book_share(book_id: int, target_user_id: int, user=UserDep):
 
 class BulkBooksReq(BaseModel):
     book_ids: list[int] = Field(min_length=1, max_length=200)
-    action: str = Field(pattern="^(status|delete|collection_add)$")
+    action: str = Field(pattern="^(status|delete|collection_add|collection_remove|tag_add|tag_remove|remetadata|group)$")
     status: str | None = Field(default=None, pattern="^(want|reading|read|dnf)$")
     collection_id: int | None = None
+    tag: str | None = Field(default=None, max_length=200)
 
 
 @app.post("/api/books/bulk")
@@ -902,12 +903,38 @@ def bulk_books(
     background_tasks: BackgroundTasks = None,
 ):
     ids = list(dict.fromkeys(req.book_ids))
+    if req.action == "group":
+        if len(ids) < 2:
+            raise HTTPException(400, "select at least two books to link as editions")
+        linked = 0
+        for other_id in ids[1:]:
+            try:
+                library.group_books(user, ids[0], other_id)
+                linked += 1
+            except (errors.NotFoundError, errors.ForbiddenError):
+                continue
+        return {"ok": True, "affected": linked + 1 if linked else 0}
+    if req.action == "remetadata":
+        affected = 0
+        for bid in ids:
+            try:
+                asyncio.run(ingestion.remetadata_book(user, bid))
+                affected += 1
+            except (errors.NotFoundError, errors.ForbiddenError):
+                continue
+        return {"ok": True, "affected": affected}
+    target_tags: list[str] = []
+    if req.action in ("tag_add", "tag_remove"):
+        norm_in = services.normalize_tags(req.tag or "")
+        if not norm_in:
+            raise HTTPException(400, "tag is required")
+        target_tags = [t.strip() for t in norm_in.split(",") if t.strip()]
     unlink_targets: list[Path] = []
     scrobbles: list[reading_activity.ScrobblePayload] = []
     affected = 0
     with db.conn() as con:
         col = None
-        if req.action == "collection_add":
+        if req.action in ("collection_add", "collection_remove"):
             if req.collection_id is None:
                 raise HTTPException(400, "collection_id is required")
             col = collections.editable_collection(con, req.collection_id, user["id"])
@@ -922,6 +949,33 @@ def bulk_books(
                 affected += 1
                 if res.scrobble is not None:
                     scrobbles.append(res.scrobble)
+            elif req.action in ("tag_add", "tag_remove"):
+                if not services.book_visible(con, user["id"], bid):
+                    continue
+                row = con.execute(
+                    "SELECT tags FROM user_book_meta WHERE user_id=? AND book_id=?",
+                    (user["id"], bid),
+                ).fetchone()
+                cur_norm = services.normalize_tags(row["tags"] if row else "")
+                cur_list = [t.strip() for t in cur_norm.split(",") if t.strip()] if cur_norm else []
+                if req.action == "tag_add":
+                    seen = {t.lower() for t in cur_list}
+                    for t in target_tags:
+                        if t.lower() not in seen:
+                            cur_list.append(t)
+                            seen.add(t.lower())
+                else:
+                    drop = {t.lower() for t in target_tags}
+                    cur_list = [t for t in cur_list if t.lower() not in drop]
+                try:
+                    res = reading_activity.update_book_meta(
+                        user["id"], bid, tags=", ".join(cur_list), con=con
+                    )
+                except reading_activity.BookNotVisibleError:
+                    continue
+                affected += 1
+                if res.scrobble is not None:
+                    scrobbles.append(res.scrobble)
             elif req.action == "collection_add":
                 if not services.book_visible(con, user["id"], bid):
                     continue
@@ -930,6 +984,13 @@ def bulk_books(
                 con.execute("INSERT OR IGNORE INTO collection_books(collection_id, book_id) VALUES(?,?)",
                             (req.collection_id, bid))
                 affected += 1
+            elif req.action == "collection_remove":
+                cur = con.execute(
+                    "DELETE FROM collection_books WHERE collection_id=? AND book_id=?",
+                    (req.collection_id, bid),
+                )
+                if cur.rowcount:
+                    affected += 1
             elif req.action == "delete":
                 try:
                     unlink_targets.extend(

@@ -74,6 +74,11 @@ def from_epub(path: Path, meta: dict) -> None:
     meta["language"] = dc("language").strip()
     meta["description"] = re.sub(r"<[^>]+>", "", dc("description")).strip()
     meta["categories"] = ", ".join(s[0] for s in book.get_metadata("DC", "subject"))
+    date_raw = dc("date").strip()
+    if m_yr := re.search(r"\b(\d{4})\b", date_raw):
+        yv = int(m_yr.group(1))
+        if 0 < yv < 3000:
+            meta["year"] = yv
     for val, attrs in book.get_metadata("DC", "identifier"):
         v = str(val).replace("urn:isbn:", "").replace("-", "").strip()
         scheme = attrs.get("scheme", "").lower() if isinstance(attrs, dict) else ""
@@ -724,11 +729,13 @@ async def search_candidates(query: str, isbn: str = "", author: str = "", limit:
 
 
 def _fill(meta: dict, got: dict) -> None:
-    for k in ("title", "authors", "isbn", "language", "categories", "description"):
+    for k in ("title", "authors", "isbn", "language", "categories", "description", "series"):
         if not meta.get(k) and got.get(k):
             meta[k] = str(got[k]).strip()
     if meta.get("year") is None and got.get("year"):
         meta["year"] = got["year"]
+    if meta.get("series_index") is None and got.get("series_index") is not None:
+        meta["series_index"] = got["series_index"]
 
 
 def _incomplete(meta: dict) -> bool:
@@ -736,10 +743,18 @@ def _incomplete(meta: dict) -> bool:
 
 
 async def enrich(meta: dict) -> None:
-    """Fill missing fields from Google Books, then OpenLibrary; fetch a cover if needed."""
-    got = await _google(meta["title"], meta["authors"]) or {}
-    _fill(meta, got)
-    cover_url = got.get("cover_url")
+    """Fill missing fields from Hardcover (when configured), Google Books, then OpenLibrary; fetch a cover if needed."""
+    cover_url: str | None = None
+    if settings.get("hardcover.api_key").strip():
+        q = f"{meta.get('title') or ''} {meta.get('authors') or ''}".strip()
+        hc_hits = await _hardcover_search(q, isbn=meta.get("isbn") or "", limit=1) or []
+        if hc_hits:
+            _fill(meta, hc_hits[0])
+            cover_url = hc_hits[0].get("cover_url") or cover_url
+    if _incomplete(meta) or meta.get("cover") is None:
+        got = await _google(meta["title"], meta["authors"]) or {}
+        _fill(meta, got)
+        cover_url = cover_url or got.get("cover_url")
     if _incomplete(meta) or meta.get("cover") is None:
         got2 = await _openlibrary(meta["title"], meta["authors"]) or {}
         _fill(meta, got2)

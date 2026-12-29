@@ -389,21 +389,42 @@ CREATE TABLE IF NOT EXISTS kobo_synced_books(
   PRIMARY KEY(user_id, book_id)
 );
 CREATE VIRTUAL TABLE IF NOT EXISTS books_fts USING fts5(
-  title, authors, categories, isbn, series, description, content='books', content_rowid='id'
+  title, authors, categories, isbn, series, description, language, year, ext,
+  content='books', content_rowid='id'
 );
 CREATE TRIGGER IF NOT EXISTS books_fts_ai AFTER INSERT ON books BEGIN
-  INSERT INTO books_fts(rowid, title, authors, categories, isbn, series, description)
-  VALUES (new.id, new.title, new.authors, new.categories, new.isbn, COALESCE(new.series, ''), new.description);
+  INSERT INTO books_fts(rowid, title, authors, categories, isbn, series, description, language, year, ext)
+  VALUES (new.id, new.title, new.authors, new.categories, new.isbn, COALESCE(new.series, ''), new.description,
+          COALESCE(new.language, ''), COALESCE(CAST(new.year AS TEXT), ''), COALESCE(new.ext, ''));
 END;
 CREATE TRIGGER IF NOT EXISTS books_fts_ad AFTER DELETE ON books BEGIN
-  INSERT INTO books_fts(books_fts, rowid, title, authors, categories, isbn, series, description)
-  VALUES('delete', old.id, old.title, old.authors, old.categories, old.isbn, COALESCE(old.series, ''), old.description);
+  INSERT INTO books_fts(books_fts, rowid, title, authors, categories, isbn, series, description, language, year, ext)
+  VALUES('delete', old.id, old.title, old.authors, old.categories, old.isbn, COALESCE(old.series, ''), old.description,
+         COALESCE(old.language, ''), COALESCE(CAST(old.year AS TEXT), ''), COALESCE(old.ext, ''));
 END;
 CREATE TRIGGER IF NOT EXISTS books_fts_au AFTER UPDATE ON books BEGIN
-  INSERT INTO books_fts(books_fts, rowid, title, authors, categories, isbn, series, description)
-  VALUES('delete', old.id, old.title, old.authors, old.categories, old.isbn, COALESCE(old.series, ''), old.description);
-  INSERT INTO books_fts(rowid, title, authors, categories, isbn, series, description)
-  VALUES (new.id, new.title, new.authors, new.categories, new.isbn, COALESCE(new.series, ''), new.description);
+  INSERT INTO books_fts(books_fts, rowid, title, authors, categories, isbn, series, description, language, year, ext)
+  VALUES('delete', old.id, old.title, old.authors, old.categories, old.isbn, COALESCE(old.series, ''), old.description,
+         COALESCE(old.language, ''), COALESCE(CAST(old.year AS TEXT), ''), COALESCE(old.ext, ''));
+  INSERT INTO books_fts(rowid, title, authors, categories, isbn, series, description, language, year, ext)
+  VALUES (new.id, new.title, new.authors, new.categories, new.isbn, COALESCE(new.series, ''), new.description,
+          COALESCE(new.language, ''), COALESCE(CAST(new.year AS TEXT), ''), COALESCE(new.ext, ''));
+END;
+CREATE VIRTUAL TABLE IF NOT EXISTS user_book_meta_fts USING fts5(
+  user_id UNINDEXED, book_id UNINDEXED, tags, review
+);
+CREATE TRIGGER IF NOT EXISTS user_book_meta_fts_ai AFTER INSERT ON user_book_meta BEGIN
+  DELETE FROM user_book_meta_fts WHERE user_id=new.user_id AND book_id=new.book_id;
+  INSERT INTO user_book_meta_fts(user_id, book_id, tags, review)
+  VALUES (new.user_id, new.book_id, COALESCE(new.tags, ''), COALESCE(new.review, ''));
+END;
+CREATE TRIGGER IF NOT EXISTS user_book_meta_fts_ad AFTER DELETE ON user_book_meta BEGIN
+  DELETE FROM user_book_meta_fts WHERE user_id=old.user_id AND book_id=old.book_id;
+END;
+CREATE TRIGGER IF NOT EXISTS user_book_meta_fts_au AFTER UPDATE OF tags, review ON user_book_meta BEGIN
+  DELETE FROM user_book_meta_fts WHERE user_id=old.user_id AND book_id=old.book_id;
+  INSERT INTO user_book_meta_fts(user_id, book_id, tags, review)
+  VALUES (new.user_id, new.book_id, COALESCE(new.tags, ''), COALESCE(new.review, ''));
 END;
 CREATE VIRTUAL TABLE IF NOT EXISTS annotations_fts USING fts5(
   text, note, tags, source_title, source_authors, content='annotations', content_rowid='id'
@@ -511,6 +532,7 @@ def init() -> None:
         }
         had_anno_fts = "annotations_fts" in existing_tables
         had_vocab_fts = "vocab_fts" in existing_tables
+        had_ubm_fts = "user_book_meta_fts" in existing_tables
         c.executescript(SCHEMA)
         # pre-existing DBs: CREATE TABLE IF NOT EXISTS won't add new columns
         cols = {r["name"] for r in c.execute("PRAGMA table_info(download_jobs)")}
@@ -712,31 +734,62 @@ def init() -> None:
             if "reread_count" not in ubm_cols:
                 c.execute("ALTER TABLE user_book_meta ADD COLUMN reread_count INTEGER NOT NULL DEFAULT 0")
         fts_cols = {r["name"] for r in c.execute("PRAGMA table_info(books_fts)")}
-        if not {"series", "description"}.issubset(fts_cols):
+        if not {"series", "description", "language", "year", "ext"}.issubset(fts_cols):
             for stmt in (
                 "DROP TRIGGER IF EXISTS books_fts_ai",
                 "DROP TRIGGER IF EXISTS books_fts_ad",
                 "DROP TRIGGER IF EXISTS books_fts_au",
                 "DROP TABLE IF EXISTS books_fts",
                 """CREATE VIRTUAL TABLE books_fts USING fts5(
-                   title, authors, categories, isbn, series, description,
+                   title, authors, categories, isbn, series, description, language, year, ext,
                    content='books', content_rowid='id')""",
                 """CREATE TRIGGER books_fts_ai AFTER INSERT ON books BEGIN
-                   INSERT INTO books_fts(rowid, title, authors, categories, isbn, series, description)
+                   INSERT INTO books_fts(rowid, title, authors, categories, isbn, series, description, language, year, ext)
                    VALUES (new.id, new.title, new.authors, new.categories, new.isbn,
-                           COALESCE(new.series, ''), new.description); END""",
+                           COALESCE(new.series, ''), new.description,
+                           COALESCE(new.language, ''), COALESCE(CAST(new.year AS TEXT), ''), COALESCE(new.ext, '')); END""",
                 """CREATE TRIGGER books_fts_ad AFTER DELETE ON books BEGIN
-                   INSERT INTO books_fts(books_fts, rowid, title, authors, categories, isbn, series, description)
+                   INSERT INTO books_fts(books_fts, rowid, title, authors, categories, isbn, series, description, language, year, ext)
                    VALUES('delete', old.id, old.title, old.authors, old.categories, old.isbn,
-                           COALESCE(old.series, ''), old.description); END""",
+                           COALESCE(old.series, ''), old.description,
+                           COALESCE(old.language, ''), COALESCE(CAST(old.year AS TEXT), ''), COALESCE(old.ext, '')); END""",
                 """CREATE TRIGGER books_fts_au AFTER UPDATE ON books BEGIN
-                   INSERT INTO books_fts(books_fts, rowid, title, authors, categories, isbn, series, description)
+                   INSERT INTO books_fts(books_fts, rowid, title, authors, categories, isbn, series, description, language, year, ext)
                    VALUES('delete', old.id, old.title, old.authors, old.categories, old.isbn,
-                           COALESCE(old.series, ''), old.description);
-                   INSERT INTO books_fts(rowid, title, authors, categories, isbn, series, description)
+                           COALESCE(old.series, ''), old.description,
+                           COALESCE(old.language, ''), COALESCE(CAST(old.year AS TEXT), ''), COALESCE(old.ext, ''));
+                   INSERT INTO books_fts(rowid, title, authors, categories, isbn, series, description, language, year, ext)
                    VALUES (new.id, new.title, new.authors, new.categories, new.isbn,
-                           COALESCE(new.series, ''), new.description); END""",
+                           COALESCE(new.series, ''), new.description,
+                           COALESCE(new.language, ''), COALESCE(CAST(new.year AS TEXT), ''), COALESCE(new.ext, '')); END""",
                 "INSERT INTO books_fts(books_fts) VALUES('rebuild')",
+            ):
+                c.execute(stmt)
+        # Ensure user_book_meta_fts exists and stays synced for per-user tag/review search
+        umfts_cols = {r["name"] for r in c.execute("PRAGMA table_info(user_book_meta_fts)")}
+        expected_umfts = {"user_id", "book_id", "tags", "review"}
+        if not expected_umfts.issubset(umfts_cols) or not had_ubm_fts:
+            for stmt in (
+                "DROP TRIGGER IF EXISTS user_book_meta_fts_ai",
+                "DROP TRIGGER IF EXISTS user_book_meta_fts_ad",
+                "DROP TRIGGER IF EXISTS user_book_meta_fts_au",
+                "DROP TABLE IF EXISTS user_book_meta_fts",
+                """CREATE VIRTUAL TABLE user_book_meta_fts USING fts5(
+                   user_id UNINDEXED, book_id UNINDEXED, tags, review)""",
+                """CREATE TRIGGER user_book_meta_fts_ai AFTER INSERT ON user_book_meta BEGIN
+                   DELETE FROM user_book_meta_fts WHERE user_id=new.user_id AND book_id=new.book_id;
+                   INSERT INTO user_book_meta_fts(user_id, book_id, tags, review)
+                   VALUES (new.user_id, new.book_id, COALESCE(new.tags, ''), COALESCE(new.review, '')); END""",
+                """CREATE TRIGGER user_book_meta_fts_ad AFTER DELETE ON user_book_meta BEGIN
+                   DELETE FROM user_book_meta_fts WHERE user_id=old.user_id AND book_id=old.book_id; END""",
+                """CREATE TRIGGER user_book_meta_fts_au AFTER UPDATE OF tags, review ON user_book_meta BEGIN
+                   DELETE FROM user_book_meta_fts WHERE user_id=old.user_id AND book_id=old.book_id;
+                   INSERT INTO user_book_meta_fts(user_id, book_id, tags, review)
+                   VALUES (new.user_id, new.book_id, COALESCE(new.tags, ''), COALESCE(new.review, '')); END""",
+                """INSERT INTO user_book_meta_fts(user_id, book_id, tags, review)
+                   SELECT user_id, book_id, COALESCE(tags, ''), COALESCE(review, '')
+                   FROM user_book_meta
+                   WHERE COALESCE(tags, '') != '' OR COALESCE(review, '') != ''""",
             ):
                 c.execute(stmt)
         # Ensure annotations_fts exists and stays synced after legacy rebuild/alter

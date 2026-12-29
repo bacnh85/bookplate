@@ -191,8 +191,8 @@ def fts_term(t: str) -> str:
     return '"' + t.replace('"', '""') + '"*'
 
 
-def fts_query(q: str) -> str:
-    """Build an FTS5 query preserving "quoted phrases" while escaping raw terms."""
+def fts_terms(q: str) -> list[str]:
+    """Split a query into individual FTS5 terms preserving quoted phrases."""
     q = (q or "").replace("\x00", "")
     parts: list[str] = []
     for phrase, tok in re.findall(r'"([^"]+)"|(\S+)', q):
@@ -204,7 +204,12 @@ def fts_query(q: str) -> str:
             clean = tok.strip('"').strip()
             if clean:
                 parts.append(fts_term(clean))
-    return " AND ".join(parts)
+    return parts
+
+
+def fts_query(q: str) -> str:
+    """Build an FTS5 query preserving "quoted phrases" while escaping raw terms."""
+    return " AND ".join(fts_terms(q))
 
 
 def parse_locked_fields(raw: str | None) -> list[str]:

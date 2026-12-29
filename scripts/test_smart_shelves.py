@@ -245,12 +245,15 @@ class SmartShelfAndAuthorTests(unittest.TestCase):
         self.assertEqual(eval_ids("all", [{"field": "status", "op": "eq", "value": "reading"}])[0], [b2])
         self.assertEqual(set(eval_ids("all", [{"field": "status", "op": "neq", "value": "read"}])[0]), {b2, b3, b_shared})
 
-        # rating gte/lte/eq/gt/lt (including 0 / unrated)
+        # rating gte/lte/eq/gt/lt: NULL rating is NOT treated as 0 on <= / <
         self.assertEqual(eval_ids("all", [{"field": "rating", "op": "gte", "value": 5}])[0], [b1])
         self.assertEqual(set(eval_ids("all", [{"field": "rating", "op": "gt", "value": 3}])[0]), {b1, b2})
         self.assertEqual(set(eval_ids("all", [{"field": "rating", "op": "eq", "value": 0}])[0]), {b3, b_shared})
-        self.assertEqual(set(eval_ids("all", [{"field": "rating", "op": "lte", "value": 4}])[0]), {b2, b3, b_shared})
-        self.assertEqual(set(eval_ids("all", [{"field": "rating", "op": "lt", "value": 4}])[0]), {b3, b_shared})
+        self.assertEqual(eval_ids("all", [{"field": "rating", "op": "eq", "value": 4}])[0], [b2])
+        self.assertEqual(eval_ids("all", [{"field": "rating", "op": "lte", "value": 4}])[0], [b2])
+        self.assertEqual(eval_ids("all", [{"field": "rating", "op": "lt", "value": 4}])[0], [])
+        self.assertEqual(set(eval_ids("all", [{"field": "rating", "op": "is_empty"}])[0]), {b3, b_shared})
+        self.assertEqual(set(eval_ids("all", [{"field": "rating", "op": "is_set"}])[0]), {b1, b2})
 
         # ext eq & in (list and comma string)
         self.assertEqual(eval_ids("all", [{"field": "ext", "op": "eq", "value": "PDF"}])[0], [b2])
@@ -284,8 +287,58 @@ class SmartShelfAndAuthorTests(unittest.TestCase):
         self.assertEqual(set(eval_ids("all", [{"field": "added_days", "op": "lte", "value": 15}])[0]), {b1, b3, b_shared})
         self.assertEqual(eval_ids("all", [{"field": "added_days", "op": "gte", "value": 30}])[0], [b2])
 
-        # tags contains
+        # tags contains / not_contains / exact eq & neq / is_empty / is_set
         self.assertEqual(eval_ids("all", [{"field": "tags", "op": "contains", "value": "FAVORITE"}])[0], [b1])
+        self.assertEqual(eval_ids("all", [{"field": "tags", "op": "eq", "value": "favorite"}])[0], [b1])
+        self.assertEqual(eval_ids("all", [{"field": "tags", "op": "eq", "value": "fav"}])[0], [])
+        self.assertEqual(set(eval_ids("all", [{"field": "tags", "op": "neq", "value": "favorite"}])[0]), {b2, b3, b_shared})
+        self.assertEqual(set(eval_ids("all", [{"field": "tags", "op": "not_contains", "value": "fav"}])[0]), {b2, b3, b_shared})
+        self.assertEqual(set(eval_ids("all", [{"field": "tags", "op": "is_empty"}])[0]), {b3, b_shared})
+        self.assertEqual(set(eval_ids("all", [{"field": "tags", "op": "is_set"}])[0]), {b1, b2})
+
+        # title, authors/categories/series/language not_contains & is_empty
+        self.assertEqual(eval_ids("all", [{"field": "title", "op": "contains", "value": "petit"}])[0], [b3])
+        self.assertEqual(set(eval_ids("all", [{"field": "title", "op": "not_contains", "value": "dune"}])[0]), {b2, b3, b_shared})
+        self.assertEqual(eval_ids("all", [{"field": "title", "op": "eq", "value": "dune"}])[0], [b1])
+        self.assertEqual(set(eval_ids("all", [{"field": "authors", "op": "not_contains", "value": "herbert"}])[0]), {b2, b3, b_shared})
+        self.assertEqual(set(eval_ids("all", [{"field": "categories", "op": "not_contains", "value": "science"}])[0]), {b3, b_shared})
+        self.assertEqual(set(eval_ids("all", [{"field": "series", "op": "not_contains", "value": "dune"}])[0]), {b2, b3, b_shared})
+        self.assertEqual(set(eval_ids("all", [{"field": "language", "op": "neq", "value": "en"}])[0]), {b2, b3})
+        self.assertEqual(eval_ids("all", [{"field": "language", "op": "not_contains", "value": "en"}])[0], [b3])
+
+        # ownership, in_collection, has_highlights, reread_count, started_at, finished_at
+        with db.conn() as con:
+            cid = con.execute("INSERT INTO collections(user_id, name) VALUES(?,?)", (uid, "SciFi Picks")).lastrowid
+            con.execute("INSERT INTO collection_books(collection_id, book_id) VALUES(?,?)", (cid, b1))
+            con.execute(
+                "INSERT INTO annotations(user_id, book_id, cfi, text) VALUES(?,?,?,?)",
+                (uid, b1, "epubcfi(/6/2)", "Fear is the mind-killer."),
+            )
+            con.execute(
+                "UPDATE user_book_meta SET reread_count=2, started_at='2026-01-10', finished_at='2026-01-20' WHERE user_id=? AND book_id=?",
+                (uid, b1),
+            )
+            con.execute(
+                "UPDATE user_book_meta SET started_at='2026-02-01' WHERE user_id=? AND book_id=?",
+                (uid, b2),
+            )
+        self.assertEqual(set(eval_ids("all", [{"field": "ownership", "op": "eq", "value": "owned"}])[0]), {b1, b2, b3})
+        self.assertEqual(eval_ids("all", [{"field": "ownership", "op": "eq", "value": "shared"}])[0], [b_shared])
+        self.assertEqual(eval_ids("all", [{"field": "ownership", "op": "neq", "value": "owned"}])[0], [b_shared])
+        self.assertEqual(eval_ids("all", [{"field": "in_collection", "op": "is_set"}])[0], [b1])
+        self.assertEqual(set(eval_ids("all", [{"field": "in_collection", "op": "is_empty"}])[0]), {b2, b3, b_shared})
+        self.assertEqual(eval_ids("all", [{"field": "in_collection", "op": "eq", "value": str(cid)}])[0], [b1])
+        self.assertEqual(eval_ids("all", [{"field": "in_collection", "op": "eq", "value": "scifi picks"}])[0], [b1])
+        self.assertEqual(set(eval_ids("all", [{"field": "in_collection", "op": "neq", "value": str(cid)}])[0]), {b2, b3, b_shared})
+        self.assertEqual(eval_ids("all", [{"field": "has_highlights", "op": "eq", "value": True}])[0], [b1])
+        self.assertEqual(set(eval_ids("all", [{"field": "has_highlights", "op": "eq", "value": False}])[0]), {b2, b3, b_shared})
+        self.assertEqual(eval_ids("all", [{"field": "reread_count", "op": "gte", "value": 1}])[0], [b1])
+        self.assertEqual(set(eval_ids("all", [{"field": "reread_count", "op": "eq", "value": 0}])[0]), {b2, b3, b_shared})
+        self.assertEqual(eval_ids("all", [{"field": "started_at", "op": "gte", "value": "2026-02-01"}])[0], [b2])
+        self.assertEqual(set(eval_ids("all", [{"field": "started_at", "op": "is_set"}])[0]), {b1, b2})
+        self.assertEqual(set(eval_ids("all", [{"field": "started_at", "op": "is_empty"}])[0]), {b3, b_shared})
+        self.assertEqual(eval_ids("all", [{"field": "finished_at", "op": "eq", "value": "2026-01-20"}])[0], [b1])
+        self.assertEqual(eval_ids("all", [{"field": "finished_at", "op": "is_set"}])[0], [b1])
 
         # match "any" vs "all"
         self.assertEqual(
@@ -489,6 +542,28 @@ class SmartShelfAndAuthorTests(unittest.TestCase):
         self.assertEqual(hub_slash.status_code, 200, hub_slash.text)
         self.assertEqual(hub_slash.json()["name"], "AC/DC")
         self.assertEqual([b["id"] for b in hub_slash.json()["standalone"]], [b_slash])
+
+    def test_07_list_smart_shelves_skips_evaluation_unless_include_counts(self):
+        from unittest.mock import patch
+        from app import collections
+
+        uid = self.u1["id"]
+        _seed_book(uid, "c" * 63 + "1", title="Counted", ext="epub")
+        self.client.post(
+            "/api/smart-shelves",
+            headers=self.h1,
+            json={"name": "All EPUBs", "rules": {"match": "all", "rules": [{"field": "ext", "op": "eq", "value": "epub"}]}},
+        )
+        with patch.object(collections, "evaluate_smart_shelf", wraps=collections.evaluate_smart_shelf) as spy:
+            r_fast = self.client.get("/api/smart-shelves", headers=self.h1)
+            self.assertEqual(r_fast.status_code, 200)
+            self.assertEqual(spy.call_count, 0)
+            self.assertIsNone(r_fast.json()[0]["book_count"])
+
+            r_cnt = self.client.get("/api/smart-shelves?include_counts=1", headers=self.h1)
+            self.assertEqual(r_cnt.status_code, 200)
+            self.assertEqual(spy.call_count, 1)
+            self.assertEqual(r_cnt.json()[0]["book_count"], 1)
 
 
 if __name__ == "__main__":

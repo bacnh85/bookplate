@@ -835,5 +835,161 @@ class WorkGroupAndAuthorSplittingTests(unittest.TestCase):
         self.assertEqual(u_pdf["rating"], 4)
 
 
+class PersonalTagAndMetadataSearchTests(unittest.TestCase):
+    def test_search_matches_personal_tags_reviews_language_year_and_ext_per_user(self):
+        from app import reading_activity
+
+        alice = _mk_user(f"srch-alice-{os.urandom(3).hex()}")
+        bob = _mk_user(f"srch-bob-{os.urandom(3).hex()}")
+
+        b1, _ = _mk_book(
+            alice["id"],
+            title="Solaris",
+            authors="Stanislaw Lem",
+            ext="epub",
+            year=1961,
+        )
+        b2, _ = _mk_book(
+            alice["id"],
+            title="Blindsight",
+            authors="Peter Watts",
+            ext="cbz",
+            year=2006,
+        )
+        with db.conn() as con:
+            con.execute("UPDATE books SET language='pl' WHERE id=?", (b1,))
+            con.execute("UPDATE books SET language='en' WHERE id=?", (b2,))
+            # Share b1 with Bob so we can verify per-user privacy of tags/reviews
+            con.execute(
+                "INSERT INTO shares(book_id, from_user, to_user) VALUES(?,?,?)",
+                (b1, alice["id"], bob["id"]),
+            )
+
+        reading_activity.update_book_meta(
+            alice["id"],
+            b1,
+            tags="comfort-read, kosmos",
+            review="Hypnotic ocean philosophy",
+        )
+        reading_activity.update_book_meta(
+            bob["id"],
+            b1,
+            tags="bobtagonly",
+            review="Bob private reaction",
+        )
+
+        # Search by personal tag
+        rows, _ = library.list_books(alice["id"], q="comfort-read")
+        self.assertEqual([r["id"] for r in rows], [b1])
+        # Search by personal review
+        rows, _ = library.list_books(alice["id"], q="hypnotic")
+        self.assertEqual([r["id"] for r in rows], [b1])
+        # Multi-term search spanning catalog title + personal tag
+        rows, _ = library.list_books(alice["id"], q="solaris kosmos")
+        self.assertEqual([r["id"] for r in rows], [b1])
+        # Per-user privacy: Alice does not see Bob's tag/review and vice versa
+        self.assertEqual(library.list_books(bob["id"], q="comfort-read")[0], [])
+        self.assertEqual(library.list_books(bob["id"], q="hypnotic")[0], [])
+        self.assertEqual(library.list_books(alice["id"], q="bobtagonly")[0], [])
+        self.assertEqual([r["id"] for r in library.list_books(bob["id"], q="bobtagonly")[0]], [b1])
+
+        # Search by language, year, format (ext)
+        self.assertEqual([r["id"] for r in library.list_books(alice["id"], q="pl")[0]], [b1])
+        self.assertEqual([r["id"] for r in library.list_books(alice["id"], q="1961")[0]], [b1])
+        self.assertEqual([r["id"] for r in library.list_books(alice["id"], q="cbz")[0]], [b2])
+        self.assertEqual([r["id"] for r in library.list_books(alice["id"], q="2006")[0]], [b2])
+
+        # Updating/clearing personal tags stays in sync with search
+        reading_activity.update_book_meta(alice["id"], b1, tags="retagged", review="")
+        self.assertEqual(library.list_books(alice["id"], q="comfort-read")[0], [])
+        self.assertEqual(library.list_books(alice["id"], q="hypnotic")[0], [])
+        self.assertEqual([r["id"] for r in library.list_books(alice["id"], q="retagged")[0]], [b1])
+
+    def test_db_migration_upgrades_books_fts_and_backfills_user_book_meta_fts(self):
+        import sqlite3
+
+        tmp_dir = pathlib.Path(tempfile.mkdtemp(prefix="bookplate-fts-mig-"))
+        old_data_dir, old_db_path = db.DATA_DIR, db.DB_PATH
+        try:
+            db.DATA_DIR = tmp_dir
+            db.DB_PATH = tmp_dir / "ebook.db"
+            con = sqlite3.connect(str(db.DB_PATH))
+            con.executescript("""
+                CREATE TABLE users(
+                  id INTEGER PRIMARY KEY,
+                  username TEXT UNIQUE NOT NULL,
+                  password_hash TEXT NOT NULL,
+                  role TEXT NOT NULL DEFAULT 'user',
+                  status TEXT NOT NULL DEFAULT 'active',
+                  token_version INTEGER NOT NULL DEFAULT 1
+                );
+                CREATE TABLE books(
+                  id INTEGER PRIMARY KEY,
+                  sha256 TEXT UNIQUE NOT NULL,
+                  ext TEXT NOT NULL,
+                  size INTEGER NOT NULL,
+                  title TEXT NOT NULL,
+                  norm_title TEXT NOT NULL DEFAULT '',
+                  authors TEXT NOT NULL DEFAULT '',
+                  categories TEXT NOT NULL DEFAULT '',
+                  description TEXT NOT NULL DEFAULT '',
+                  isbn TEXT NOT NULL DEFAULT '',
+                  language TEXT NOT NULL DEFAULT '',
+                  year INTEGER,
+                  series TEXT,
+                  series_index REAL,
+                  added_by INTEGER REFERENCES users(id),
+                  created_at TEXT DEFAULT (datetime('now'))
+                );
+                CREATE TABLE user_book_meta(
+                  user_id INTEGER NOT NULL,
+                  book_id INTEGER NOT NULL,
+                  status TEXT,
+                  rating REAL,
+                  started_at TEXT,
+                  finished_at TEXT,
+                  review TEXT NOT NULL DEFAULT '',
+                  tags TEXT NOT NULL DEFAULT '',
+                  reread_count INTEGER NOT NULL DEFAULT 0,
+                  updated_at TEXT DEFAULT (datetime('now')),
+                  PRIMARY KEY(user_id, book_id)
+                );
+                CREATE VIRTUAL TABLE books_fts USING fts5(
+                  title, authors, categories, isbn, series, description,
+                  content='books', content_rowid='id'
+                );
+                INSERT INTO users(id, username, password_hash, role, status) VALUES(1, 'u', 'x:y', 'admin', 'active');
+                INSERT INTO books(id, sha256, ext, size, title, language, year)
+                VALUES(1, 'aaa', 'fb2', 10, 'Legacy Solaris', 'vi', 1979);
+                INSERT INTO user_book_meta(user_id, book_id, tags, review)
+                VALUES(1, 1, 'legacy-tag', 'legacy review note');
+            """)
+            con.commit()
+            con.close()
+
+            db.init()
+            db.init()  # idempotent second run
+
+            with db.conn() as c2:
+                bcols = {r["name"] for r in c2.execute("PRAGMA table_info(books_fts)")}
+                self.assertTrue({"language", "year", "ext"}.issubset(bcols))
+                ucols = {r["name"] for r in c2.execute("PRAGMA table_info(user_book_meta_fts)")}
+                self.assertTrue({"user_id", "book_id", "tags", "review"}.issubset(ucols))
+                self.assertEqual(
+                    [r[0] for r in c2.execute("SELECT rowid FROM books_fts WHERE books_fts MATCH 'fb2'")],
+                    [1],
+                )
+                self.assertEqual(
+                    [r[0] for r in c2.execute("SELECT rowid FROM books_fts WHERE books_fts MATCH '1979'")],
+                    [1],
+                )
+                self.assertEqual(
+                    [r[0] for r in c2.execute("SELECT book_id FROM user_book_meta_fts WHERE user_id=1 AND user_book_meta_fts MATCH '\"legacy-tag\"'")],
+                    [1],
+                )
+        finally:
+            db.DATA_DIR, db.DB_PATH = old_data_dir, old_db_path
+
+
 if __name__ == "__main__":
     unittest.main()
