@@ -895,9 +895,12 @@ addEventListener("load", () => setTimeout(() => {
     </div>
     <div id="sd-formats-list" class="sd-formats-list"></div>
     <div id="sd-group-picker" class="sd-group-picker" hidden>
-      <select id="sd-group-select" aria-label="Choose book to link"></select>
-      <button class="btn-primary" id="sd-group-confirm" type="button">Link</button>
-      <button class="btn-ghost" id="sd-group-cancel" type="button">Cancel</button>
+      <input type="search" id="sd-group-search" aria-label="Search books to link" placeholder="Search by title, author, year, or format…" autocomplete="off">
+      <div id="sd-group-results" class="sd-group-results" role="listbox" aria-label="Matching books"></div>
+      <div class="au-actions">
+        <button class="btn-primary" id="sd-group-confirm" type="button" disabled>Link</button>
+        <button class="btn-ghost" id="sd-group-cancel" type="button">Cancel</button>
+      </div>
     </div>
   </section>
   <section id="sd-journal-sec">
@@ -924,7 +927,7 @@ addEventListener("load", () => setTimeout(() => {
       <label>Notes <input type="text" id="sd-reread-notes" maxlength="4000" placeholder="Session notes (optional)"></label>
       <div class="au-actions">
         <button class="btn-ghost" id="sd-reread-cancel" type="button">Cancel</button>
-        <button class="btn-primary" type="submit">Save entry</button>
+        <button class="btn-primary" id="sd-reread-save" type="submit">Save entry</button>
       </div>
     </form>
     <div id="sd-rereads-list" class="sd-rereads-list"></div>

@@ -133,6 +133,25 @@ class SeriesTests(unittest.TestCase):
         mk_book("Mine", u1, "v-1", "Secret Saga", 1)
         self.assertEqual(main.list_series({"id": u2}), [])
 
+    def test_series_deduplicates_work_groups_and_normalizes_rating(self):
+        u = mk_user("wg_series_user")
+        b_epub = mk_book("Dune", u, "wgs-1", "Dune Saga", 1)
+        b_pdf = mk_book("Dune", u, "wgs-2", "Dune Saga", 1)
+        with db.conn() as con:
+            con.execute("UPDATE books SET ext='pdf' WHERE id=?", (b_pdf,))
+            con.execute("UPDATE books SET work_group_id='wg-s1' WHERE id IN (?,?)", (b_epub, b_pdf))
+            con.execute(
+                "INSERT INTO user_book_meta(user_id, book_id, status, rating) VALUES(?,?,?,?)",
+                (u, b_epub, "read", 4.0),
+            )
+        groups = main.list_series({"id": u})
+        self.assertEqual(len(groups), 1)
+        self.assertEqual(groups[0]["count"], 1)
+        self.assertEqual(groups[0]["books"][0]["id"], b_epub)
+        self.assertEqual(groups[0]["books"][0]["rating"], 4)
+        self.assertIs(type(groups[0]["books"][0]["rating"]), int)
+        self.assertEqual([f["id"] for f in groups[0]["books"][0]["alt_formats"]], [b_pdf])
+
     def test_patch_series(self):
         u = mk_user("eve")
         b = mk_book("Patched", u, "p-1")

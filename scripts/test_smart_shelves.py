@@ -365,6 +365,29 @@ class SmartShelfAndAuthorTests(unittest.TestCase):
         self.assertGreaterEqual(r_cap.json()["count"], 15)
         self.assertEqual(len(r_cap.json()["books"]), 12)
 
+    def test_06_added_days_uses_share_timestamps_for_shared_books(self):
+        # Owner created books 60 days ago, but shared directly 3 days ago and via collection 5 days ago
+        b_direct = _seed_book(self.u2["id"], "d" * 63 + "1", title="Direct Share Recent", added_days_ago=60)
+        b_col = _seed_book(self.u2["id"], "d" * 63 + "2", title="Collection Share Recent", added_days_ago=60)
+        with db.conn() as con:
+            con.execute(
+                "INSERT INTO shares(book_id, from_user, to_user, created_at) VALUES(?,?,?,datetime('now', '-3 days'))",
+                (b_direct, self.u2["id"], self.u1["id"]),
+            )
+            cid = con.execute("INSERT INTO collections(user_id, name) VALUES(?,?)", (self.u2["id"], "Shared Col")).lastrowid
+            con.execute("INSERT INTO collection_books(collection_id, book_id) VALUES(?,?)", (cid, b_col))
+            con.execute(
+                "INSERT INTO collection_shares(collection_id, to_user, created_at) VALUES(?,?,datetime('now', '-5 days'))",
+                (cid, self.u1["id"]),
+            )
+        r = self.client.post(
+            "/api/smart-shelves/preview",
+            headers=self.h1,
+            json={"match": "all", "rules": [{"field": "added_days", "op": "lte", "value": 7}]},
+        )
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual({b["id"] for b in r.json()["books"]}, {b_direct, b_col})
+
     def test_05_opds_smart_shelves(self):
         uid = self.u1["id"]
         _seed_book(uid, "o" * 63 + "1", title="OPDS Match", ext="epub", status="reading")

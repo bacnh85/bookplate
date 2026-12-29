@@ -772,5 +772,214 @@ class ReadingActivityTests(unittest.TestCase):
             ).fetchone()["cfi"]
 
 
+class WorkGroupJournalAndReadLogSyncTests(unittest.TestCase):
+    def setUp(self):
+        self.u1 = mk_user("wg_alice")
+        self.u2 = mk_user("wg_bob")
+        self.b_epub = mk_book("Dune", self.u1, f"sha-wg-{self.u1}-epub")
+        self.b_pdf = mk_book("Dune", self.u1, f"sha-wg-{self.u1}-pdf")
+        with db.conn() as con:
+            con.execute("UPDATE books SET ext='pdf' WHERE id=?", (self.b_pdf,))
+            con.execute("UPDATE books SET work_group_id='wg-dune' WHERE id IN (?,?)", (self.b_epub, self.b_pdf))
+
+    def tearDown(self):
+        with db.conn() as con:
+            for table in (
+                "reading_log",
+                "reading_sessions",
+                "reading_progress",
+                "reading_goals",
+                "user_book_meta",
+                "collection_shares",
+                "collection_books",
+                "collections",
+                "shares",
+                "user_books",
+                "books",
+                "users",
+            ):
+                con.execute(f"DELETE FROM {table}")
+
+    def test_update_book_meta_and_progress_fan_out_keep_progress_per_file(self):
+        res = ra.update_book_meta(
+            self.u1,
+            self.b_epub,
+            status="reading",
+            rating=4.5,
+            review="Great",
+            tags="sci-fi, desert",
+        )
+        self.assertIsNotNone(res.scrobble)
+        self.assertEqual(res.scrobble.book["id"], self.b_epub)
+        with db.conn() as con:
+            m_pdf = con.execute(
+                "SELECT status, rating, review, tags FROM user_book_meta WHERE user_id=? AND book_id=?",
+                (self.u1, self.b_pdf),
+            ).fetchone()
+        self.assertEqual(m_pdf["status"], "reading")
+        self.assertEqual(m_pdf["rating"], 4.5)
+        self.assertEqual(m_pdf["review"], "Great")
+        self.assertEqual(m_pdf["tags"], "sci-fi, desert")
+
+        # Reading progress stays strictly per-file while status='read' fans out
+        ra.record_progress(self.u1, self.b_epub, 100, cfi="epubcfi(/6/99)")
+        ra.record_progress(self.u1, self.b_pdf, 20, cfi="page:20")
+        with db.conn() as con:
+            rp_epub = con.execute(
+                "SELECT pct, cfi FROM reading_progress WHERE user_id=? AND book_id=?",
+                (self.u1, self.b_epub),
+            ).fetchone()
+            rp_pdf = con.execute(
+                "SELECT pct, cfi FROM reading_progress WHERE user_id=? AND book_id=?",
+                (self.u1, self.b_pdf),
+            ).fetchone()
+            m_pdf2 = con.execute(
+                "SELECT status, finished_at FROM user_book_meta WHERE user_id=? AND book_id=?",
+                (self.u1, self.b_pdf),
+            ).fetchone()
+        self.assertEqual((rp_epub["pct"], rp_epub["cfi"]), (100, "epubcfi(/6/99)"))
+        self.assertEqual((rp_pdf["pct"], rp_pdf["cfi"]), (20, "page:20"))
+        self.assertEqual(m_pdf2["status"], "read")
+        self.assertEqual(m_pdf2["finished_at"], utc_today())
+
+    def test_read_log_create_update_delete_fan_out_and_validation(self):
+        from app import errors
+
+        # Validation enforced before DB access
+        with self.assertRaises(errors.ValidationError):
+            ra.update_read_log(self.u1, self.b_epub, 1, rating=4.3)
+        with self.assertRaises(errors.ValidationError):
+            ra.update_read_log(self.u1, self.b_epub, 1, started_at="bad-date")
+        with self.assertRaises(errors.ValidationError):
+            ra.update_read_log(self.u1, self.b_epub, 1, notes="x" * 4001)
+        with self.assertRaises(ra.EmptyUpdateError):
+            ra.update_read_log(self.u1, self.b_epub, 1)
+
+        ra.update_book_meta(self.u1, self.b_epub, status="reading", started_at="2026-01-01")
+        created = ra.create_read_log(
+            self.u1,
+            self.b_epub,
+            started_at="2026-01-01",
+            finished_at="2026-01-10",
+            rating=4.0,
+            notes="First read",
+        )
+        pdf_logs = ra.list_read_logs(self.u1, self.b_pdf)
+        self.assertEqual(len(pdf_logs), 1)
+        self.assertEqual(pdf_logs[0]["notes"], "First read")
+
+        # Summary fields synced (status -> read, finished_at -> 2026-01-10)
+        with db.conn() as con:
+            m = con.execute(
+                "SELECT status, started_at, finished_at FROM user_book_meta WHERE user_id=? AND book_id=?",
+                (self.u1, self.b_pdf),
+            ).fetchone()
+        self.assertEqual(m["status"], "read")
+        self.assertEqual(m["started_at"], "2026-01-01")
+        self.assertEqual(m["finished_at"], "2026-01-10")
+
+        # Edit read log updates sibling AND syncs summary finished_at
+        edited = ra.update_read_log(
+            self.u1,
+            self.b_epub,
+            created["id"],
+            finished_at="2026-01-12",
+            rating=4.5,
+            notes="Edited note",
+        )
+        self.assertEqual(edited["finished_at"], "2026-01-12")
+        self.assertEqual(edited["rating"], 4.5)
+        self.assertEqual(edited["notes"], "Edited note")
+
+        pdf_logs_after = ra.list_read_logs(self.u1, self.b_pdf)
+        self.assertEqual(len(pdf_logs_after), 1)
+        self.assertEqual(pdf_logs_after[0]["finished_at"], "2026-01-12")
+        self.assertEqual(pdf_logs_after[0]["rating"], 4.5)
+        self.assertEqual(pdf_logs_after[0]["notes"], "Edited note")
+
+        with db.conn() as con:
+            m2 = con.execute(
+                "SELECT finished_at FROM user_book_meta WHERE user_id=? AND book_id=?",
+                (self.u1, self.b_epub),
+            ).fetchone()
+        self.assertEqual(m2["finished_at"], "2026-01-12")
+
+        # Deleting removes from sibling too
+        ra.delete_read_log(self.u1, self.b_epub, created["id"])
+        self.assertEqual(ra.list_read_logs(self.u1, self.b_pdf), [])
+
+    def test_merge_work_group_journals_and_finished_year_rereads(self):
+        # Clear group first so we test linking merge
+        with db.conn() as con:
+            con.execute("UPDATE books SET work_group_id=NULL WHERE id IN (?,?)", (self.b_epub, self.b_pdf))
+        ra.update_book_meta(
+            self.u1,
+            self.b_epub,
+            status="want",
+            rating=4.0,
+            tags="sci-fi, classic",
+            review="",
+        )
+        cur_yr = datetime.now(timezone.utc).year
+        prev_yr = cur_yr - 1
+        ra.update_book_meta(
+            self.u1,
+            self.b_pdf,
+            status="read",
+            started_at=f"{prev_yr}-05-01",
+            finished_at=f"{prev_yr}-05-10",
+            tags="Classic, hugo",
+            review="Brilliant",
+        )
+        ra.create_read_log(self.u1, self.b_epub, started_at=f"{prev_yr}-05-01", finished_at=f"{prev_yr}-05-10", rating=4.0, notes="A")
+        ra.create_read_log(self.u1, self.b_pdf, started_at=f"{cur_yr}-02-01", finished_at=f"{cur_yr}-02-08", rating=5.0, notes="Reread")
+
+        with db.conn() as con:
+            con.execute("UPDATE books SET work_group_id='wg-merged' WHERE id IN (?,?)", (self.b_epub, self.b_pdf))
+            ra.merge_work_group_journals(con, self.u1, [self.b_epub, self.b_pdf])
+
+        with db.conn() as con:
+            for bid in (self.b_epub, self.b_pdf):
+                m = con.execute(
+                    "SELECT status, rating, started_at, finished_at, review, tags, reread_count "
+                    "FROM user_book_meta WHERE user_id=? AND book_id=?",
+                    (self.u1, bid),
+                ).fetchone()
+                self.assertEqual(m["status"], "read")
+                self.assertEqual(m["rating"], 4.0)
+                self.assertEqual(m["started_at"], f"{prev_yr}-05-01")
+                self.assertEqual(m["finished_at"], f"{prev_yr}-05-10")
+                self.assertEqual(m["review"], "Brilliant")
+                self.assertEqual(
+                    {t.strip().lower() for t in m["tags"].split(",") if t.strip()},
+                    {"sci-fi", "classic", "hugo"},
+                )
+                self.assertEqual(m["reread_count"], 1)
+        self.assertEqual(len(ra.list_read_logs(self.u1, self.b_epub)), 2)
+        self.assertEqual(len(ra.list_read_logs(self.u1, self.b_pdf)), 2)
+
+        # Re-merging already-synced group does not double read logs
+        with db.conn() as con:
+            ra.merge_work_group_journals(con, self.u1, [self.b_epub, self.b_pdf])
+        self.assertEqual(len(ra.list_read_logs(self.u1, self.b_epub)), 2)
+
+        # Re-read logged in current year counts ONCE for the Work Group (not doubled for 2 editions)
+        stats = ra.get_reading_stats(self.u1)
+        goals = ra.get_reading_goals(self.u1)
+        self.assertEqual(stats["finished_year"], 1)
+        self.assertEqual(goals["finished_year"], 1)
+
+        # Second reread in current year counts as 2 total finishes
+        ra.create_read_log(
+            self.u1,
+            self.b_epub,
+            started_at=f"{cur_yr}-07-01",
+            finished_at=f"{cur_yr}-07-10",
+            rating=5.0,
+            notes="3rd pass",
+        )
+        self.assertEqual(ra.get_reading_stats(self.u1)["finished_year"], 2)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -23,6 +23,7 @@ const requiredIds = [
   "sd-reread-count",
   "sd-reread-add",
   "sd-reread-form",
+  "sd-reread-save",
   "sd-rereads-list",
   // Formats / editions grouping in #shelf-detail-dialog & Library toolbar
   "sd-formats-sec",
@@ -30,7 +31,8 @@ const requiredIds = [
   "sd-group-btn",
   "sd-ungroup-btn",
   "sd-group-picker",
-  "sd-group-select",
+  "sd-group-search",
+  "sd-group-results",
   "sd-group-confirm",
   "group-editions-btn",
   // Wishlist sidebar & view
@@ -83,12 +85,19 @@ for (const needle of [
   '"wishlist"',
   "star-slot",
   "Find in Store",
+  "matchesFormatFilter",
+  "Link as edition",
+  "Dismiss",
+  "Update entry",
+  "PATCH",
+  "splitAuthorsPreserveLastFirst",
+  "renderGroupPickerResults",
 ]) {
   assert.ok(appJs.includes(needle), `web/app.js missing expected Feature 4 wiring: ${needle}`);
 }
 
 // 3. CSS classes
-for (const cls of [".star-slot", ".tile-formats", ".wl-card", ".import-card", ".sd-reread-row"]) {
+for (const cls of [".star-slot", ".tile-formats", ".wl-card", ".import-card", ".sd-reread-row", ".sd-group-choice", ".transfer-actions"]) {
   assert.ok(appCss.includes(cls), `web/app.css missing ${cls}`);
 }
 
