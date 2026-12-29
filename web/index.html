@@ -438,7 +438,8 @@ addEventListener("load", () => setTimeout(() => {
             </form>
             <div id="device-list" class="admin-table"></div>
             <p class="result-sub" id="smtp-hint" hidden>Sending is disabled until the admin configures the SMTP gateway (App settings → Send to Kindle).</p>
-            <p class="result-sub">Devices are yours alone. Add the server's sender email to your Amazon account's "Approved Personal Document E-mail List" — find it in App settings if you're an admin, or ask the admin for it.</p>
+            <p class="result-sub" id="kindle-from-hint" hidden>Whitelist this sender address in your Amazon account's "Approved Personal Document E-mail List": <code id="kindle-from-addr"></code></p>
+            <p class="result-sub">Devices are yours alone. Add the server's sender email to your Amazon account's "Approved Personal Document E-mail List" — ask the admin if it is not shown above.</p>
 
             <div id="kobo-sync-sec" class="kobo-card">
               <h3>Kobo Sync</h3>
@@ -449,6 +450,7 @@ addEventListener("load", () => setTimeout(() => {
               </div>
               <div id="kobo-token-shown" class="result-sub token-shown" hidden></div>
               <div id="kobo-status-line" class="result-sub"></div>
+              <p id="kobo-scope-warn" class="error-line" hidden>Your selected Collection or Smart Shelf was deleted or unshared. Sync is paused so your Kobo is not wiped — choose a new shelf below.</p>
               <form id="kobo-config-form" class="admin-stack" hidden>
                 <label class="check-row"><input type="checkbox" id="kobo-enabled"> Enable Kobo sync</label>
                 <label>Shelf source
@@ -465,6 +467,22 @@ addEventListener("load", () => setTimeout(() => {
                 <div class="au-actions">
                   <button class="btn-primary" id="kobo-save-btn" type="submit">Save Kobo settings</button>
                 </div>
+              </form>
+              <div id="kobo-archived-wrap" hidden>
+                <h4>Archived on Kobo</h4>
+                <div id="kobo-archived-list" class="admin-table"></div>
+              </div>
+            </div>
+
+            <div id="koreader-sync-sec" class="kobo-card">
+              <h3>KOReader Sync</h3>
+              <p class="result-sub">Bidirectional reading progress sync for stock KOReader devices using a dedicated sync password (never your login password).</p>
+              <div id="koreader-status-line" class="result-sub"></div>
+              <div class="result-sub">Sync server: <code id="koreader-sync-url"></code> · User: <code id="koreader-username"></code></div>
+              <form id="koreader-key-form" class="admin-row">
+                <input type="password" id="koreader-sync-key" minlength="6" maxlength="128" placeholder="Dedicated KOReader sync password (min 6 chars)" autocomplete="new-password" required>
+                <button class="btn-primary" id="koreader-save-btn" type="submit">Save key</button>
+                <button class="btn-ghost" id="koreader-clear-btn" type="button" hidden>Clear</button>
               </form>
             </div>
           </section>
@@ -559,7 +577,12 @@ addEventListener("load", () => setTimeout(() => {
               <input type="text" id="set-kindle-user" placeholder="SMTP username (optional)">
               <div class="secret-row"><input type="password" id="set-kindle-password" placeholder="SMTP password" autocomplete="new-password">
                 <button type="button" class="btn-ghost link" data-clear="kindle.smtp_password">clear</button></div>
-              <p class="result-sub">Kindle accepts EPUB and PDF. Each user manages their own device addresses under Settings → Kindle devices.</p>
+              <div class="secret-row">
+                <input type="email" id="smtp-test-to" placeholder="recipient email for SMTP test">
+                <button type="button" class="btn-ghost" id="smtp-test-btn">Send test email</button>
+                <span class="result-sub" id="smtp-test-result"></span>
+              </div>
+              <p class="result-sub">Kindle accepts EPUB, PDF, and FB2. Each user manages their own device addresses under Settings → Kindle devices.</p>
               <h3>Registration</h3>
               <select id="set-registration">
                 <option value="approval">new accounts need admin approval</option>

@@ -74,6 +74,7 @@ async def lifespan(_app: FastAPI):
                     "WHERE status IN ('downloading','processing')")
     broadcast.recover_interrupted_broadcasts()
     zlib_source.hydrate_quotas()
+    ko_backfill = asyncio.create_task(asyncio.to_thread(ingestion.backfill_koreader_md5, None, limit=5000))
     workers = [
         asyncio.create_task(download_worker(src.id, round_robin=src.has_quota))
         for src in registry.all()
@@ -88,6 +89,7 @@ async def lifespan(_app: FastAPI):
     bc_worker.cancel()
     watcher.cancel()
     poller.cancel()
+    ko_backfill.cancel()
     for w in workers:
         w.cancel()
     with suppress(asyncio.CancelledError):
@@ -96,6 +98,8 @@ async def lifespan(_app: FastAPI):
         await watcher
     with suppress(asyncio.CancelledError):
         await poller
+    with suppress(asyncio.CancelledError):
+        await ko_backfill
     for w in workers:
         with suppress(asyncio.CancelledError):
             await w
@@ -476,6 +480,7 @@ def me(user=UserDep):
             "oidc_enabled": oidc.configured(),
             "oidc_name": oidc.display_name(),
             "smtp_ready": smtp_ready(),
+            "kindle_from": kindle.sender_address(),
             "kindle": bool(smtp_ready() and devices), "devices": devices,
             "sources": {"zlib": zlib_source.enabled,
                         "libgen": libgen_source.enabled,
@@ -518,6 +523,12 @@ def update_my_timezone(req: TimezoneReq, user=UserDep):
 class DeviceReq(BaseModel):
     label: str = ""
     email: str
+    is_default: bool = False
+
+
+class DeviceUpdateReq(BaseModel):
+    label: str | None = None
+    is_default: bool | None = None
 
 
 @app.get("/api/kindle/devices")
@@ -527,7 +538,17 @@ def kindle_devices(user=UserDep):
 
 @app.post("/api/kindle/devices")
 def kindle_device_add(req: DeviceReq, user=UserDep):
-    return kindle.add_device(user["id"], req.email, label=req.label)
+    return kindle.add_device(user["id"], req.email, label=req.label, is_default=req.is_default)
+
+
+@app.patch("/api/kindle/devices/{device_id}")
+def kindle_device_update(device_id: int, req: DeviceUpdateReq, user=UserDep):
+    return kindle.update_device(
+        user["id"],
+        device_id,
+        label=req.label,
+        is_default=req.is_default,
+    )
 
 
 @app.delete("/api/kindle/devices/{device_id}")
@@ -1924,6 +1945,21 @@ class AiTestReq(BaseModel):
     base_url: str | None = None
     model: str | None = None
     api_key: str | None = None
+
+
+class SmtpTestReq(BaseModel):
+    to: str = ""
+
+
+@app.post("/api/admin/kindle/test")
+async def admin_kindle_test(req: SmtpTestReq | None = None, admin=AdminDep):
+    target = (req.to if req else "").strip() or (admin["email"] if "email" in admin.keys() else "")
+    try:
+        res = await asyncio.to_thread(kindle.test_smtp, target)
+    except KindleError as e:
+        raise HTTPException(502, str(e))
+    services.log_audit(admin, "admin.smtp.test", "smtp", res["to"])
+    return res
 
 
 @app.post("/api/admin/ai/test")

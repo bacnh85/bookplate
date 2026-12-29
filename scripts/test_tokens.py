@@ -102,6 +102,24 @@ class TokenTests(unittest.TestCase):
         self.assertEqual(cm.exception.status_code, 404)
         self.assertEqual(len(main.token_list(user={"id": other})), 0)
 
+    def test_basic_auth_accepts_bp_token_for_password_users(self):
+        import base64
+        out = main.token_create(main.TokenReq(label="opds"), user={"id": self.uid})
+        creds = base64.b64encode(f"eve:{out['token']}".encode()).decode()
+        req = Request(scope={"type": "http", "headers": [
+            (b"authorization", f"Basic {creds}".encode())]})
+        user = auth.current_user(req)
+        self.assertEqual(user["id"], self.uid)
+        # Wrong user's token rejected
+        other = mk_user("frank2")
+        creds_bad = base64.b64encode(f"frank2:{out['token']}".encode()).decode()
+        req_bad = Request(scope={"type": "http", "headers": [
+            (b"authorization", f"Basic {creds_bad}".encode())]})
+        with self.assertRaises(HTTPException) as cm:
+            auth.current_user(req_bad)
+        self.assertEqual(cm.exception.status_code, 401)
+        self.assertNotEqual(other, self.uid)
+
 
 if __name__ == "__main__":
     unittest.main()

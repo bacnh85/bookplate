@@ -208,7 +208,7 @@ def _user_from_basic(request: Request):
             clear_attempts("basic_fail", ip)
             _reject_inactive(row)
             return row
-        if not has_password(row) and pw.startswith("bp_"):
+        if pw.startswith("bp_"):
             if resolve_api_token(pw, active_only=False, user_id=row["id"], con=con):
                 clear_attempts("basic_fail", ip)
                 _reject_inactive(row)

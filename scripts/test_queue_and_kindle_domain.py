@@ -496,6 +496,68 @@ class KindleDomainTests(unittest.TestCase):
         with self.assertRaises(kindle.KindleError):
             kindle.send_book_to_device(self.alice["id"], bid, dev_id, sender=failing_sender)
 
+    def test_device_rename_default_sender_address_and_smtp_test(self):
+        from contextlib import contextmanager
+        from app import kindle, settings
+
+        # sender_address prefers kindle.from, falls back to kindle.smtp_user
+        with db.conn() as con:
+            con.execute("DELETE FROM settings WHERE key IN ('kindle.from', 'kindle.smtp_user', 'kindle.smtp_host')")
+        self.assertEqual(kindle.sender_address(), "")
+        settings.set("kindle.smtp_user", "relay@example.com")
+        self.assertEqual(kindle.sender_address(), "relay@example.com")
+        settings.set("kindle.from", "books@example.com")
+        self.assertEqual(kindle.sender_address(), "books@example.com")
+
+        # First device automatically becomes default; second does not unless requested
+        d1 = kindle.add_device(self.alice["id"], "one@kindle.com", label="First")[0]
+        self.assertEqual(d1["is_default"], 1)
+        devs = kindle.add_device(self.alice["id"], "two@kindle.com", label="Second")
+        by_email = {d["email"]: d for d in devs}
+        self.assertEqual(by_email["one@kindle.com"]["is_default"], 1)
+        self.assertEqual(by_email["two@kindle.com"]["is_default"], 0)
+        d2_id = by_email["two@kindle.com"]["id"]
+
+        # Rename & promote second device as default (now first in list)
+        updated = kindle.update_device(self.alice["id"], d2_id, label="Paperwhite SE", is_default=True)
+        self.assertEqual(updated[0]["id"], d2_id)
+        self.assertEqual(updated[0]["label"], "Paperwhite SE")
+        self.assertEqual(updated[0]["is_default"], 1)
+        self.assertEqual(updated[1]["is_default"], 0)
+
+        # Cross-user update denied
+        with self.assertRaises(errors.NotFoundError):
+            kindle.update_device(self.bob["id"], d2_id, label="Hacked")
+
+        # Deleting default promotes remaining device
+        kindle.delete_device(self.alice["id"], d2_id)
+        rem = kindle.list_devices(self.alice["id"])
+        self.assertEqual(len(rem), 1)
+        self.assertEqual(rem[0]["is_default"], 1)
+
+        # test_smtp validates recipient and sends message via smtp_opener
+        with self.assertRaises(errors.ValidationError):
+            kindle.test_smtp("not-an-email")
+
+        settings.set("kindle.smtp_host", "smtp.example.com")
+
+        sent_msgs = []
+
+        class _FakeSMTP:
+            def send_message(self, msg):
+                sent_msgs.append(msg)
+
+        @contextmanager
+        def _fake_open(_cfg):
+            yield _FakeSMTP()
+
+        res = kindle.test_smtp("Admin@Example.com", smtp_opener=_fake_open)
+        self.assertEqual(res, {"ok": True, "to": "admin@example.com"})
+        self.assertEqual(len(sent_msgs), 1)
+        self.assertEqual(sent_msgs[0]["From"], "books@example.com")
+        self.assertEqual(sent_msgs[0]["To"], "admin@example.com")
+        self.assertIn("Bookplate", sent_msgs[0]["Subject"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

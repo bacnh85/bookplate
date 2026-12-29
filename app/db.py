@@ -17,6 +17,7 @@ CREATE TABLE IF NOT EXISTS users(
   status TEXT NOT NULL DEFAULT 'active',
   token_version INTEGER NOT NULL DEFAULT 1,
   timezone TEXT NOT NULL DEFAULT 'UTC',
+  koreader_auth_key TEXT NOT NULL DEFAULT '',
   created_at TEXT DEFAULT (datetime('now'))
 );
 CREATE TABLE IF NOT EXISTS oidc_identities(
@@ -54,6 +55,7 @@ CREATE TABLE IF NOT EXISTS books(
   cover_color TEXT,
   cover_mtime INTEGER,
   md5 TEXT,
+  koreader_md5 TEXT,
   source TEXT NOT NULL DEFAULT 'upload',
   locked_fields TEXT NOT NULL DEFAULT '',
   work_group_id TEXT,
@@ -93,6 +95,7 @@ CREATE TABLE IF NOT EXISTS kindle_devices(
   user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   label TEXT NOT NULL DEFAULT '',
   email TEXT NOT NULL,
+  is_default INTEGER NOT NULL DEFAULT 0,
   created_at TEXT DEFAULT (datetime('now')),
   UNIQUE(user_id, email)
 );
@@ -390,6 +393,8 @@ CREATE TABLE IF NOT EXISTS kobo_synced_books(
   book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
   synced_at TEXT DEFAULT (datetime('now')),
   archived INTEGER NOT NULL DEFAULT 0,
+  meta_hash TEXT NOT NULL DEFAULT '',
+  spent_minutes REAL NOT NULL DEFAULT 0,
   PRIMARY KEY(user_id, book_id)
 );
 CREATE VIRTUAL TABLE IF NOT EXISTS books_fts USING fts5(
@@ -489,6 +494,7 @@ CREATE INDEX IF NOT EXISTS idx_reading_progress_user_updated ON reading_progress
 CREATE INDEX IF NOT EXISTS idx_download_jobs_status_next ON download_jobs(status, next_attempt_at, updated_at);
 CREATE INDEX IF NOT EXISTS idx_audit_log_ts ON audit_log(ts DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_books_md5 ON books(md5);
+CREATE INDEX IF NOT EXISTS idx_books_koreader_md5 ON books(koreader_md5);
 CREATE INDEX IF NOT EXISTS idx_user_books_deleted ON user_books(user_id, deleted_at);
 CREATE INDEX IF NOT EXISTS idx_email_broadcasts_created ON email_broadcasts(created_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_email_broadcast_recipients_bid ON email_broadcast_recipients(broadcast_id, id);
@@ -622,6 +628,21 @@ def init() -> None:
             c.execute("ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 1")
         if "timezone" not in ucols:
             c.execute("ALTER TABLE users ADD COLUMN timezone TEXT NOT NULL DEFAULT 'UTC'")
+        if "koreader_auth_key" not in ucols:
+            c.execute("ALTER TABLE users ADD COLUMN koreader_auth_key TEXT NOT NULL DEFAULT ''")
+        kd_cols = {r["name"] for r in c.execute("PRAGMA table_info(kindle_devices)")}
+        if kd_cols and "is_default" not in kd_cols:
+            c.execute("ALTER TABLE kindle_devices ADD COLUMN is_default INTEGER NOT NULL DEFAULT 0")
+            c.execute(
+                """UPDATE kindle_devices SET is_default=1
+                   WHERE id IN (SELECT MIN(id) FROM kindle_devices GROUP BY user_id)"""
+            )
+        ksb_cols = {r["name"] for r in c.execute("PRAGMA table_info(kobo_synced_books)")}
+        if ksb_cols:
+            if "meta_hash" not in ksb_cols:
+                c.execute("ALTER TABLE kobo_synced_books ADD COLUMN meta_hash TEXT NOT NULL DEFAULT ''")
+            if "spent_minutes" not in ksb_cols:
+                c.execute("ALTER TABLE kobo_synced_books ADD COLUMN spent_minutes REAL NOT NULL DEFAULT 0")
         rl_cols = {r["name"] for r in c.execute("PRAGMA table_info(review_logs)")}
         if rl_cols and "prev_state_json" not in rl_cols:
             c.execute("ALTER TABLE review_logs ADD COLUMN prev_state_json TEXT NOT NULL DEFAULT ''")
@@ -640,6 +661,8 @@ def init() -> None:
             c.execute("ALTER TABLE books ADD COLUMN cover_mtime INTEGER")
         if "md5" not in bcols:
             c.execute("ALTER TABLE books ADD COLUMN md5 TEXT")
+        if "koreader_md5" not in bcols:
+            c.execute("ALTER TABLE books ADD COLUMN koreader_md5 TEXT")
         if "locked_fields" not in bcols:
             c.execute("ALTER TABLE books ADD COLUMN locked_fields TEXT NOT NULL DEFAULT ''")
         if "work_group_id" not in bcols:

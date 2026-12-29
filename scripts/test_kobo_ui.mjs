@@ -62,4 +62,34 @@ assert.ok(!/\son[a-z]+\s*=/i.test(indexHtml), "index.html must not contain inlin
 assert.ok(!/\b(alert|prompt|confirm)\s*\(/.test(appJs), "app.js must not call native alert/prompt/confirm");
 assert.ok(appCss.includes(".kobo-card"), "web/app.css missing .kobo-card styling");
 
+// 6. Ticket 10 additions: Kobo archive/scope warning, KOReader Sync card, Kindle sender/default/SMTP test
+for (const id of [
+  "kobo-scope-warn",
+  "kobo-archived-wrap",
+  "kobo-archived-list",
+  "koreader-sync-sec",
+  "koreader-key-form",
+  "koreader-sync-key",
+  "koreader-save-btn",
+  "koreader-clear-btn",
+  "kindle-from-hint",
+  "kindle-from-addr",
+  "smtp-test-to",
+  "smtp-test-btn",
+  "smtp-test-result",
+]) {
+  assert.ok(indexHtml.includes(`id="${id}"`), `web/index.html missing #${id}`);
+}
+for (const needle of [
+  "loadKoreaderConfig",
+  "/api/koreader/config",
+  "loadKoboArchived",
+  "/api/kobo/archived",
+  "/api/admin/kindle/test",
+  "me_kindle_from",
+  "is_default",
+]) {
+  assert.ok(appJs.includes(needle), `web/app.js missing expected Ticket 10 wiring: ${needle}`);
+}
+
 console.log("kobo UI checks passed");

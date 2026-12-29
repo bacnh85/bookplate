@@ -639,6 +639,194 @@ class KoboSyncTests(unittest.TestCase):
         self.assertEqual(calls[1][2]["status"], "read")
         self.assertEqual(calls[1][2]["finished_at"], today)
 
+    def test_07_hardening_pagination_meta_changes_archive_batch_fb2_guard_audit(self):
+        from app.routers import kobo as kobo_router
+
+        auth.reset_rate_limits()
+        b_user, b_tok = _create_user("kobo_harden_user", "user")
+        h = {"Authorization": f"Bearer {b_tok}"}
+
+        def up(name, data, mime):
+            r = self.client.post("/api/books", headers=h, files={"file": (name, data, mime)})
+            self.assertEqual(r.status_code, 200, r.text)
+            return r.json()["book"]
+
+        ep1 = up("h1.epub", _make_epub_bytes("Harden One"), "application/epub+zip")
+        ep2 = up("h2.epub", _make_epub_bytes("Harden Two"), "application/epub+zip")
+        ep3 = up("h3.epub", _make_epub_bytes("Harden Three"), "application/epub+zip")
+        pdf1 = up("h4.pdf", _make_pdf_bytes("Harden Four"), "application/pdf")
+        fb2_xml = (
+            '<?xml version="1.0" encoding="utf-8"?>'
+            '<FictionBook xmlns="http://www.gribuser.ru/xml/fictionbook/2.0">'
+            "<description><title-info><author><first-name>Leo</first-name><last-name>Tolstoy</last-name></author>"
+            "<book-title>Harden FB2</book-title><lang>en</lang></title-info></description>"
+            "<body><section><title><p>Ch 1</p></title><p>Hello FB2 world.</p></section></body>"
+            "</FictionBook>"
+        ).encode("utf-8")
+        fb2_b = up("h5.fb2", fb2_xml, "application/x-fictionbook+xml")
+
+        # 1. Token create/rotate/revoke audit log entries
+        tok1 = self.client.post("/api/kobo/token", headers=h).json()["token"]
+        tok = self.client.post("/api/kobo/token", headers=h).json()["token"]
+        self.assertNotEqual(tok1, tok)
+        with db.conn() as con:
+            actions = [
+                r["action"]
+                for r in con.execute(
+                    "SELECT action FROM audit_log WHERE actor_id=? ORDER BY id",
+                    (b_user["id"],),
+                ).fetchall()
+            ]
+        self.assertIn("kobo.token.create", actions)
+        self.assertIn("kobo.token.rotate", actions)
+
+        # 2. Chunked pagination (SYNC_PAGE_SIZE=2 across 5 books including FB2)
+        seen_titles = []
+        uuid_by_title = {}
+        sync_tok = ""
+        pages = 0
+        with mock.patch.object(kobo_router, "SYNC_PAGE_SIZE", 2):
+            while True:
+                pages += 1
+                self.assertLessEqual(pages, 10, "pagination did not terminate")
+                hdrs = {"x-kobo-synctoken": sync_tok} if sync_tok else {}
+                r = self.client.get(f"/kobo/{tok}/v1/library/sync", headers=hdrs)
+                self.assertEqual(r.status_code, 200)
+                items = r.json()
+                self.assertLessEqual(len(items), 2)
+                for it in items:
+                    self.assertIn("NewEntitlement", it)
+                    t = it["NewEntitlement"]["BookMetadata"]["Title"]
+                    seen_titles.append(t)
+                    uuid_by_title[t] = it["NewEntitlement"]["BookEntitlement"]["Id"]
+                sync_tok = r.headers.get("x-kobo-synctoken") or ""
+                if r.headers.get("x-kobo-sync") == "done":
+                    break
+                self.assertEqual(r.headers.get("x-kobo-sync"), "continue")
+        self.assertGreaterEqual(pages, 3)
+        self.assertEqual(
+            set(seen_titles),
+            {"Harden One", "Harden Two", "Harden Three", "Harden Four", "Harden FB2"},
+        )
+
+        # FB2 downloads cleanly as KEPUB
+        r_fb2_dl = self.client.get(f"/kobo/{tok}/download/{fb2_b['id']}/kepub")
+        self.assertEqual(r_fb2_dl.status_code, 200, r_fb2_dl.text)
+        with zipfile.ZipFile(io.BytesIO(r_fb2_dl.content), "r") as zf:
+            self.assertEqual(zf.read("mimetype"), b"application/epub+zip")
+
+        # 3. ChangedEntitlement emitted on title / series / cover edits
+        r_patch = self.client.patch(
+            f"/api/books/{ep1['id']}",
+            headers=h,
+            json={"title": "Harden One Revised", "series": "HardSeries", "series_index": 1},
+        )
+        self.assertEqual(r_patch.status_code, 200)
+        r_meta_sync = self.client.get(f"/kobo/{tok}/v1/library/sync", headers={"x-kobo-synctoken": sync_tok})
+        self.assertEqual(r_meta_sync.status_code, 200)
+        meta_items = r_meta_sync.json()
+        self.assertEqual(len(meta_items), 1)
+        self.assertIn("ChangedEntitlement", meta_items[0])
+        self.assertEqual(meta_items[0]["ChangedEntitlement"]["BookMetadata"]["Title"], "Harden One Revised")
+        sync_tok = r_meta_sync.headers.get("x-kobo-synctoken") or ""
+
+        # 4. Batched ReadingStates processes ALL entries + SpentReadingMinutes delta logging
+        u1 = uuid_by_title["Harden One"]
+        u2 = uuid_by_title["Harden Two"]
+        r_batch = self.client.put(
+            f"/kobo/{tok}/v1/library/{u1}/state",
+            json={
+                "ReadingStates": [
+                    {
+                        "EntitlementId": u1,
+                        "CurrentBookmark": {"ProgressPercent": 30},
+                        "Statistics": {"SpentReadingMinutes": 25},
+                        "StatusInfo": {"Status": "Reading"},
+                    },
+                    {
+                        "EntitlementId": u2,
+                        "CurrentBookmark": {"ProgressPercent": 50},
+                        "Statistics": {"SpentReadingMinutes": 15},
+                        "StatusInfo": {"Status": "Reading"},
+                    },
+                ]
+            },
+        )
+        self.assertEqual(r_batch.status_code, 200)
+        self.assertEqual(len(r_batch.json()["UpdateResults"]), 2)
+        with db.conn() as con:
+            s1 = con.execute(
+                "SELECT SUM(minutes) AS m FROM reading_sessions WHERE user_id=? AND book_id=?",
+                (b_user["id"], ep1["id"]),
+            ).fetchone()["m"]
+            s2 = con.execute(
+                "SELECT SUM(minutes) AS m FROM reading_sessions WHERE user_id=? AND book_id=?",
+                (b_user["id"], ep2["id"]),
+            ).fetchone()["m"]
+        self.assertAlmostEqual(s1, 25.0, places=2)
+        self.assertAlmostEqual(s2, 15.0, places=2)
+
+        # Re-sending identical cumulative SpentReadingMinutes does NOT double-count;
+        # sending higher cumulative value logs only the delta.
+        self.client.put(
+            f"/kobo/{tok}/v1/library/{u1}/state",
+            json={"ReadingStates": [{"EntitlementId": u1, "CurrentBookmark": {"ProgressPercent": 31}, "Statistics": {"SpentReadingMinutes": 25}}]},
+        )
+        self.client.put(
+            f"/kobo/{tok}/v1/library/{u1}/state",
+            json={"ReadingStates": [{"EntitlementId": u1, "CurrentBookmark": {"ProgressPercent": 40}, "Statistics": {"SpentReadingMinutes": 40}}]},
+        )
+        with db.conn() as con:
+            s1_after = con.execute(
+                "SELECT SUM(minutes) AS m FROM reading_sessions WHERE user_id=? AND book_id=?",
+                (b_user["id"], ep1["id"]),
+            ).fetchone()["m"]
+        self.assertAlmostEqual(s1_after, 40.0, places=2)
+
+        # 5. Archive & un-archive API re-emits NewEntitlement on next sync
+        self.assertEqual(self.client.delete(f"/kobo/{tok}/v1/library/{u2}").status_code, 200)
+        arch = self.client.get("/api/kobo/archived", headers=h)
+        self.assertEqual(arch.status_code, 200)
+        self.assertEqual([a["book_id"] for a in arch.json()], [ep2["id"]])
+        self.assertEqual(self.client.post(f"/api/kobo/archived/{ep2['id']}/restore", headers=h).status_code, 200)
+        self.assertEqual(self.client.get("/api/kobo/archived", headers=h).json(), [])
+        r_resync = self.client.get(f"/kobo/{tok}/v1/library/sync", headers={"x-kobo-synctoken": sync_tok})
+        self.assertTrue(any("NewEntitlement" in it and it["NewEntitlement"]["BookEntitlement"]["Id"] == u2 for it in r_resync.json()))
+        sync_tok = r_resync.headers.get("x-kobo-synctoken") or ""
+
+        # 6. Scoped collection deleted -> must NOT wipe device with DeletedEntitlement!
+        col_id = self.client.post("/api/collections", headers=h, json={"name": "Temp Kobo Col"}).json()["id"]
+        self.client.post(f"/api/collections/{col_id}/books", headers=h, json={"book_id": ep3["id"]})
+        self.client.post(f"/api/collections/{col_id}/books", headers=h, json={"book_id": pdf1["id"]})
+        self.assertEqual(
+            self.client.put(
+                "/api/kobo/config",
+                headers=h,
+                json={"shelf_type": "collection", "shelf_id": col_id, "kepub_enabled": True, "enabled": True},
+            ).status_code,
+            200,
+        )
+        self.assertEqual(self.client.delete(f"/api/collections/{col_id}", headers=h).status_code, 200)
+        cfg_warn = self.client.get("/api/kobo/config", headers=h).json()
+        self.assertTrue(cfg_warn["scope_missing"])
+        r_guard = self.client.get(f"/kobo/{tok}/v1/library/sync", headers={"x-kobo-synctoken": sync_tok})
+        self.assertEqual(r_guard.status_code, 200)
+        self.assertEqual(r_guard.json(), [])
+        self.assertEqual(r_guard.headers.get("x-kobo-sync"), "done")
+        # Synced books preserved in DB
+        with db.conn() as con:
+            cnt = con.execute("SELECT COUNT(*) c FROM kobo_synced_books WHERE user_id=?", (b_user["id"],)).fetchone()["c"]
+        self.assertGreaterEqual(cnt, 4)
+
+        # Revoke logs audit entry
+        self.assertEqual(self.client.delete("/api/kobo/token", headers=h).status_code, 200)
+        with db.conn() as con:
+            rev_actions = [
+                r["action"]
+                for r in con.execute("SELECT action FROM audit_log WHERE actor_id=?", (b_user["id"],)).fetchall()
+            ]
+        self.assertIn("kobo.token.revoke", rev_actions)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -146,7 +146,7 @@ let docsTab = "api", docsLoaded = false;
 let zhPage = 1, zhTotal = 1;
 let me_sources = { zlib: false, libgen: false, zlib_domain: "", libgen_mirrors: [] };
 let me_devices = [], me_role = "";
-let me_email = "", me_timezone = "UTC", me_smtp_ready = false;
+let me_email = "", me_timezone = "UTC", me_smtp_ready = false, me_kindle_from = "";
 let me_has_password = true, me_oidc_linked = false, me_oidc_enabled = false, me_oidc_name = "Pocket ID";
 
 /* ---------- transfer stack (upload progress) ---------- */
@@ -1509,7 +1509,8 @@ function renderKindleDialog(b) {
     const row = document.createElement("button");
     row.type = "button";
     row.className = "kindle-device";
-    row.innerHTML = `<strong>${esc(d.label)}</strong><span class="result-sub">${esc(d.email)}</span>`;
+    const defBadge = d.is_default ? ' <span class="badge">Default</span>' : "";
+    row.innerHTML = `<strong>${esc(d.label)}</strong>${defBadge}<span class="result-sub">${esc(d.email)}</span>`;
     row.onclick = async () => {
       row.disabled = true;
       row.textContent = "Sending…";
@@ -4939,9 +4940,16 @@ function applyMe(me) {
   me_email = me.email || "";
   me_timezone = me.timezone || "UTC";
   me_smtp_ready = !!me.smtp_ready;
+  me_kindle_from = me.kindle_from || "";
   me_devices = me.devices || [];
   // devices but no send button => admin SMTP missing; say why instead of a dead-end
   $("#smtp-hint").hidden = !(me_devices.length && !me_kindle);
+  const fromHint = $("#kindle-from-hint");
+  const fromAddr = $("#kindle-from-addr");
+  if (fromHint && fromAddr) {
+    fromHint.hidden = !me_kindle_from;
+    fromAddr.textContent = me_kindle_from;
+  }
   me_id = me.id;
   me_sources = me.sources || me_sources;
   $("#ai-btn").hidden = !me_sources.ai;
@@ -5203,7 +5211,7 @@ function setAdminTab(tab, fromHash = false) {
   ["devices", "account", "users", "settings", "zlib", "api", "import", "sso"].forEach((t) => { $(`#admin-${t}`).hidden = t !== tab; });
   $("#admin-error").textContent = "";
   if (currentView === "admin" && (!fromHash || clamped)) syncHash("admin");
-  if (tab === "devices") { loadDevices(); loadKoboConfig(); }
+  if (tab === "devices") { loadDevices(); loadKoboConfig(); loadKoreaderConfig(); }
   if (tab === "account") {
     $("#account-email").value = me_email || "";
     const tzInput = $("#account-timezone");
@@ -5429,7 +5437,53 @@ async function loadDevices() {
   for (const d of devs) {
     const row = document.createElement("div");
     row.className = "admin-row";
-    row.innerHTML = `<strong>${esc(d.label)}</strong><span class="au-email">${esc(d.email)}</span>`;
+    const defBadge = d.is_default ? ' <span class="badge">Default</span>' : "";
+    row.innerHTML = `<strong>${esc(d.label)}</strong>${defBadge}<span class="au-email">${esc(d.email)}</span>`;
+    const actions = document.createElement("div");
+    actions.className = "au-actions";
+    if (!d.is_default) {
+      const defBtn = document.createElement("button");
+      defBtn.type = "button";
+      defBtn.className = "btn-ghost";
+      defBtn.textContent = "Set default";
+      defBtn.onclick = async () => {
+        try { await api(`/api/kindle/devices/${d.id}`, { method: "PATCH", json: { is_default: true } }); loadDevices(); refreshMe(); }
+        catch (e) { adminFail(e); }
+      };
+      actions.appendChild(defBtn);
+    }
+    const renBtn = document.createElement("button");
+    renBtn.type = "button";
+    renBtn.className = "btn-ghost";
+    renBtn.textContent = "Rename";
+    renBtn.onclick = () => {
+      if (row.querySelector(".dev-rename-form")) return;
+      const form = document.createElement("form");
+      form.className = "admin-row dev-rename-form";
+      const inp = document.createElement("input");
+      inp.type = "text";
+      inp.value = d.label || "";
+      inp.maxLength = 120;
+      const saveBtn = document.createElement("button");
+      saveBtn.type = "submit";
+      saveBtn.className = "btn-primary";
+      saveBtn.textContent = "Save";
+      const cancelBtn = document.createElement("button");
+      cancelBtn.type = "button";
+      cancelBtn.className = "btn-ghost";
+      cancelBtn.textContent = "Cancel";
+      cancelBtn.onclick = () => form.remove();
+      form.onsubmit = async (ev) => {
+        ev.preventDefault();
+        try {
+          await api(`/api/kindle/devices/${d.id}`, { method: "PATCH", json: { label: inp.value.trim() } });
+          loadDevices(); refreshMe();
+        } catch (e) { adminFail(e); }
+      };
+      form.append(inp, saveBtn, cancelBtn);
+      row.appendChild(form);
+      inp.focus();
+    };
     const del = document.createElement("button");
     del.type = "button";
     del.className = "btn-ghost";
@@ -5438,7 +5492,8 @@ async function loadDevices() {
       try { await api(`/api/kindle/devices/${d.id}`, { method: "DELETE" }); loadDevices(); refreshMe(); }
       catch (e) { adminFail(e); }
     };
-    row.appendChild(del);
+    actions.append(renBtn, del);
+    row.appendChild(actions);
     box.appendChild(row);
   }
 }
@@ -5483,8 +5538,45 @@ function renderKoboShelfSelect(selectedType, selectedId) {
   }
 }
 
+async function loadKoboArchived() {
+  const wrap = $("#kobo-archived-wrap");
+  const list = $("#kobo-archived-list");
+  if (!wrap || !list) return;
+  try {
+    const items = await api("/api/kobo/archived");
+    if (!Array.isArray(items) || !items.length) {
+      wrap.hidden = true;
+      list.innerHTML = "";
+      return;
+    }
+    wrap.hidden = false;
+    list.innerHTML = "";
+    for (const it of items) {
+      const row = document.createElement("div");
+      row.className = "admin-row";
+      row.innerHTML = `<strong>${esc(it.title || "Untitled")}</strong><span class="au-email">${esc(it.authors || "")}</span>`;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "btn-ghost";
+      btn.textContent = "Restore to Kobo";
+      btn.onclick = async () => {
+        try {
+          await api(`/api/kobo/archived/${it.book_id}/restore`, { method: "POST" });
+          toast("Book queued to re-sync to Kobo", "ok");
+          await loadKoboConfig();
+        } catch (err) { adminFail(err); }
+      };
+      row.appendChild(btn);
+      list.appendChild(row);
+    }
+  } catch {
+    wrap.hidden = true;
+  }
+}
+
 async function loadKoboConfig() {
   const statusEl = $("#kobo-status-line");
+  const warnEl = $("#kobo-scope-warn");
   try {
     const [cfg, cols, shelves] = await Promise.all([
       api("/api/kobo/config"),
@@ -5500,8 +5592,10 @@ async function loadKoboConfig() {
     $("#kobo-gen-btn").textContent = configured ? "Rotate sync URL" : "Generate sync URL";
     $("#kobo-revoke-btn").hidden = !configured;
     $("#kobo-config-form").hidden = !configured;
+    if (warnEl) warnEl.hidden = !cfg.scope_missing;
     if (!configured) {
       statusEl.textContent = "Not configured yet — generate a sync URL to connect your Kobo.";
+      if ($("#kobo-archived-wrap")) $("#kobo-archived-wrap").hidden = true;
       return;
     }
     $("#kobo-enabled").checked = Boolean(cfg.enabled);
@@ -5510,7 +5604,9 @@ async function loadKoboConfig() {
     renderKoboShelfSelect(cfg.shelf_type || "all", cfg.shelf_id);
     const syncText = cfg.last_sync_at ? `last sync ${cfg.last_sync_at}` : "never synced";
     const prefixText = cfg.token_prefix ? `token ${cfg.token_prefix}… · ` : "";
-    statusEl.textContent = `${prefixText}${cfg.synced_count || 0} synced books · ${syncText}`;
+    const archText = cfg.archived_count ? ` · ${cfg.archived_count} archived` : "";
+    statusEl.textContent = `${prefixText}${cfg.synced_count || 0} synced books${archText} · ${syncText}`;
+    loadKoboArchived();
   } catch (e) {
     statusEl.textContent = e.message;
   }
@@ -5587,6 +5683,73 @@ $("#kobo-config-form").onsubmit = async (e) => {
     toast("Kobo settings saved", "ok");
   } catch (err) { adminFail(err); }
 };
+
+/* ----- KOReader Sync card (under Settings -> devices) ----- */
+async function loadKoreaderConfig() {
+  const statusEl = $("#koreader-status-line");
+  const urlEl = $("#koreader-sync-url");
+  const userEl = $("#koreader-username");
+  const clearBtn = $("#koreader-clear-btn");
+  if (!statusEl) return;
+  try {
+    const cfg = await api("/api/koreader/config");
+    if (urlEl) urlEl.textContent = cfg.sync_url || `${location.origin}/api/koreader`;
+    if (userEl) userEl.textContent = cfg.username || "";
+    if (clearBtn) clearBtn.hidden = !cfg.configured;
+    statusEl.textContent = cfg.configured
+      ? "Configured — enter your username and dedicated sync password in KOReader's Progress Sync settings."
+      : "Not configured yet — set a dedicated sync password below to connect KOReader.";
+  } catch (e) {
+    statusEl.textContent = e.message;
+  }
+}
+
+const koKeyForm = $("#koreader-key-form");
+if (koKeyForm) {
+  koKeyForm.onsubmit = async (e) => {
+    e.preventDefault();
+    const inp = $("#koreader-sync-key");
+    const syncKey = inp ? inp.value : "";
+    try {
+      await api("/api/koreader/config", { method: "PUT", json: { sync_key: syncKey } });
+      if (inp) inp.value = "";
+      toast("KOReader sync password saved", "ok");
+      await loadKoreaderConfig();
+    } catch (err) { adminFail(err); }
+  };
+}
+const koClearBtn = $("#koreader-clear-btn");
+if (koClearBtn) {
+  koClearBtn.onclick = async () => {
+    const ok = await confirmDialog("Clear KOReader sync password?", "Stock KOReader devices using this password will no longer authenticate.", "Clear");
+    if (!ok) return;
+    try {
+      await api("/api/koreader/config", { method: "DELETE" });
+      toast("KOReader sync password cleared", "ok");
+      await loadKoreaderConfig();
+    } catch (err) { adminFail(err); }
+  };
+}
+
+/* ----- Admin SMTP Test button ----- */
+const smtpTestBtn = $("#smtp-test-btn");
+if (smtpTestBtn) {
+  smtpTestBtn.onclick = async () => {
+    const resEl = $("#smtp-test-result");
+    const to = ($("#smtp-test-to")?.value || "").trim();
+    smtpTestBtn.disabled = true;
+    if (resEl) resEl.textContent = "Sending…";
+    try {
+      const out = await api("/api/admin/kindle/test", { method: "POST", json: { to } });
+      if (resEl) resEl.textContent = `Test email sent to ${out.to}`;
+      toast("Test email sent", "ok");
+    } catch (err) {
+      if (resEl) resEl.textContent = err.message;
+    } finally {
+      smtpTestBtn.disabled = false;
+    }
+  };
+}
 
 /* ----- users tab ----- */
 let adminUsersSeq = 0;

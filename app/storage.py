@@ -30,6 +30,26 @@ def file_hashes(path: Path) -> tuple[str, str]:
     return h256.hexdigest(), hmd5.hexdigest()
 
 
+_KOREADER_CHUNK_SIZE = 1024
+# Matches KOReader's frontend/util.lua partialMD5 loop (for i = -1, 10 do lshift(1024, 2*i)):
+# In LuaJIT BitOp, lshift(1024, -2) wraps to 0 mod 2^32, so the sampled offsets are
+# 0 followed by 1024 * 4^i for i = 0..10 (1024 .. 1,073,741,824).
+_KOREADER_OFFSETS = (0, *(1024 << (2 * i) for i in range(11)))
+
+
+def koreader_partial_md5(path: Path) -> str:
+    """Compute KOReader's partial MD5 fingerprint for kosync document matching."""
+    hmd5 = hashlib.md5(usedforsecurity=False)
+    with open(path, "rb") as f:
+        for off in _KOREADER_OFFSETS:
+            f.seek(off)
+            sample = f.read(_KOREADER_CHUNK_SIZE)
+            if not sample:
+                break
+            hmd5.update(sample)
+    return hmd5.hexdigest()
+
+
 def book_path(sha: str, ext: str, *, mkdir: bool = True) -> Path:
     p = BOOKS_DIR / sha[:2] / sha[2:4]
     if mkdir:
