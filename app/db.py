@@ -256,6 +256,8 @@ CREATE TABLE IF NOT EXISTS user_integrations(
   token TEXT NOT NULL DEFAULT '',
   enabled INTEGER NOT NULL DEFAULT 1,
   last_sync_at TEXT,
+  last_error TEXT NOT NULL DEFAULT '',
+  last_error_at TEXT,
   PRIMARY KEY(user_id, provider)
 );
 CREATE TABLE IF NOT EXISTS smart_shelves(
@@ -787,6 +789,12 @@ def init() -> None:
                 c.execute("ALTER TABLE user_book_meta ADD COLUMN tags TEXT NOT NULL DEFAULT ''")
             if "reread_count" not in ubm_cols:
                 c.execute("ALTER TABLE user_book_meta ADD COLUMN reread_count INTEGER NOT NULL DEFAULT 0")
+        ui_cols = {r["name"] for r in c.execute("PRAGMA table_info(user_integrations)")}
+        if ui_cols:
+            if "last_error" not in ui_cols:
+                c.execute("ALTER TABLE user_integrations ADD COLUMN last_error TEXT NOT NULL DEFAULT ''")
+            if "last_error_at" not in ui_cols:
+                c.execute("ALTER TABLE user_integrations ADD COLUMN last_error_at TEXT")
         fts_cols = {r["name"] for r in c.execute("PRAGMA table_info(books_fts)")}
         if not {"series", "description", "language", "year", "ext"}.issubset(fts_cols):
             for stmt in (

@@ -60,6 +60,10 @@ const requiredIds = [
   "hc-enabled",
   "hc-status",
   "hc-clear",
+  "hc-test-btn",
+  "hc-test-result",
+  "hardcover-admin-test-btn",
+  "hardcover-admin-test-result",
 ];
 
 for (const id of requiredIds) {
@@ -79,6 +83,9 @@ for (const needle of [
   "/api/import/goodreads",
   "/api/import/calibre",
   "/api/integrations/hardcover",
+  "/api/integrations/hardcover/test",
+  "/api/admin/hardcover/test",
+  "last_error",
   "loadWishlist",
   "loadHardcoverConfig",
   '"import"',

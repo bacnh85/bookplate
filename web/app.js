@@ -5386,11 +5386,35 @@ async function loadHardcoverConfig() {
       ? `Saved (${cfg.token_hint}) — paste to replace`
       : "Paste your Hardcover Bearer token";
     $("#hc-clear").hidden = !cfg.configured;
-    $("#hc-status").textContent = cfg.configured
-      ? `Configured (${cfg.token_hint}) · ${cfg.enabled ? "Enabled" : "Paused"}${cfg.last_sync_at ? ` · Last synced ${cfg.last_sync_at}` : ""}`
-      : "Not configured.";
+    const statusParts = [];
+    if (cfg.configured) {
+      statusParts.push(`Configured (${cfg.token_hint}) · ${cfg.enabled ? "Enabled" : "Paused"}`);
+      if (cfg.last_sync_at) statusParts.push(`Last synced ${cfg.last_sync_at}`);
+      if (cfg.last_error) {
+        statusParts.push(`Last error${cfg.last_error_at ? ` (${cfg.last_error_at})` : ""}: ${cfg.last_error}`);
+      }
+    }
+    $("#hc-status").textContent = cfg.configured ? statusParts.join(" · ") : "Not configured.";
+    $("#hc-test-result").textContent = "";
   } catch (err) { adminFail(err); }
 }
+
+$("#hc-test-btn").onclick = async () => {
+  const resEl = $("#hc-test-result");
+  resEl.textContent = "Testing…";
+  $("#hc-test-btn").disabled = true;
+  try {
+    const out = await api("/api/integrations/hardcover/test", {
+      method: "POST",
+      json: { token: $("#hc-token").value.trim() },
+    });
+    const who = out.username ? `@${out.username}` : `user #${out.user_id}`;
+    resEl.textContent = `OK — connected as ${who} (${out.latency_ms}ms)`;
+  } catch (e) {
+    resEl.textContent = `Failed: ${e.message}`;
+  }
+  $("#hc-test-btn").disabled = false;
+};
 
 $("#hc-scrobble-form").onsubmit = async (e) => {
   e.preventDefault();
@@ -6014,6 +6038,23 @@ $("#libgen-test-btn").onclick = async () => {
   $("#libgen-test-btn").disabled = false;
 };
 
+$("#hardcover-admin-test-btn").onclick = async () => {
+  const resEl = $("#hardcover-admin-test-result");
+  resEl.textContent = "Testing…";
+  $("#hardcover-admin-test-btn").disabled = true;
+  try {
+    const out = await api("/api/admin/hardcover/test", {
+      method: "POST",
+      json: { api_key: $("#set-hardcover-key").value.trim() },
+    });
+    const who = out.username ? `@${out.username}` : `user #${out.user_id}`;
+    resEl.textContent = `OK — ${who} (${out.latency_ms}ms)`;
+  } catch (e) {
+    resEl.textContent = `Failed: ${e.message}`;
+  }
+  $("#hardcover-admin-test-btn").disabled = false;
+};
+
 let adminSettingsSection = "sources";
 function setSettingsSection(sec) {
   const valid = ["sources", "email-auth", "watch", "appearance", "maintenance", "audit"];
@@ -6132,6 +6173,7 @@ async function loadAdminSettings() {
   $("#set-ai-base").value = s["ai.base_url"] || "";
   $("#set-ai-model").value = s["ai.model"] || "";
   $("#ai-test-result").textContent = "";
+  $("#hardcover-admin-test-result").textContent = "";
   $("#set-tts-enabled").checked = s["tts.enabled"] === "1";
   $("#set-tts-base").value = s["tts.base_url"] || "";
   $("#set-tts-model").value = s["tts.model"] || "";

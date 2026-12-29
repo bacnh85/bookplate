@@ -238,11 +238,19 @@ class TestDocsHtml(unittest.TestCase):
     def test_contract_strings_present(self):
         src = self.DOCS.read_text()
         mcp_tools = re.findall(r"@mcp\.tool\(\)\s*(?:async\s+)?def\s+(\w+)", self.MCP_SRC.read_text())
-        self.assertGreaterEqual(len(mcp_tools), 68)
-        for needle in ["/opds", "/mcp", "Authorization: Bearer", "openapi.json",
-                       "kindle.com", "@kindle.com", "/api/books", "/api/tokens",
-                       "/api/ai/chat", "api.z.ai/api/paas/v4"] + [f"<code>{t}</code>" for t in mcp_tools]:
+        self.assertGreaterEqual(len(mcp_tools), 90)
+        for needle in [
+            "/opds", "/opds/v2", "/mcp", "Authorization: Bearer", "openapi.json",
+            "kindle.com", "@kindle.com", "EPUB, PDF, and FB2", "/api/books", "/api/tokens",
+            "/api/ai/chat", "api.z.ai/api/paas/v4", "/api/koreader", "Watch Folder",
+            "BOOKPLATE_TRUST_PROXY", "BOOKPLATE_ALLOW_LOCAL_LOGIN",
+            "BOOKPLATE_MAX_UPLOAD_MB", "BOOKPLATE_MCP_MAX_UPLOAD_MB", "BOOKPLATE_INGEST_WATCH",
+        ] + [f"<code>{t}</code>" for t in mcp_tools]:
             self.assertIn(needle, src, f"docs.html lost contract string: {needle}")
+        # send_to_kindle should appear next to the Kindle device management tools
+        self.assertLess(src.index("<code>list_kindle_devices</code>"), src.index("<code>send_to_kindle</code>"))
+        self.assertLess(src.index("<code>delete_kindle_device</code>"), src.index("<code>send_to_kindle</code>"))
+        self.assertLess(src.index("<code>send_to_kindle</code>"), src.index("<code>get_kobo_config</code>"))
 
     def test_no_executable_content_in_fragment(self):
         """docs.html is injected via innerHTML, where <script> never runs but

@@ -19,7 +19,7 @@ from fastapi import BackgroundTasks, Body, FastAPI, File, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 
-from . import ai, broadcast, collections, db, download_queue, errors, ingest_watch, ingestion, kindle, library, metadata, notebook, oidc, reading_activity, services, settings, sharing, shelf_matcher
+from . import ai, broadcast, collections, db, download_queue, errors, hardcover, ingest_watch, ingestion, kindle, library, metadata, notebook, oidc, reading_activity, services, settings, sharing
 from .assets import AssetDelivery
 from .sources import SourceConfigError, SourceError, SourceQuotaExhausted, SourceUnavailable, libgen_source, parse_size, registry, zlib_source
 from .sources.libgen import DEFAULT_MIRRORS as LIBGEN_DEFAULT_MIRRORS, validate_mirror_urls
@@ -1049,19 +1049,8 @@ def bulk_books(
     user=UserDep,
     background_tasks: BackgroundTasks = None,
 ):
-    ids = list(dict.fromkeys(req.book_ids))
-    if req.action == "group":
-        if len(ids) < 2:
-            raise HTTPException(400, "select at least two books to link as editions")
-        linked = 0
-        for other_id in ids[1:]:
-            try:
-                library.group_books(user, ids[0], other_id)
-                linked += 1
-            except (errors.NotFoundError, errors.ForbiddenError):
-                continue
-        return {"ok": True, "affected": linked + 1 if linked else 0}
     if req.action == "remetadata":
+        ids = list(dict.fromkeys(req.book_ids))
         affected = 0
         for bid in ids:
             try:
@@ -1070,84 +1059,14 @@ def bulk_books(
             except (errors.NotFoundError, errors.ForbiddenError):
                 continue
         return {"ok": True, "affected": affected}
-    target_tags: list[str] = []
-    if req.action in ("tag_add", "tag_remove"):
-        norm_in = services.normalize_tags(req.tag or "")
-        if not norm_in:
-            raise HTTPException(400, "tag is required")
-        target_tags = [t.strip() for t in norm_in.split(",") if t.strip()]
-    unlink_targets: list[Path] = []
-    scrobbles: list[reading_activity.ScrobblePayload] = []
-    affected = 0
-    with db.conn() as con:
-        col = None
-        if req.action in ("collection_add", "collection_remove"):
-            if req.collection_id is None:
-                raise HTTPException(400, "collection_id is required")
-            col = collections.editable_collection(con, req.collection_id, user["id"])
-        for bid in ids:
-            if req.action == "status":
-                try:
-                    res = reading_activity.update_book_meta(
-                        user["id"], bid, status=req.status, con=con
-                    )
-                except reading_activity.BookNotVisibleError:
-                    continue
-                affected += 1
-                if res.scrobble is not None:
-                    scrobbles.append(res.scrobble)
-            elif req.action in ("tag_add", "tag_remove"):
-                if not services.book_visible(con, user["id"], bid):
-                    continue
-                row = con.execute(
-                    "SELECT tags FROM user_book_meta WHERE user_id=? AND book_id=?",
-                    (user["id"], bid),
-                ).fetchone()
-                cur_norm = services.normalize_tags(row["tags"] if row else "")
-                cur_list = [t.strip() for t in cur_norm.split(",") if t.strip()] if cur_norm else []
-                if req.action == "tag_add":
-                    seen = {t.lower() for t in cur_list}
-                    for t in target_tags:
-                        if t.lower() not in seen:
-                            cur_list.append(t)
-                            seen.add(t.lower())
-                else:
-                    drop = {t.lower() for t in target_tags}
-                    cur_list = [t for t in cur_list if t.lower() not in drop]
-                try:
-                    res = reading_activity.update_book_meta(
-                        user["id"], bid, tags=", ".join(cur_list), con=con
-                    )
-                except reading_activity.BookNotVisibleError:
-                    continue
-                affected += 1
-                if res.scrobble is not None:
-                    scrobbles.append(res.scrobble)
-            elif req.action == "collection_add":
-                if not services.book_visible(con, user["id"], bid):
-                    continue
-                if col["user_id"] != user["id"] and not services.book_visible(con, col["user_id"], bid):
-                    raise HTTPException(403, "only books accessible to the collection owner can be added")
-                con.execute("INSERT OR IGNORE INTO collection_books(collection_id, book_id) VALUES(?,?)",
-                            (req.collection_id, bid))
-                affected += 1
-            elif req.action == "collection_remove":
-                cur = con.execute(
-                    "DELETE FROM collection_books WHERE collection_id=? AND book_id=?",
-                    (req.collection_id, bid),
-                )
-                if cur.rowcount:
-                    affected += 1
-            elif req.action == "delete":
-                try:
-                    unlink_targets.extend(
-                        services.soft_or_hard_remove_book(con, bid, user["id"], trash=True)
-                    )
-                except errors.NotFoundError:
-                    continue
-                affected += 1
-    for p in unlink_targets:
-        p.unlink(missing_ok=True)
+    affected, scrobbles = library.bulk_books(
+        user,
+        req.book_ids,
+        req.action,
+        status=req.status,
+        collection_id=req.collection_id,
+        tag=req.tag,
+    )
     for sc in scrobbles:
         journal_router.schedule_scrobble(background_tasks, sc)
     return {"ok": True, "affected": affected}
@@ -1291,50 +1210,7 @@ def _mark_shelf_rows(user_id: int, results: list[dict]) -> list[dict]:
     """Cross-check visible library books by zlib_id, lowercase md5, or
     shelf_matcher (ISBN / title+author) so uploads and cross-source editions
     show 'On shelf ✓' with their shelf book_id."""
-    if not results:
-        return results
-    with db.conn() as con:
-        rows = con.execute(
-            f"""SELECT b.id, b.title, b.norm_title, b.authors, b.isbn,
-                       b.zlib_id, b.md5
-                FROM books b
-                WHERE b.id IN ({services.visible_book_ids_sql('?')})
-                ORDER BY b.id ASC""",
-            (user_id, user_id, user_id),
-        ).fetchall()
-    if not rows:
-        return results
-    by_zid: dict[str, int] = {}
-    by_md5: dict[str, int] = {}
-    shelf_dicts: list[dict] = []
-    for row in rows:
-        d = dict(row)
-        shelf_dicts.append(d)
-        if d.get("zlib_id"):
-            by_zid.setdefault(str(d["zlib_id"]), d["id"])
-        if d.get("md5"):
-            by_md5.setdefault(str(d["md5"]).lower(), d["id"])
-    index = shelf_matcher.build_shelf_index(shelf_dicts)
-    for r in results:
-        rid = str(r.get("id") or "").strip()
-        bid = by_zid.get(rid) or by_md5.get(rid.lower())
-        if bid is None:
-            raw_isbn = r.get("isbn")
-            isbns = [raw_isbn] if isinstance(raw_isbn, str) else (raw_isbn or ())
-            if isinstance(raw_isbn, str) and "," in raw_isbn:
-                isbns = [p.strip() for p in raw_isbn.split(",") if p.strip()]
-            matched = shelf_matcher.match_book(
-                index,
-                isbns=isbns,
-                title=str(r.get("name") or r.get("title") or ""),
-                authors=str(r.get("authors") or ""),
-            )
-            if matched is not None:
-                bid = matched["id"]
-        if bid is not None:
-            r["in_library"] = True
-            r["book_id"] = bid
-    return results
+    return library.mark_shelf_rows(user_id, results)
 
 
 @app.get("/api/sources")
@@ -2063,6 +1939,17 @@ async def admin_kindle_test(req: SmtpTestReq | None = None, admin=AdminDep):
         raise HTTPException(502, str(e))
     services.log_audit(admin, "admin.smtp.test", "smtp", res["to"])
     return res
+
+
+class HardcoverAdminTestReq(BaseModel):
+    api_key: str = Field(default="", max_length=2000)
+
+
+@app.post("/api/admin/hardcover/test")
+async def admin_hardcover_test(req: HardcoverAdminTestReq | None = None, admin=AdminDep):
+    return await hardcover.test_admin_connection(
+        api_key_override=req.api_key if req else "",
+    )
 
 
 @app.post("/api/admin/ai/test")

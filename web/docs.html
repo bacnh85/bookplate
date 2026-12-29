@@ -40,49 +40,116 @@ curl -H "Authorization: Bearer bp_YOUR_TOKEN" \
 
   <h4>Endpoints</h4>
 
-  <h5>Auth &amp; account</h5>
+  <h5>Auth, account &amp; OIDC</h5>
   <table>
     <thead><tr><th>Method</th><th>Path</th><th>Purpose</th></tr></thead>
     <tbody>
+      <tr><td><code>GET</code></td><td><code>/api/auth/config</code></td><td>registration mode and OIDC availability</td></tr>
       <tr><td><code>POST</code></td><td><code>/api/auth/register</code></td><td><code>{username, password, email?}</code> — lands as <em>pending</em> until an admin approves</td></tr>
       <tr><td><code>POST</code></td><td><code>/api/auth/login</code></td><td><code>{username, password}</code> → <code>{token}</code> + session cookie</td></tr>
-      <tr><td><code>GET</code></td><td><code>/api/me</code></td><td>your profile (including email), Kindle devices, which sources are configured</td></tr>
+      <tr><td><code>POST</code></td><td><code>/api/auth/session</code> · <code>/logout</code> · <code>/logout-all</code></td><td>refresh session cookie, sign out, or invalidate sessions everywhere</td></tr>
+      <tr><td><code>POST</code></td><td><code>/api/auth/password</code></td><td>change your local password</td></tr>
+      <tr><td><code>GET</code></td><td><code>/api/auth/oidc/login</code> · <code>/callback</code></td><td>start/complete Pocket ID / OIDC Single Sign-On flow (PKCE S256)</td></tr>
+      <tr><td><code>POST</code> / <code>DELETE</code></td><td><code>/api/auth/oidc/link</code></td><td>link or unlink an OIDC identity on your account</td></tr>
+      <tr><td><code>GET</code></td><td><code>/api/me</code></td><td>your profile (email, timezone, OIDC state, sender address), Kindle devices, and configured sources</td></tr>
       <tr><td><code>PUT</code></td><td><code>/api/me/email</code></td><td><code>{email}</code> — set, update, or clear your optional email address</td></tr>
+      <tr><td><code>PUT</code></td><td><code>/api/me/timezone</code></td><td><code>{timezone}</code> — IANA timezone for streaks, daily/yearly goals, and stats</td></tr>
+      <tr><td><code>PUT</code></td><td><code>/api/me/broadcast-preferences</code></td><td>opt out of or re-enable Kindle broadcasts</td></tr>
       <tr><td><code>GET</code></td><td><code>/api/tokens</code></td><td>list your API tokens (no secrets)</td></tr>
       <tr><td><code>POST</code></td><td><code>/api/tokens</code></td><td><code>{label}</code> → <code>{token}</code> — shown once, store it now</td></tr>
       <tr><td><code>DELETE</code></td><td><code>/api/tokens/{id}</code></td><td>revoke a token</td></tr>
     </tbody>
   </table>
 
-  <h5>Books</h5>
+  <h5>Books, Editions, Trash &amp; Bulk</h5>
   <table>
     <thead><tr><th>Method</th><th>Path</th><th>Purpose</th></tr></thead>
     <tbody>
-      <tr><td><code>GET</code></td><td><code>/api/books?q=</code></td><td>your shelf (own + shared), full-text search across title/author/categories/ISBN; quoted phrases allowed</td></tr>
-      <tr><td><code>GET</code></td><td><code>/api/books/{id}</code></td><td>full metadata + your reading progress</td></tr>
-      <tr><td><code>POST</code></td><td><code>/api/books</code></td><td>upload — multipart <code>file=@book.epub</code>; PDF, EPUB, MOBI, AZW, AZW3, PRC, FB2, CBZ; auto-metadata + dedup</td></tr>
-      <tr><td><code>GET</code></td><td><code>/api/books/{id}/file</code></td><td>the book file (add <code>?dl=1</code> for a download attachment); supports HTTP Range; add <code>?reader=1</code> to prefer the linearized PDF derivative (the in-app reader does — originals are never modified)</td></tr>
+      <tr><td><code>GET</code></td><td><code>/api/books?q=&amp;group_editions=&amp;limit=&amp;offset=</code></td><td>your shelf (own + shared), FTS5 search across title/author/categories/ISBN/series/tags/review</td></tr>
+      <tr><td><code>GET</code></td><td><code>/api/books/{id}</code></td><td>full metadata, journal fields, linked <code>alt_formats</code>, and reading progress</td></tr>
+      <tr><td><code>POST</code></td><td><code>/api/books</code></td><td>upload — multipart <code>file=@book.epub</code>; PDF, EPUB, MOBI, AZW, AZW3, PRC, FB2, CBZ; auto-metadata + SHA-256 dedup</td></tr>
+      <tr><td><code>POST</code></td><td><code>/api/books/{id}/replace</code></td><td>replace an owned book file while migrating collections, progress, sessions, journal, shares, public links, and locked metadata</td></tr>
+      <tr><td><code>POST</code></td><td><code>/api/books/bulk</code></td><td>bulk <code>status</code>, <code>delete</code> (Trash), <code>collection_add</code>/<code>remove</code>, <code>tag_add</code>/<code>remove</code>, <code>group</code>, or <code>remetadata</code></td></tr>
+      <tr><td><code>GET</code></td><td><code>/api/books/{id}/file</code></td><td>book bytes (<code>?dl=1</code> attachment, <code>?reader=1</code> linearized PDF, <code>?embed_meta=1</code> embed EPUB metadata/cover); supports HTTP Range</td></tr>
       <tr><td><code>GET</code></td><td><code>/api/books/{id}/cover</code></td><td>cover image</td></tr>
-      <tr><td><code>PATCH</code></td><td><code>/api/books/{id}</code></td><td>edit metadata fields (title, authors, year, …) — uploader or admin</td></tr>
-      <tr><td><code>POST</code></td><td><code>/api/books/{id}/remetadata</code></td><td><code>{query}</code> optional “Author - Title” hint — re-runs the whole extraction/enrichment chain</td></tr>
-      <tr><td><code>POST</code></td><td><code>/api/books/{id}/cover</code></td><td>re-fetch the cover (embedded art → PDF page-1 → enrichment → generated)</td></tr>
-      <tr><td><code>POST</code></td><td><code>/api/books/{id}/share</code></td><td><code>{username}</code> — share the book with another user</td></tr>
-      <tr><td><code>PUT</code></td><td><code>/api/books/{id}/progress</code></td><td><code>{cfi, pct}</code> — save reading position (what the in-app reader does)</td></tr>
-      <tr><td><code>DELETE</code></td><td><code>/api/books/{id}</code></td><td>remove from shelf (uploader or admin)</td></tr>
+      <tr><td><code>PATCH</code></td><td><code>/api/books/{id}</code></td><td>edit metadata fields (title, authors, series, …) — any active Shelf Owner or admin</td></tr>
+      <tr><td><code>POST</code></td><td><code>/api/books/{id}/remetadata</code></td><td><code>{query, force?}</code> — re-run metadata extraction and enrichment</td></tr>
+      <tr><td><code>POST</code> / <code>PUT</code></td><td><code>/api/books/{id}/cover</code></td><td>re-fetch cover (<code>POST</code>) or upload a custom cover image (<code>PUT</code>)</td></tr>
+      <tr><td><code>POST</code> / <code>DELETE</code></td><td><code>/api/books/{id}/group</code></td><td>link two editable books as format editions of one Work Group, or detach</td></tr>
+      <tr><td><code>GET</code></td><td><code>/api/series</code></td><td>visible books grouped by series in reading order</td></tr>
+      <tr><td><code>GET</code></td><td><code>/api/authors</code> · <code>/api/authors/{author_name}</code></td><td>aggregated Author Hubs with series and standalone works</td></tr>
+      <tr><td><code>GET</code></td><td><code>/api/tags</code></td><td>personal tags with book counts</td></tr>
+      <tr><td><code>DELETE</code></td><td><code>/api/books/{id}?trash=1</code></td><td>remove from shelf (<code>?trash=1</code> moves to reversible Trash)</td></tr>
+      <tr><td><code>GET</code></td><td><code>/api/trash</code></td><td>list soft-deleted books in your Trash</td></tr>
+      <tr><td><code>POST</code></td><td><code>/api/trash/{id}/restore</code> · <code>/api/trash/restore-all</code></td><td>restore one or all trashed books</td></tr>
+      <tr><td><code>DELETE</code></td><td><code>/api/trash/{id}</code> · <code>POST /api/trash/empty</code></td><td>permanently purge one or all trashed books</td></tr>
     </tbody>
   </table>
 
-  <h5>Collections</h5>
+  <h5>Metadata Match &amp; Locks</h5>
   <table>
     <thead><tr><th>Method</th><th>Path</th><th>Purpose</th></tr></thead>
     <tbody>
-      <tr><td><code>GET</code></td><td><code>/api/collections</code></td><td>your collections (optional <code>?book_id=</code> adds a <code>member</code> flag)</td></tr>
-      <tr><td><code>POST</code></td><td><code>/api/collections</code></td><td><code>{name}</code></td></tr>
-      <tr><td><code>GET</code></td><td><code>/api/collections/{id}</code></td><td>collection with its visible books</td></tr>
-      <tr><td><code>PATCH</code></td><td><code>/api/collections/{id}</code></td><td>rename (<code>{name}</code>)</td></tr>
-      <tr><td><code>POST</code></td><td><code>/api/collections/{id}/books</code></td><td><code>{book_id}</code> — file a book</td></tr>
-      <tr><td><code>DELETE</code></td><td><code>/api/collections/{id}/books/{book_id}</code></td><td>remove a book</td></tr>
-      <tr><td><code>DELETE</code></td><td><code>/api/collections/{id}</code></td><td>delete the collection (books stay on shelves)</td></tr>
+      <tr><td><code>GET</code></td><td><code>/api/books/{id}/metadata/candidates?q=&amp;isbn=</code></td><td>search Hardcover, Google Books, and Open Library candidates</td></tr>
+      <tr><td><code>POST</code></td><td><code>/api/books/{id}/metadata/apply</code></td><td>selectively apply metadata fields/cover and optionally lock applied fields</td></tr>
+      <tr><td><code>PUT</code></td><td><code>/api/books/{id}/locks</code></td><td>set locked metadata fields (plus <code>cover</code>) protected from remetadata/refetch</td></tr>
+    </tbody>
+  </table>
+
+  <h5>Reading Progress, Journal, Goals &amp; Stats</h5>
+  <table>
+    <thead><tr><th>Method</th><th>Path</th><th>Purpose</th></tr></thead>
+    <tbody>
+      <tr><td><code>PUT</code></td><td><code>/api/books/{id}/progress</code></td><td><code>{cfi, pct, elapsed_minutes?, client_ts?}</code> — save reading position &amp; active duration</td></tr>
+      <tr><td><code>PUT</code></td><td><code>/api/books/{id}/meta</code></td><td>update status, half-star rating, started/finished dates, review, personal tags, reread count</td></tr>
+      <tr><td><code>GET</code> / <code>POST</code></td><td><code>/api/books/{id}/reads</code></td><td>list or create dated Read Entries (re-reads)</td></tr>
+      <tr><td><code>PATCH</code> / <code>DELETE</code></td><td><code>/api/books/{id}/reads/{log_id}</code></td><td>edit or delete a Read Entry</td></tr>
+      <tr><td><code>GET</code> / <code>PUT</code></td><td><code>/api/goals</code></td><td>get or set yearly books target and daily reading minutes target</td></tr>
+      <tr><td><code>GET</code></td><td><code>/api/stats</code></td><td>reading minutes, streak, yearly finished count, 30-day activity, and top books (in user timezone)</td></tr>
+    </tbody>
+  </table>
+
+  <h5>Collections, Smart Shelves, Wishlist &amp; Sharing</h5>
+  <table>
+    <thead><tr><th>Method</th><th>Path</th><th>Purpose</th></tr></thead>
+    <tbody>
+      <tr><td><code>GET</code> / <code>POST</code></td><td><code>/api/collections</code></td><td>list (optional <code>?book_id=</code>) or create collections</td></tr>
+      <tr><td><code>GET</code> / <code>PATCH</code> / <code>DELETE</code></td><td><code>/api/collections/{id}</code></td><td>read, rename, or delete a collection</td></tr>
+      <tr><td><code>POST</code> / <code>DELETE</code></td><td><code>/api/collections/{id}/books</code> · <code>/{book_id}</code></td><td>add or remove books in an editable collection</td></tr>
+      <tr><td><code>GET</code> / <code>POST</code> / <code>DELETE</code></td><td><code>/api/collections/{id}/shares</code> · <code>/{uid}</code> · <code>/me</code></td><td>share owned collection (read-only or collaborative) or leave a shared collection</td></tr>
+      <tr><td><code>GET</code> / <code>POST</code></td><td><code>/api/smart-shelves</code> · <code>/preview</code></td><td>list/create rule-based Smart Shelves or preview matching books</td></tr>
+      <tr><td><code>PATCH</code> / <code>DELETE</code> / <code>GET</code></td><td><code>/api/smart-shelves/{id}</code> · <code>/books</code></td><td>update, delete, or evaluate a Smart Shelf</td></tr>
+      <tr><td><code>GET</code> / <code>POST</code> / <code>PATCH</code> / <code>DELETE</code></td><td><code>/api/wishlist</code> · <code>/{id}</code></td><td>manage unowned books you want to acquire</td></tr>
+      <tr><td><code>POST</code> / <code>GET</code> / <code>DELETE</code></td><td><code>/api/books/{id}/share</code> · <code>/shares</code> · <code>/shares/{uid}</code></td><td>share an owned book directly with another household user</td></tr>
+      <tr><td><code>GET</code> / <code>POST</code> / <code>DELETE</code></td><td><code>/api/public-links</code> · <code>/{id}</code></td><td>manage expiring, password-protected, download-capped public links</td></tr>
+      <tr><td><code>GET</code> / <code>POST</code></td><td><code>/s/{token}</code> · <code>/unlock</code> · <code>/cover/{bid}</code> · <code>/download/{bid}</code></td><td>guest download page for a public share link</td></tr>
+    </tbody>
+  </table>
+
+  <h5>Annotations, Notebook, Vocabulary, Daily Review &amp; Importers</h5>
+  <table>
+    <thead><tr><th>Method</th><th>Path</th><th>Purpose</th></tr></thead>
+    <tbody>
+      <tr><td><code>GET</code> / <code>POST</code></td><td><code>/api/books/{id}/annotations?include_shared=</code></td><td>list (with optional Book Club shared notes) or create highlights/underlines/bookmarks</td></tr>
+      <tr><td><code>PATCH</code> / <code>DELETE</code></td><td><code>/api/annotations/{id}</code></td><td>update note/color/kind/shared/tags/favorited/review_state or delete</td></tr>
+      <tr><td><code>GET</code></td><td><code>/api/annotations/export.md</code> · <code>.obsidian.md</code> · <code>.json</code></td><td>export annotations (Markdown, Obsidian callouts, Readwise v2 <code>{"highlights":[...]}</code>)</td></tr>
+      <tr><td><code>GET</code></td><td><code>/api/notebook/highlights</code> · <code>/tags</code> · <code>/export</code></td><td>unified Notebook search, tag counts, and export</td></tr>
+      <tr><td><code>POST</code></td><td><code>/api/notebook/link</code></td><td>link unlinked external Kindle/Kobo clippings to a shelf book</td></tr>
+      <tr><td><code>POST</code></td><td><code>/api/notebook/import/kindle</code> · <code>/kobo</code></td><td>import <code>My Clippings.txt</code> or Kobo SQLite highlights/vocab</td></tr>
+      <tr><td><code>GET</code> / <code>POST</code> / <code>PATCH</code> / <code>DELETE</code></td><td><code>/api/vocab</code> · <code>/{id}</code></td><td>manage saved vocabulary flashcards</td></tr>
+      <tr><td><code>GET</code></td><td><code>/api/vocab/export?format=</code></td><td>export vocabulary as Anki TSV, CSV, or JSON</td></tr>
+      <tr><td><code>GET</code> / <code>PUT</code></td><td><code>/api/review/settings</code></td><td>get/update Daily Review caps and <code>include_external</code></td></tr>
+      <tr><td><code>GET</code> / <code>POST</code></td><td><code>/api/review/today</code> · <code>/submit</code> · <code>/undo</code></td><td>fetch due Daily Review queue, submit SM-2/highlight decision, or undo last action</td></tr>
+      <tr><td><code>POST</code></td><td><code>/api/import/goodreads</code> · <code>/calibre</code></td><td>import Goodreads/StoryGraph CSV or Calibre <code>metadata.db</code></td></tr>
+    </tbody>
+  </table>
+
+  <h5>Hardcover Scrobbling</h5>
+  <table>
+    <thead><tr><th>Method</th><th>Path</th><th>Purpose</th></tr></thead>
+    <tbody>
+      <tr><td><code>GET</code> / <code>PUT</code> / <code>DELETE</code></td><td><code>/api/integrations/hardcover</code></td><td>manage your personal Hardcover scrobbling token (includes <code>last_sync_at</code>, <code>last_error</code>, <code>last_error_at</code>)</td></tr>
+      <tr><td><code>POST</code></td><td><code>/api/integrations/hardcover/test</code></td><td>verify your personal Hardcover scrobbling token</td></tr>
     </tbody>
   </table>
 
@@ -91,61 +158,73 @@ curl -H "Authorization: Bearer bp_YOUR_TOKEN" \
     <thead><tr><th>Method</th><th>Path</th><th>Purpose</th></tr></thead>
     <tbody>
       <tr><td><code>GET</code></td><td><code>/api/sources</code></td><td>list registered book sources and status</td></tr>
-      <tr><td><code>GET</code></td><td><code>/api/sources/search?q=&page=&ext=&lang=</code></td><td>search all enabled sources in parallel (merged &amp; deduplicated, partial-failure tolerant)</td></tr>
-      <tr><td><code>GET</code></td><td><code>/api/sources/{source}/search?q=&page=&ext=&lang=</code></td><td>search a specific source (<code>zlibrary</code> / <code>libgen</code>) with native pagination</td></tr>
+      <tr><td><code>GET</code></td><td><code>/api/sources/search?q=&amp;page=&amp;ext=&amp;lang=</code></td><td>search all enabled sources in parallel (merged &amp; deduplicated, partial-failure tolerant)</td></tr>
+      <tr><td><code>GET</code></td><td><code>/api/sources/{source}/search?q=&amp;page=&amp;ext=&amp;lang=</code></td><td>search a specific source (<code>zlibrary</code> / <code>libgen</code>) with native pagination</td></tr>
+      <tr><td><code>GET</code></td><td><code>/api/sources/libgen/cover?url=&amp;full=</code></td><td>mirror-restricted LibGen cover image proxy</td></tr>
       <tr><td><code>POST</code></td><td><code>/api/sources/{source}/queue</code></td><td><code>{id, name, authors, cover, extension, size, isbn?, year?, language?, publisher?, description?}</code> — queue a download</td></tr>
-      <tr><td><code>GET</code></td><td><code>/api/sources/queue</code></td><td>queue + job statuses (with cross-source <code>in_library</code> via MD5/zlib_id)</td></tr>
-      <tr><td><code>DELETE</code></td><td><code>/api/sources/queue/{job_id}</code></td><td>cancel/remove a job</td></tr>
-      <tr><td><code>POST</code></td><td><code>/api/sources/queue/{job_id}/retry</code></td><td>retry a failed job</td></tr>
-      <tr><td><code>GET</code></td><td><code>/api/zlib/search?q=&page=&ext=&lang=</code></td><td>backwards-compatible Z-Library search</td></tr>
-      <tr><td><code>GET</code></td><td><code>/api/zlib/limits</code></td><td>daily Z-Library quota state (aggregate: <code>{total_remaining, total_allowed, accounts:[…]}</code>)</td></tr>
-      <tr><td><code>POST/GET/DELETE</code></td><td><code>/api/zlib/queue</code></td><td>backwards-compatible Z-Library queue endpoints</td></tr>
-      <tr><td><code>POST</code></td><td><code>/api/zlib/queue/{job_id}/retry</code></td><td>backwards-compatible retry endpoint for failed jobs</td></tr>
+      <tr><td><code>GET</code> / <code>DELETE</code></td><td><code>/api/sources/queue?status=</code></td><td>list queue jobs (with <code>in_library</code> &amp; <code>book_id</code>) or bulk-clear by status</td></tr>
+      <tr><td><code>POST</code></td><td><code>/api/sources/queue/retry-failed</code></td><td>retry all failed jobs in your queue</td></tr>
+      <tr><td><code>POST</code> / <code>DELETE</code></td><td><code>/api/sources/queue/{job_id}/cancel</code> · <code>/retry</code> · <code>/{job_id}</code></td><td>cancel in-flight job, retry failed job, or remove job</td></tr>
+      <tr><td><code>GET</code></td><td><code>/api/zlib/limits</code></td><td>daily Z-Library quota summary across enabled pool accounts (<code>{total_remaining, total_allowed, accounts:[…]}</code>)</td></tr>
+      <tr><td><code>GET</code> / <code>POST</code> / <code>DELETE</code></td><td><code>/api/zlib/search</code> · <code>/queue</code></td><td>backwards-compatible Z-Library aliases (also supports <code>/cancel</code>, <code>/retry</code>, <code>/retry-failed</code>)</td></tr>
     </tbody>
   </table>
-  <p class="result-sub">All users share the Z-Library account pool and its daily quota —
-  the queue is FIFO, rotates to the next account when one runs dry, and waits out the
-  limit automatically.</p>
+  <p class="result-sub">Each Book Source runs its own independent worker so LibGen downloads
+  never wait behind Z-Library quotas. Z-Library rotates across the configured account pool
+  with per-user round-robin claiming and cools down automatically until the daily reset.</p>
 
-  <h5>Send to Kindle</h5>
+  <h5>Send to Kindle, Kobo Sync, KOReader Sync &amp; OPDS</h5>
   <table>
     <thead><tr><th>Method</th><th>Path</th><th>Purpose</th></tr></thead>
     <tbody>
-      <tr><td><code>GET</code></td><td><code>/api/kindle/devices</code></td><td>your registered Kindle addresses</td></tr>
-      <tr><td><code>POST</code></td><td><code>/api/kindle/devices</code></td><td><code>{label, email}</code> — email must end in <code>@kindle.com</code></td></tr>
-      <tr><td><code>DELETE</code></td><td><code>/api/kindle/devices/{id}</code></td><td>remove a device</td></tr>
-      <tr><td><code>POST</code></td><td><code>/api/books/{id}/send-to-kindle</code></td><td><code>{device_id}</code> — email the book (EPUB/PDF) via the server's SMTP gateway</td></tr>
+      <tr><td><code>GET</code> / <code>POST</code> / <code>PATCH</code> / <code>DELETE</code></td><td><code>/api/kindle/devices</code> · <code>/{id}</code></td><td>list, add (<code>@kindle.com</code>), rename/set default, or remove Kindle devices</td></tr>
+      <tr><td><code>POST</code></td><td><code>/api/books/{id}/send-to-kindle</code></td><td><code>{device_id}</code> — email EPUB, PDF, or auto-converted FB2 via SMTP</td></tr>
+      <tr><td><code>GET</code> / <code>PUT</code></td><td><code>/api/kobo/config</code></td><td>get/update Kobo Sync scope (<code>all</code>/<code>collection</code>/<code>smart_shelf</code>), KEPUB, enabled</td></tr>
+      <tr><td><code>POST</code> / <code>DELETE</code></td><td><code>/api/kobo/token</code></td><td>generate/rotate or revoke your Kobo Sync token</td></tr>
+      <tr><td><code>GET</code> / <code>POST</code></td><td><code>/api/kobo/archived</code> · <code>/{book_id}/restore</code></td><td>list archived Kobo books or restore one so it re-syncs</td></tr>
+      <tr><td><code>GET</code> / <code>PUT</code> / <code>DELETE</code></td><td><code>/kobo/{token}/v1/…</code></td><td>stock Kobo Store API emulation (init, paginated sync, download/KEPUB, covers, progress/stats, archive)</td></tr>
+      <tr><td><code>GET</code> / <code>PUT</code> / <code>DELETE</code></td><td><code>/api/koreader/config</code></td><td>view status, set/rotate dedicated KOReader sync password, or clear it</td></tr>
+      <tr><td><code>GET</code> / <code>POST</code> / <code>PUT</code></td><td><code>/api/koreader/healthcheck</code> · <code>/users/create</code> · <code>/users/auth</code> · <code>/syncs/progress</code></td><td>stock KOReader progress sync (accepts <code>kosync</code> MD5 key or <code>bp_</code> bearer token)</td></tr>
+      <tr><td><code>GET</code></td><td><code>/opds</code> · <code>/nav</code> · <code>/collections</code> · <code>/smart-shelves</code> · <code>/series</code> · <code>/authors</code></td><td>OPDS 1.2 Atom feeds (paginated, Basic auth with password or <code>bp_</code> token)</td></tr>
+      <tr><td><code>GET</code></td><td><code>/opds/v2</code> · <code>/collections</code> · <code>/smart-shelves</code> · <code>/series</code> · <code>/authors</code></td><td>OPDS 2.0 JSON catalog &amp; sub-feeds</td></tr>
     </tbody>
   </table>
 
-  <h5>Ask AI</h5>
+  <h5>Reader Tools &amp; Ask AI</h5>
   <table>
     <thead><tr><th>Method</th><th>Path</th><th>Purpose</th></tr></thead>
     <tbody>
-      <tr><td><code>POST</code></td><td><code>/api/ai/chat</code></td><td><code>{messages: [{role, content}]}</code> (last ≤16) — stateless; reply may include <em>action</em> proposals (queue books, create/fill collections) that you apply via the normal endpoints above. Rate-limited to 10/min.</td></tr>
+      <tr><td><code>GET</code></td><td><code>/api/define?word=&amp;lang=</code></td><td>dictionary lookup helper</td></tr>
+      <tr><td><code>POST</code></td><td><code>/api/translate</code></td><td>AI passage translation inside the reader</td></tr>
+      <tr><td><code>GET</code> / <code>POST</code></td><td><code>/api/tts/config</code> · <code>/api/tts</code></td><td>Neural TTS availability and audio synthesis</td></tr>
+      <tr><td><code>GET</code></td><td><code>/api/fonts</code> · <code>/api/fonts/{filename}</code></td><td>list and serve custom uploaded reader fonts</td></tr>
+      <tr><td><code>POST</code></td><td><code>/api/ai/chat</code> · <code>/api/ai/chat/stream</code></td><td>Ask AI chat (standard JSON or SSE stream with tool-progress events and Action Cards). Rate-limited to 10/min.</td></tr>
     </tbody>
   </table>
 
-  <h5>Admin (role=admin)</h5>
+  <h5>Health, Ops &amp; Admin (role=admin)</h5>
   <table>
     <thead><tr><th>Method</th><th>Path</th><th>Purpose</th></tr></thead>
     <tbody>
-      <tr><td><code>GET</code></td><td><code>/api/admin/users</code></td><td>all accounts (with email and Kindle device count)</td></tr>
-      <tr><td><code>POST</code></td><td><code>/api/admin/users</code></td><td><code>{username, password, role, email?}</code></td></tr>
-      <tr><td><code>PUT</code></td><td><code>/api/admin/users/{uid}/email</code></td><td><code>{email}</code> — set or clear a user's email address</td></tr>
+      <tr><td><code>GET</code></td><td><code>/api/health</code></td><td>container healthcheck</td></tr>
+      <tr><td><code>GET</code></td><td><code>/api/admin/audit</code></td><td>append-only administrative and security Audit Log (supports search, action filter, pagination)</td></tr>
+      <tr><td><code>GET</code></td><td><code>/api/admin/diagnostics</code></td><td>disk breakdown, worker health, and version diagnostics</td></tr>
+      <tr><td><code>GET</code></td><td><code>/api/admin/backup</code></td><td>download consistent SQLite snapshot (<code>VACUUM INTO</code> — DB only, excludes book files/covers)</td></tr>
+      <tr><td><code>POST</code></td><td><code>/api/admin/gc</code></td><td>scan or clean orphaned files in storage, <code>tmp/</code>, and aged <code>ingest/_failed/</code></td></tr>
+      <tr><td><code>GET</code> / <code>POST</code> / <code>DELETE</code></td><td><code>/api/admin/ingest/scan</code> · <code>/failed</code> · <code>/failed/{name}/retry</code> · <code>/failed/{name}</code></td><td>trigger Watch Folder scan, list/retry/delete quarantined <code>_failed/</code> files</td></tr>
+      <tr><td><code>POST</code> / <code>DELETE</code></td><td><code>/api/admin/fonts</code> · <code>/{filename}</code></td><td>upload or delete custom reader fonts (<code>.woff2</code>/<code>.ttf</code>/<code>.otf</code>)</td></tr>
+      <tr><td><code>GET</code> / <code>POST</code></td><td><code>/api/admin/users</code></td><td>list or create accounts (with email and Kindle device count)</td></tr>
+      <tr><td><code>PUT</code></td><td><code>/api/admin/users/{uid}/email</code></td><td>set or clear a user's email address</td></tr>
+      <tr><td><code>POST</code></td><td><code>/api/admin/users/{uid}/approve</code> · <code>/enable</code> · <code>/disable</code> · <code>/set-role</code> · <code>/reset-password</code></td><td>account lifecycle (last active admin protected with 409)</td></tr>
+      <tr><td><code>DELETE</code></td><td><code>/api/admin/users/{uid}/oidc</code></td><td>unlink a user's OIDC identity</td></tr>
       <tr><td><code>GET</code></td><td><code>/api/admin/books/{id}/broadcast/preview?target=</code></td><td>preview eligible recipients (<code>email</code>, <code>kindle</code>, or <code>both</code>) and skipped active users</td></tr>
-      <tr><td><code>POST</code></td><td><code>/api/admin/books/{id}/broadcast</code></td><td><code>{target, subject?, message?}</code> — queue background email broadcast to all active recipients</td></tr>
-      <tr><td><code>GET</code></td><td><code>/api/admin/broadcasts</code> · <code>/{bid}</code></td><td>list recent email broadcasts and inspect per-recipient delivery results</td></tr>
-      <tr><td><code>POST</code></td><td><code>/api/admin/users/{uid}/approve</code> · <code>/enable</code> · <code>/disable</code></td><td>account state</td></tr>
-      <tr><td><code>POST</code></td><td><code>/api/admin/users/{uid}/set-role</code></td><td><code>{role}</code> — last active admin is protected (409)</td></tr>
-      <tr><td><code>POST</code></td><td><code>/api/admin/users/{uid}/reset-password</code></td><td><code>{password}</code></td></tr>
+      <tr><td><code>POST</code></td><td><code>/api/admin/books/{id}/broadcast</code></td><td><code>{target, subject?, message?}</code> — queue background email broadcast</td></tr>
+      <tr><td><code>GET</code> / <code>POST</code></td><td><code>/api/admin/broadcasts</code> · <code>/{bid}</code> · <code>/{bid}/retry</code></td><td>list recent email broadcasts, inspect per-recipient results, or retry failed recipients</td></tr>
       <tr><td><code>GET</code> / <code>PUT</code></td><td><code>/api/admin/settings</code></td><td>server settings (<code>{values: {key: value}}</code>); secrets are masked on read</td></tr>
+      <tr><td><code>POST</code></td><td><code>/api/admin/oidc/test</code> · <code>/kindle/test</code> · <code>/ai/test</code> · <code>/hardcover/test</code></td><td>test OIDC discovery, SMTP delivery, AI endpoint, or server-wide Hardcover metadata key</td></tr>
       <tr><td><code>POST</code></td><td><code>/api/admin/sources/libgen/test</code></td><td>probe configured (or override <code>{mirrors}</code>) LibGen mirrors for health and latency</td></tr>
-      <tr><td><code>GET</code> / <code>POST</code></td><td><code>/api/admin/zlib/accounts</code></td><td>list / add pool accounts (<code>{label, email, password, domain}</code>; added accounts are logged in once immediately)</td></tr>
-      <tr><td><code>PATCH</code> / <code>DELETE</code></td><td><code>/api/admin/zlib/accounts/{id}</code></td><td>edit label/email/password/domain/enabled, or remove (session dir deleted)</td></tr>
-      <tr><td><code>POST</code></td><td><code>/api/admin/zlib/accounts/{id}/verify</code></td><td>one-time login + quota probe (health report)</td></tr>
-      <tr><td><code>GET</code></td><td><code>/api/admin/zlib/usage</code></td><td>per-account usage ledger (quota snapshots, resets, exhaustions, downloads, cooldowns)</td></tr>
-      <tr><td><code>GET</code></td><td><code>/api/admin/zlib/limits</code> · <code>/history</code> · <code>/library</code> · <code>/booklists</code></td><td>Z-Library account admin (quota, history re-queue, saved books; booklists not exposed by z-lib's API); optional <code>?account_id=</code> picks a pool account</td></tr>
+      <tr><td><code>GET</code> / <code>POST</code> / <code>PATCH</code> / <code>DELETE</code></td><td><code>/api/admin/zlib/accounts</code> · <code>/{id}</code> · <code>/{id}/verify</code></td><td>manage and verify Z-Library pool accounts</td></tr>
+      <tr><td><code>GET</code></td><td><code>/api/admin/zlib/usage</code> · <code>/limits</code> · <code>/history</code> · <code>/library</code> · <code>/booklists</code></td><td>Z-Library usage ledger, quota, history re-queue, and saved books</td></tr>
     </tbody>
   </table>
 
@@ -154,12 +233,12 @@ curl -H "Authorization: Bearer bp_YOUR_TOKEN" \
 curl -H "Authorization: Bearer bp_YOUR_TOKEN" \
   -F "file=@mybook.epub" http://localhost:8480/api/books
 
-# search the store and queue the first result
+# search all enabled stores and queue the first result
 curl -H "Authorization: Bearer bp_YOUR_TOKEN" \
-  "http://localhost:8480/api/zlib/search?q=project+hail+mary"
+  "http://localhost:8480/api/sources/search?q=project+hail+mary"
 curl -H "Authorization: Bearer bp_YOUR_TOKEN" -H "Content-Type: application/json" \
   -d '{"id":"&lt;id from search&gt;","name":"Project Hail Mary","authors":"Andy Weir"}' \
-  http://localhost:8480/api/zlib/queue
+  http://localhost:8480/api/sources/zlibrary/queue
 
 # save reading position (same call the web reader makes)
 curl -X PUT -H "Authorization: Bearer bp_YOUR_TOKEN" -H "Content-Type: application/json" \
@@ -174,9 +253,10 @@ curl -H "Authorization: Bearer bp_YOUR_TOKEN" -H "Content-Type: application/json
   <h3>MCP server</h3>
   <p>Bookplate exposes an <strong>MCP (Model Context Protocol)</strong> server, so AI
   agents — Claude Desktop, Claude Code, Cursor and any MCP client — can search your
-  shelf, organize collections, and queue downloads from the stores in natural language.
+  shelf, organize collections, manage sync settings, and queue downloads in natural language.
   The agent acts <em>as you</em>: it sees your shelf (your books + what's shared with
-  you) and can do everything your account can.</p>
+  you) and can do everything your account can. Journal and progress updates automatically
+  trigger configured <strong>Hardcover Scrobbling</strong>.</p>
 
   <h4>1. Create an API token</h4>
   <p><em>Settings → API</em> → give it a label like “Claude” → <strong>Create token</strong>.
@@ -205,15 +285,17 @@ curl -H "Authorization: Bearer bp_YOUR_TOKEN" -H "Content-Type: application/json
   the URL — the token crosses the network on every call. Treat the token like a password:
   anyone holding it has your account.</p>
 
-  <h4>Tools</h4>
+  <h4>Tools (90)</h4>
   <table>
     <thead><tr><th>Tool</th><th>Arguments</th><th>What it does</th></tr></thead>
     <tbody>
-      <tr><td><code>search_library</code></td><td><code>query?, limit?, offset?</code></td><td>full-text search of your visible books (title/authors/categories/ISBN); empty lists the most recent (1..200)</td></tr>
+      <tr><td><code>get_me</code></td><td>—</td><td>your profile, email, timezone, OIDC state, Kindle devices, and configured sources</td></tr>
+      <tr><td><code>search_library</code></td><td><code>query?, limit?, offset?, status?, format?, sort?, group_editions?</code></td><td>full-text search &amp; filter of your visible books (1..200)</td></tr>
       <tr><td><code>get_book</code></td><td><code>book_id</code></td><td>full metadata for one book</td></tr>
       <tr><td><code>upload_book</code></td><td><code>filename, content_base64 | source_url, …</code></td><td>upload a book directly (base64 or public URL, default 50 MB cap via <code>BOOKPLATE_MCP_MAX_UPLOAD_MB</code>), optionally setting metadata, filing into a collection, or replacing an existing book</td></tr>
       <tr><td><code>download_book</code></td><td><code>book_id, embed_meta?</code></td><td>download a visible book's bytes as base64 (optionally embedding updated EPUB metadata/cover)</td></tr>
       <tr><td><code>upload_cover</code></td><td><code>book_id, content_base64 | cover_url</code></td><td>upload a custom cover image (JPEG, PNG, WebP, GIF &le; 5 MB)</td></tr>
+      <tr><td><code>bulk_books</code></td><td><code>book_ids, action, status?, collection_id?, tag?</code></td><td>bulk status, delete (Trash), collection add/remove, tag add/remove, group, or remetadata</td></tr>
       <tr><td><code>delete_book</code></td><td><code>book_id, trash?</code></td><td>remove a book from your shelf (soft-deletes to Trash by default)</td></tr>
       <tr><td><code>list_trash</code></td><td>—</td><td>list books currently in your Trash</td></tr>
       <tr><td><code>restore_book</code></td><td><code>book_id</code></td><td>restore a soft-deleted book from Trash</td></tr>
@@ -225,7 +307,9 @@ curl -H "Authorization: Bearer bp_YOUR_TOKEN" -H "Content-Type: application/json
       <tr><td><code>delete_collection</code></td><td><code>collection_id</code></td><td>delete one of your collections</td></tr>
       <tr><td><code>add_to_collection</code></td><td><code>collection_id, book_ids</code></td><td>add books to an existing collection</td></tr>
       <tr><td><code>remove_from_collection</code></td><td><code>collection_id, book_ids</code></td><td>remove books from an editable collection</td></tr>
-      <tr><td><code>search_store</code></td><td><code>query, source?, ext?, lang?</code></td><td>search Z-Library, LibGen, or all enabled sources (<code>"zlibrary"</code>/<code>"libgen"</code>/<code>"all"</code>, default: whichever is configured)</td></tr>
+      <tr><td><code>list_sources</code></td><td>—</td><td>list registered Book Store sources and status</td></tr>
+      <tr><td><code>get_zlib_limits</code></td><td>—</td><td>aggregate daily Z-Library quota across enabled pool accounts</td></tr>
+      <tr><td><code>search_store</code></td><td><code>query, source?, ext?, lang?, page?</code></td><td>search Z-Library, LibGen, or all enabled sources with pagination and <code>in_library</code> shelf dedup</td></tr>
       <tr><td><code>queue_book</code></td><td><code>source, id, name?, …</code></td><td>queue a store result for download (fields come from <code>search_store</code> rows)</td></tr>
       <tr><td><code>list_queue</code></td><td>—</td><td>your download jobs with statuses</td></tr>
       <tr><td><code>retry_queue_job</code></td><td><code>job_id</code></td><td>retry a failed download job</td></tr>
@@ -241,8 +325,8 @@ curl -H "Authorization: Bearer bp_YOUR_TOKEN" -H "Content-Type: application/json
       <tr><td><code>get_author</code></td><td><code>author_name</code></td><td>author hub with books, series, and reading stats</td></tr>
       <tr><td><code>group_books</code></td><td><code>book_id, other_book_id</code></td><td>link two books as format editions of the same work</td></tr>
       <tr><td><code>ungroup_book</code></td><td><code>book_id</code></td><td>detach a book from its multi-format work group</td></tr>
-      <tr><td><code>update_book_journal</code></td><td><code>book_id, status?, rating?, …</code></td><td>update reading status, rating, dates, review, tags, or reread count</td></tr>
-      <tr><td><code>update_reading_progress</code></td><td><code>book_id, pct, cfi?</code></td><td>update reading progress (percent 0..100 and optional CFI)</td></tr>
+      <tr><td><code>update_book_journal</code></td><td><code>book_id, status?, rating?, …</code></td><td>update reading status, rating, dates, review, tags, or reread count (triggers Hardcover scrobbling)</td></tr>
+      <tr><td><code>update_reading_progress</code></td><td><code>book_id, pct, cfi?</code></td><td>update reading progress (percent 0..100 and optional CFI; triggers Hardcover scrobbling)</td></tr>
       <tr><td><code>get_reading_goals</code></td><td>—</td><td>get your yearly book target, daily minutes target, and progress</td></tr>
       <tr><td><code>set_reading_goals</code></td><td><code>yearly_books, daily_minutes</code></td><td>set yearly book and daily reading minutes targets</td></tr>
       <tr><td><code>list_read_logs</code></td><td><code>book_id</code></td><td>list reading/re-read log entries for a book</td></tr>
@@ -251,8 +335,8 @@ curl -H "Authorization: Bearer bp_YOUR_TOKEN" -H "Content-Type: application/json
       <tr><td><code>list_tags</code></td><td>—</td><td>list your personal tags with book counts</td></tr>
       <tr><td><code>get_reading_stats</code></td><td>—</td><td>reading minutes, streak, yearly finished count, and top books</td></tr>
       <tr><td><code>list_annotations</code></td><td><code>book_id, include_shared?</code></td><td>list highlights, underlines, and bookmarks on a book</td></tr>
-      <tr><td><code>create_annotation</code></td><td><code>book_id, cfi, text?, note?, …</code></td><td>create a highlight, underline, or bookmark on a book</td></tr>
-      <tr><td><code>update_annotation</code></td><td><code>annotation_id, note?, color?, …</code></td><td>update an annotation's note, color, kind, or sharing flag</td></tr>
+      <tr><td><code>create_annotation</code></td><td><code>book_id, cfi, text?, note?, color?, kind?, shared?, tags?</code></td><td>create a highlight, underline, or bookmark on a book</td></tr>
+      <tr><td><code>update_annotation</code></td><td><code>annotation_id, note?, color?, kind?, shared?, tags?, favorited?, review_state?</code></td><td>update an annotation's fields, tags, favorite, or review state</td></tr>
       <tr><td><code>delete_annotation</code></td><td><code>annotation_id</code></td><td>delete one of your annotations</td></tr>
       <tr><td><code>export_annotations</code></td><td><code>book_id?, format?</code></td><td>export annotations as <code>"markdown"</code>, <code>"obsidian"</code>, or <code>"json"</code></td></tr>
       <tr><td><code>list_wishlist</code></td><td>—</td><td>list items on your reading wishlist</td></tr>
@@ -267,15 +351,25 @@ curl -H "Authorization: Bearer bp_YOUR_TOKEN" -H "Content-Type: application/json
       <tr><td><code>list_kindle_devices</code></td><td>—</td><td>list your configured Send-to-Kindle devices</td></tr>
       <tr><td><code>add_kindle_device</code></td><td><code>email, label?</code></td><td>add a Send-to-Kindle address (<code>@kindle.com</code>)</td></tr>
       <tr><td><code>delete_kindle_device</code></td><td><code>device_id</code></td><td>delete a configured Send-to-Kindle device</td></tr>
+      <tr><td><code>send_to_kindle</code></td><td><code>book_id, device_id</code></td><td>email a book to one of your Kindle devices</td></tr>
+      <tr><td><code>get_kobo_config</code></td><td>—</td><td>get your Kobo Sync configuration and synced/archived counts</td></tr>
+      <tr><td><code>create_kobo_token</code></td><td><code>base_url?</code></td><td>create or rotate your Kobo Sync token (raw token returned once)</td></tr>
+      <tr><td><code>update_kobo_config</code></td><td><code>shelf_type?, shelf_id?, kepub_enabled?, enabled?</code></td><td>update Kobo Sync scope, KEPUB conversion, or enabled flag</td></tr>
+      <tr><td><code>revoke_kobo_token</code></td><td>—</td><td>revoke your Kobo Sync token and clear synced book state</td></tr>
+      <tr><td><code>list_kobo_archived</code></td><td>—</td><td>list books archived on your Kobo device</td></tr>
+      <tr><td><code>restore_kobo_archived</code></td><td><code>book_id</code></td><td>restore an archived book so it re-syncs to your Kobo</td></tr>
       <tr><td><code>search_notebook</code></td><td><code>query="", book_id?, tag="", source="all", limit=30</code></td><td>search Notebook highlights, notes, bookmarks, and external clippings</td></tr>
       <tr><td><code>list_notebook_tags</code></td><td>—</td><td>list tag counts across Notebook highlights and vocabulary</td></tr>
       <tr><td><code>link_external_highlights</code></td><td><code>source_title, book_id, source_authors=""</code></td><td>link unlinked external Kindle/Kobo highlights and vocab to a shelf book</td></tr>
       <tr><td><code>list_vocab</code></td><td><code>query="", tag="", state="", limit=50</code></td><td>list or search saved vocabulary flashcards</td></tr>
       <tr><td><code>save_vocab</code></td><td><code>word, definition="", translation="", target_lang="", context_sentence="", notes="", tags="", book_id?, cfi=""</code></td><td>save a word or phrase to your Vocabulary deck (merges if existing)</td></tr>
+      <tr><td><code>update_vocab</code></td><td><code>vocab_id, word?, definition?, translation?, …</code></td><td>update an owned vocabulary flashcard or SM-2 state</td></tr>
+      <tr><td><code>export_vocab</code></td><td><code>format="anki", query="", tag="", state="", book_id?</code></td><td>export vocabulary as <code>"anki"</code> (TSV), <code>"csv"</code>, or <code>"json"</code></td></tr>
       <tr><td><code>delete_vocab</code></td><td><code>vocab_id</code></td><td>delete a vocabulary flashcard by id</td></tr>
       <tr><td><code>get_daily_review</code></td><td>—</td><td>get today's due Daily Review highlights and SM-2 vocabulary cards</td></tr>
       <tr><td><code>submit_review</code></td><td><code>item_type, item_id, action</code></td><td>submit a Daily Review action for a highlight or vocab flashcard</td></tr>
-      <tr><td><code>send_to_kindle</code></td><td><code>book_id, device_id</code></td><td>email a book to one of your Kindle devices</td></tr>
+      <tr><td><code>get_review_settings</code></td><td>—</td><td>get Daily Review caps and <code>include_external</code></td></tr>
+      <tr><td><code>update_review_settings</code></td><td><code>daily_highlights?, daily_vocab?, include_external?</code></td><td>update Daily Review caps and <code>include_external</code></td></tr>
       <tr><td><code>share_book</code></td><td><code>book_id, username</code></td><td>share an owned book with another user</td></tr>
       <tr><td><code>list_book_shares</code></td><td><code>book_id</code></td><td>list users an owned book is shared with</td></tr>
       <tr><td><code>revoke_book_share</code></td><td><code>book_id, target_user_id</code></td><td>revoke direct book sharing with a user</td></tr>
@@ -288,75 +382,77 @@ curl -H "Authorization: Bearer bp_YOUR_TOKEN" -H "Content-Type: application/json
     </tbody>
   </table>
 
-  <p class="result-sub">Downloads are queued into the shared queue and respect the
-  Z-Library daily quota like everything else. The agent proposes; nothing happens that
-  your account couldn't do from the UI.</p>
+  <p class="result-sub">Downloads run in independent per-source workers and respect the
+  Z-Library account pool's daily quota. The agent proposes; nothing happens that your
+  account couldn't do from the UI.</p>
 </section>
 
 <section data-doc="opds" hidden>
   <h3>OPDS catalog</h3>
-  <p>Bookplate publishes your shelf as an <strong>OPDS 1.2</strong> catalog — the standard
-  way reader apps browse and download from a library. Point your iOS reader app at:</p>
-  <pre><code>http://&lt;your-server&gt;:8480/opds</code></pre>
-  <p>Sign in with your <strong>Bookplate username and password</strong> (HTTP Basic auth) —
-  not an API token. <strong>SSO-only accounts</strong> (without a local password) are the
-  exception: create a personal <code>bp_…</code> token under <em>Settings → API</em> and
-  use it as your OPDS password. You'll see every book you own plus books shared with you,
-  with covers, descriptions and one-tap downloads.</p>
+  <p>Bookplate publishes your shelf as both an <strong>OPDS 1.2</strong> Atom catalog and
+  an <strong>OPDS 2.0</strong> JSON catalog — including Collections, Smart Shelves,
+  Series, and Author Hubs with paginated sub-feeds. Point your reader app at:</p>
+  <pre><code>http://&lt;your-server&gt;:8480/opds       # OPDS 1.2 (Atom)
+http://&lt;your-server&gt;:8480/opds/v2    # OPDS 2.0 (JSON)</code></pre>
+  <p>Sign in via HTTP Basic auth with your <strong>Bookplate username</strong> and either
+  your <strong>password</strong> or a personal <code>bp_…</code> <strong>API token</strong>
+  (created under <em>Settings → API</em>; required for SSO-only accounts without a local
+  password). You'll see every book you own plus books shared with you, with covers,
+  descriptions, and one-tap downloads.</p>
 
   <h4>Adding the catalog on iOS</h4>
   <ul>
     <li><strong>KyBook 3</strong> — Network → OPDS catalogs → <strong>+</strong> → enter
-    the URL, your username and password.</li>
+    the URL, your username and password (or API token).</li>
     <li><strong>MapleRead</strong> — Shelf → OPDS → <strong>+</strong> → enter the URL
     and credentials.</li>
     <li><strong>Yomu</strong> — Catalogs → <strong>+</strong> → OPDS → enter the URL
     and credentials.</li>
   </ul>
   <p class="result-sub">Reading progress is not synced through OPDS — it's a download
-  channel. Read in the Bookplate web reader (or download from it) to keep your position
-  across devices.</p>
+  channel. Use the Bookplate web reader, Kobo Sync, or KOReader Sync to keep your
+  position across devices.</p>
 
   <div class="docs-warn">
-    <strong>Plain-HTTP caution.</strong> Basic auth sends your username and password
-    cleartext on every request. On a trusted home LAN this is fine; for anything wider,
-    put a TLS reverse proxy (e.g. Caddy) in front and use the
-    <code>https://</code> address in your reader app.
+    <strong>Plain-HTTP caution.</strong> Basic auth sends credentials cleartext on every
+    request. On a trusted home LAN this is fine; for anything wider, put a TLS reverse
+    proxy (e.g. Caddy) in front and use the <code>https://</code> address in your reader app.
   </div>
 </section>
 
 <section data-doc="kindle" hidden>
   <h3>Send to Kindle</h3>
   <p>One click on any shelf card (<code>⋯</code> menu → <strong>Send to Kindle</strong>)
-  emails the book to your Kindle through Amazon's document gateway. Kindle accepts
-  <strong>EPUB and PDF</strong>; other formats are converted where possible or rejected
-  by Amazon.</p>
+  emails the book to your Kindle through Amazon's document gateway. Bookplate supports
+  <strong>EPUB, PDF, and FB2</strong> (FB2 files are converted to EPUB automatically
+  before sending).</p>
 
   <h4>One-time setup</h4>
   <ol>
-    <li><strong>Register your device</strong> — <em>Settings → Kindle devices</em> → add a
-    label and your Kindle's address (find it in Amazon → Manage Your Content and Devices →
-    Preferences → Personal Document Settings; it ends in <code>@kindle.com</code>).</li>
+    <li><strong>Register your device</strong> — <em>Settings → Devices &amp; Sync</em>
+    (Kindle devices) → add a label and your Kindle's address (find it in Amazon → Manage
+    Your Content and Devices → Preferences → Personal Document Settings; it ends in
+    <code>@kindle.com</code>).</li>
     <li><strong>Approve the sender</strong> — add the server's sender email to your
     Amazon account's <em>Approved Personal Document E-mail List</em> (same Preferences
-    page). Admins see the configured sender address under <em>Admin → App settings →
-    Send to Kindle</em>; otherwise ask your admin for it.</li>
+    page). The configured sender address is shown directly under your Kindle settings
+    and in <em>Admin → App settings → Send to Kindle</em>.</li>
   </ol>
   <p class="result-sub">Not arriving? Check the approved-sender address matches exactly,
   look in your Kindle's Personal Documents library and your email spam folder, and make
-  sure the book is EPUB or PDF. The server admin configures the SMTP gateway once, under
-  <em>Admin → App settings</em>; sending stays disabled until then.</p>
+  sure the book is EPUB, PDF, or FB2. The server admin configures the SMTP gateway once
+  under <em>Admin → App settings</em>; sending stays disabled until then.</p>
 </section>
 
 <section data-doc="kobo" hidden>
-  <h3>Kobo wireless sync</h3>
-  <p>Bookplate can emulate the Kobo Store API so your Kobo e-reader downloads books directly
-  over Wi-Fi (with optional on-the-fly <strong>KEPUB</strong> conversion for EPUBs) and syncs
-  reading progress both ways.</p>
+  <h3>Kobo &amp; KOReader wireless sync</h3>
+  <p>Bookplate emulates the Kobo Store API so your Kobo e-reader downloads books directly
+  over Wi-Fi (with optional on-the-fly <strong>KEPUB</strong> conversion for EPUB/FB2)
+  and syncs reading progress and active reading minutes both ways.</p>
 
-  <h4>One-time setup</h4>
+  <h4>Kobo one-time setup</h4>
   <ol>
-    <li><strong>Generate a sync URL</strong> — open <em>Settings → Kindle devices → Kobo Sync</em>
+    <li><strong>Generate a sync URL</strong> — open <em>Settings → Devices &amp; Sync → Kobo Sync</em>
     and click <strong>Generate sync URL</strong>. Copy the shown URL / configuration snippet
     immediately (the raw token is shown once and stored hashed).</li>
     <li><strong>Connect your Kobo via USB</strong> — open the hidden folder
@@ -366,19 +462,39 @@ curl -H "Authorization: Bearer bp_YOUR_TOKEN" -H "Content-Type: application/json
     <pre><code>[OneStoreServices]
 api_endpoint=https://&lt;your-server&gt;/kobo/kobo_YOUR_TOKEN</code></pre></li>
     <li><strong>Eject and sync</strong> — safely eject your Kobo and tap the <strong>Sync</strong>
-    icon on your device. Compatible books (EPUB/KEPUB, PDF, CBZ) from your chosen shelf source
-    appear on your Kobo.</li>
+    icon on your device. Compatible books (EPUB/KEPUB, PDF, CBZ, FB2) from your chosen shelf
+    source appear on your Kobo with paginated sync and metadata updates.</li>
   </ol>
 
-  <h4>Options &amp; security</h4>
+  <h4>Kobo options &amp; security</h4>
   <ul>
     <li><strong>Shelf filter</strong> — sync all compatible books, a specific Collection, or a
-    Smart Shelf under <em>Settings → Kindle devices → Kobo Sync</em>.</li>
-    <li><strong>On-the-fly KEPUB</strong> — converts EPUBs to KEPUB on download for native Kobo
-    footnotes, reading stats, and chapter progress.</li>
+    Smart Shelf under <em>Settings → Devices &amp; Sync → Kobo Sync</em>. Deleting a scoped
+    shelf will not wipe your device.</li>
+    <li><strong>On-the-fly KEPUB</strong> — converts EPUB/FB2 to KEPUB on download for native
+    Kobo footnotes, reading stats, and chapter progress.</li>
+    <li><strong>Archived books</strong> — books removed on your Kobo appear under Archived
+    books in Settings, where you can restore them to re-sync.</li>
     <li><strong>Rotate or revoke</strong> — your sync URL carries your account's Kobo token;
     treat it like a password and rotate or revoke it anytime in Settings.</li>
   </ul>
+
+  <h4>KOReader Sync</h4>
+  <p>Bookplate implements the standard KOReader progress sync API (<code>kosync</code>) with
+  bidirectional Bookplate ↔ KOReader reading progress and partial MD5 matching for stock
+  KOReader devices.</p>
+  <ol>
+    <li><strong>Set a sync password</strong> — open <em>Settings → Devices &amp; Sync → KOReader Sync</em>
+    and set a dedicated KOReader sync password (stored as its <code>kosync</code> MD5 hash;
+    never your login password).</li>
+    <li><strong>Configure KOReader</strong> — on your device, open <em>Progress sync → Custom sync server</em>
+    and enter:
+    <pre><code>Custom sync server: https://&lt;your-server&gt;/api/koreader
+Username:           &lt;your Bookplate username&gt;
+Password:           &lt;your KOReader sync password&gt;</code></pre></li>
+    <li><strong>Legacy API tokens</strong> — clients sending a raw <code>bp_…</code> bearer
+    token in <code>x-auth-key</code> or <code>Authorization: Bearer</code> continue to work.</li>
+  </ol>
 </section>
 
 <section data-doc="selfhost" hidden>
@@ -413,8 +529,8 @@ docker compose up -d
   <code>BOOKPLATE_ADMIN_PASS</code>, or one is <strong>generated</strong> and printed once
   to the container log and saved to <code>data/initial_admin_password</code> — read it,
   sign in, then delete the file. After first login, configure everything in the UI under
-  <em>Admin → Settings</em> (Z-Library, LibGen, AI, SMTP, registration) — values
-  live in the database; no provider env vars, no restarts.</p>
+  <em>Admin → Settings</em> (Z-Library, LibGen, AI, TTS, Hardcover, SMTP, OIDC, Watch Folder,
+  registration) — values live in the database; no provider env vars, no restarts.</p>
 
   <h4>Environment variables (all optional)</h4>
   <table>
@@ -423,12 +539,18 @@ docker compose up -d
       <tr><td><code>BOOKPLATE_ADMIN_USER</code></td><td>bootstrap admin username — only used while the users table is empty</td></tr>
       <tr><td><code>BOOKPLATE_ADMIN_PASS</code></td><td>bootstrap admin password — if unset, generated (log + <code>initial_admin_password</code>)</td></tr>
       <tr><td><code>BOOKPLATE_DATA_DIR</code></td><td>data directory override (non-default volume mounts)</td></tr>
+      <tr><td><code>BOOKPLATE_TRUST_PROXY</code></td><td>set to <code>1</code> behind a reverse proxy so <code>X-Forwarded-For</code> / <code>X-Forwarded-Proto</code> are trusted for rate limits and OIDC/Kobo URLs</td></tr>
+      <tr><td><code>BOOKPLATE_ALLOW_LOCAL_LOGIN</code></td><td>set to <code>1</code> as a break-glass override to re-enable password sign-in when SSO-only mode is enabled</td></tr>
+      <tr><td><code>BOOKPLATE_MAX_UPLOAD_MB</code></td><td>maximum HTTP book upload size in MB (default <code>250</code>)</td></tr>
+      <tr><td><code>BOOKPLATE_MCP_MAX_UPLOAD_MB</code></td><td>maximum MCP <code>upload_book</code> / <code>download_book</code> payload size in MB (default <code>50</code>, capped by <code>BOOKPLATE_MAX_UPLOAD_MB</code>)</td></tr>
+      <tr><td><code>BOOKPLATE_INGEST_WATCH</code></td><td>set to <code>1</code> to force-enable the Watch Folder poller on <code>data/ingest/</code> (also toggleable in Admin settings)</td></tr>
     </tbody>
   </table>
 
   <h4>Backup, restore &amp; migration</h4>
-  <p>Stop the server, copy the volume (or the host <code>data/</code> dir), done. Moving a
-  local install into a named volume:</p>
+  <p>Stop the server, copy the volume (or the host <code>data/</code> dir), done.
+  <em>Admin → Ops</em> also offers an online <code>VACUUM INTO</code> SQLite snapshot
+  (database only — excludes book files and covers). Moving a local install into a named volume:</p>
   <pre><code>docker run --rm -v bookplate-data:/dest -v "$PWD/data":/src:ro alpine \
   sh -c 'cp -a /src/. /dest/ &amp;&amp; chown -R 1000:1000 /dest'</code></pre>
   <p class="result-sub">The <code>chown</code> matters: the container runs as uid 1000 —
@@ -439,7 +561,7 @@ docker compose up -d
   <h4>Security &amp; operations</h4>
   <ul>
     <li>The server is plain HTTP — put a TLS reverse proxy (e.g. Caddy) in front for
-    anything beyond a trusted LAN (OPDS and the reader apps use basic auth).</li>
+    anything beyond a trusted LAN (OPDS and reader apps use basic auth).</li>
     <li>A healthcheck is built in; <code>docker ps</code> shows <code>healthy</code> once up.</li>
     <li>Local development: <code>python3 -m venv .venv &amp;&amp; .venv/bin/pip install -r
     requirements.txt</code>, then <code>scripts/serve.sh</code> (binds
@@ -449,7 +571,7 @@ docker compose up -d
 
 <section data-doc="admin" hidden>
   <h3>Admin guide</h3>
-  <p>Admin-only screens live under <em>Admin → Users / App settings / Z-Library</em>.</p>
+  <p>Admin-only screens live under <em>Admin → Users / App settings / Z-Library / Ops</em>.</p>
 
   <h4>Users &amp; registration</h4>
   <p>Registration defaults to <strong>approval required</strong>: new signups land as
@@ -460,40 +582,48 @@ docker compose up -d
 
   <h4>Email broadcast</h4>
   <p>Once the server-wide SMTP gateway is configured under <em>Admin → App settings</em>,
-  admins can send any library book to all active users at once via the book's
-  <code>⋯</code> menu (<em>Email to all users…</em>) or details modal. Choose between
-  <strong>Registered user emails</strong>, <strong>Kindle devices</strong> (EPUB/PDF only),
+  admins can send any library book to active users via the book's
+  <code>⋯</code> menu or details modal. Choose between
+  <strong>Registered user emails</strong>, <strong>Kindle devices</strong> (EPUB/PDF/FB2),
   or <strong>Both</strong>; users without a matching address are skipped, and delivery runs
   in the background with a per-recipient report.</p>
+
+  <h4>Watch Folder</h4>
+  <p>Bookplate can poll <code>&lt;data_dir&gt;/ingest/</code> automatically and ingest
+  new supported ebook files onto a designated user's shelf. Enable it via Admin settings
+  (<code>ingest.enabled</code>) or <code>BOOKPLATE_INGEST_WATCH=1</code>, and pick the
+  target Shelf Owner with <code>ingest.user_id</code>. Files that fail to ingest are
+  moved to <code>ingest/_failed/</code> so they aren't retried endlessly.</p>
 
   <h4>App settings</h4>
   <ul>
     <li><strong>Z-Library</strong> — a pool of accounts under <em>Admin → Z-Library</em>: each
     contributes its free daily quota (typically 10 books/day) and the queue rotates through
-    whichever account still has capacity. Each account logs in once (the session persists on
-    the server until it expires) — no repeated logins, one download at a time, never more
-    than an account's <code>daily_allowed</code>. A mirror change is handled the same way as
-    before: on login failure the app probes mirrors with <code>zlib doctor --eapi</code> and
-    remembers the winner <em>for that account</em>. Transient failures still retry via the
-    3-attempt / 5-30 min backoff ladder; when every account is exhausted the pool cools down
-    until the daily reset instead of hammering the mirrors.</li>
+    whichever account still has capacity with per-user round-robin claiming. Each account
+    logs in once (the session persists on the server until it expires). On login failure the
+    app probes mirrors with <code>zlib doctor --eapi</code> and remembers the winner
+    <em>for that account</em>. Transient failures retry via the 3-attempt / 5-30 min backoff
+    ladder; when every account is exhausted the pool cools down until the daily reset.</li>
     <li><strong>LibGen (Library Genesis)</strong> — enabled by default with no account or
-    daily quota required. Configure comma-separated mirror URLs and use <em>Test mirrors</em>
-    to verify connectivity and latency; Bookplate automatically fails over across healthy
-    mirrors during search and downloads.</li>
-    <li><strong>AI assist</strong> — enable, then set an API key for any OpenAI-compatible
-    endpoint. Defaults expect z.ai: base URL
-    <code>https://api.z.ai/api/paas/v4</code>, model <code>glm-4.6</code>. A wrong base
-    URL shows up as “AI endpoint returned junk {404_NOT_FOUND}” for every request —
-    that's a route problem, not a model problem.</li>
+    daily quota required. Runs in its own download worker independent of Z-Library.
+    Configure comma-separated mirror URLs and use <em>Test mirrors</em> to verify
+    connectivity and latency; Bookplate fails over automatically across healthy mirrors.</li>
+    <li><strong>AI assist &amp; Neural TTS</strong> — enable, then set an API key for any
+    OpenAI-compatible endpoint. Defaults expect z.ai: base URL
+    <code>https://api.z.ai/api/paas/v4</code>, model <code>glm-4.6</code>. Use
+    <em>Test connection</em> to verify the endpoint.</li>
+    <li><strong>Hardcover (Metadata vs. Scrobbling)</strong> — the admin
+    <code>hardcover.api_key</code> powers server-wide metadata and cover enrichment for all
+    users. Personal reading-progress scrobbling uses each user's own Hardcover token under
+    <em>Settings → Import &amp; Sync</em>. Both have a <em>Test connection</em> button.</li>
     <li><strong>Send to Kindle</strong> — the server-wide SMTP transport (host, port,
     STARTTLS/SSL, credentials) and the sender address users must approve in their Amazon
-    account.</li>
+    account, plus a <em>Send test email</em> button.</li>
     <li><strong>Registration</strong> — approval-required or closed.</li>
     <li><strong>Single Sign-On (OIDC / Pocket ID)</strong> — create an OIDC client in Pocket
     ID (confidential with a client secret, or public with PKCE) and paste the Callback URL
     shown under <em>Admin → App settings</em> (<code>https://&lt;your-host&gt;/api/auth/oidc/callback</code>).
-    Set the Pocket ID issuer URL, client ID, optional client secret, and test the connection.
+    Set the issuer URL, client ID, optional client secret, and test the connection.
     Existing local users link their Pocket ID under <em>Settings → Single Sign-On</em> (auto-link
     defaults to off). Link at least one active admin before enabling <em>disable local password login</em>.
     In emergencies, set <code>BOOKPLATE_ALLOW_LOCAL_LOGIN=1</code> to re-enable password sign-in.</li>
@@ -524,14 +654,15 @@ docker compose up -d
   <h4>The download queue says the Z-Library limit is exhausted</h4>
   <p>All users share the account pool's daily quotas. The queue rotates to the next account
   with capacity; when every account is dry it waits and re-checks automatically — jobs
-  resume at the daily reset. Failed jobs retry on their own (3 attempts, 5/30 min backoff);
-  you can also retry or cancel from the Downloads panel. Add more accounts under
-  <em>Admin → Z-Library</em> to raise the pool's daily total.</p>
+  resume at the daily reset. LibGen downloads continue independently in their own worker.
+  Failed jobs retry on their own (3 attempts, 5/30 min backoff); you can also retry or
+  cancel from the Downloads panel. Add more accounts under <em>Admin → Z-Library</em>
+  to raise the pool's daily total.</p>
 
   <h4>Uploading the same file twice</h4>
   <p>Re-uploads of an identical file dedup instantly (content-addressed storage by
   SHA-256). A <em>logical</em> duplicate — same normalized title + author, different file,
-  e.g. two scans — is flagged after upload so you can compare and remove one.</p>
+  e.g. two scans — is flagged after upload so you can compare, link as editions, or replace.</p>
 
   <h4>Which formats can I upload?</h4>
   <p>PDF, EPUB, MOBI, AZW, AZW3, PRC, FB2 and CBZ. Everything gets automatic metadata —
@@ -556,16 +687,22 @@ docker compose up -d
   — not an <code>/openai/v1</code>-style path.</p>
 
   <h4>My reader app can't connect to OPDS</h4>
-  <p>Checklist: the URL is <code>http://&lt;host&gt;:8480/opds</code> (no <code>/api</code>);
-  you're using your <strong>username and password</strong>, not an API token; your account
-  is approved; and — over the internet — the server is behind HTTPS, since some networks
-  block plain-HTTP basic auth.</p>
+  <p>Checklist: the URL is <code>http://&lt;host&gt;:8480/opds</code> (or <code>/opds/v2</code>,
+  no <code>/api</code>); use your username and either your password or a <code>bp_…</code>
+  API token; your account is approved; and — over the internet — the server is behind
+  HTTPS, since some networks block plain-HTTP basic auth.</p>
 
   <h4>Kindle email never arrives</h4>
   <p>The sender address must be on your Amazon <em>Approved Personal Document E-mail
-  List</em>, the book must be EPUB or PDF, and the SMTP gateway must be configured by the
-  admin. Check the Kindle's Personal Documents library and your spam folder. See the
+  List</em>, the book must be EPUB, PDF, or FB2, and the SMTP gateway must be configured by
+  the admin. Check the Kindle's Personal Documents library and your spam folder. See the
   Send to Kindle page.</p>
+
+  <h4>Hardcover scrobbling isn't updating a book</h4>
+  <p>Check <em>Settings → Import &amp; Sync → Hardcover Scrobbling</em> for the latest
+  error message and click <strong>Test connection</strong>. Bookplate requires a verified
+  ISBN or title+author match on Hardcover before updating so it never scrobbles to the
+  wrong book.</p>
 
   <h4>Where do I manage API tokens?</h4>
   <p><em>Settings → API</em>. Tokens are shown once at creation and stored hashed — if you

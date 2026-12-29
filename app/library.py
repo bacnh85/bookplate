@@ -14,8 +14,8 @@ from typing import Any
 from urllib.parse import urlparse
 from xml.etree import ElementTree as ET
 
-from . import ai, db, epub_tools, reading_activity, services, shelf_matcher
-from .errors import NotFoundError, ValidationError
+from . import ai, collections, db, epub_tools, reading_activity, services, shelf_matcher
+from .errors import ForbiddenError, NotFoundError, ValidationError
 from .storage import book_path, cover_path
 
 
@@ -26,14 +26,39 @@ def list_books(
     limit: int = 0,
     offset: int = 0,
     group_editions: bool = False,
+    status: str = "",
+    ext: str = "",
+    sort: str = "recent",
 ) -> tuple[list[dict], int | None]:
     """Return (books, total_count_or_none) visible to `user_id`."""
+    eff_status = (status or "").strip().lower()
+    if eff_status and eff_status not in ("none", *reading_activity.VALID_STATUSES):
+        raise ValidationError(
+            "status must be one of 'want', 'reading', 'read', 'dnf', 'none', or ''"
+        )
+    eff_ext = (ext or "").strip().lower().lstrip(".")
+    if eff_ext and not re.fullmatch(r"[a-z0-9]{1,10}", eff_ext):
+        raise ValidationError("invalid format filter")
+    eff_sort = (sort or "recent").strip().lower()
+    if eff_sort not in collections.SORT_MAP:
+        valid = ", ".join(repr(k) for k in collections.SORT_MAP)
+        raise ValidationError(f"sort must be one of {valid}")
+    order_by = collections.SORT_MAP[eff_sort]
+
     base_sql = f"""FROM books b LEFT JOIN reading_progress rp
                       ON rp.book_id=b.id AND rp.user_id=:uid
                   LEFT JOIN user_book_meta m
                       ON m.book_id=b.id AND m.user_id=:uid
                   WHERE b.id IN ({services.visible_book_ids_sql(':uid')})"""
     params: dict = {"uid": user_id}
+    if eff_status == "none":
+        base_sql += " AND (m.status IS NULL OR m.status = '')"
+    elif eff_status:
+        base_sql += " AND m.status = :status"
+        params["status"] = eff_status
+    if eff_ext:
+        base_sql += " AND LOWER(b.ext) = :ext"
+        params["ext"] = eff_ext
     if q.strip():
         for i, term in enumerate(services.fts_terms(q)):
             pname = f"q{i}"
@@ -51,7 +76,7 @@ def list_books(
                      m.status AS status, m.rating AS rating,
                      COALESCE(m.tags, '') AS tags, m.started_at AS started_at,
                      m.finished_at AS finished_at, COALESCE(m.reread_count, 0) AS reread_count """
-    sql = select_cols + base_sql + " ORDER BY b.created_at DESC, b.id DESC"
+    sql = select_cols + base_sql + f" ORDER BY {order_by}"
     total: int | None = None
     with db.conn() as con:
         if group_editions:
@@ -62,7 +87,7 @@ def list_books(
                 for r in all_rows
                 if (r.get("work_group_id") or "").strip()
             }
-            if gids and q.strip():
+            if gids and (q.strip() or eff_ext or eff_status):
                 ph = ",".join("?" for _ in gids)
                 sib_rows = con.execute(
                     f"""SELECT b.id, b.ext, b.size, b.work_group_id
@@ -90,6 +115,175 @@ def list_books(
     for r in rows:
         r["rating"] = services.normalize_rating(r.get("rating"))
     return services.with_cover_v(rows), total
+
+
+def mark_shelf_rows(user_id: int, results: list[dict]) -> list[dict]:
+    """Annotate Book Store results already on the user's shelf with in_library=True and book_id."""
+    if not results:
+        return results
+    with db.conn() as con:
+        rows = con.execute(
+            f"""SELECT b.id, b.title, b.norm_title, b.authors, b.isbn,
+                       b.zlib_id, b.md5
+                FROM books b
+                WHERE b.id IN ({services.visible_book_ids_sql('?')})
+                ORDER BY b.id ASC""",
+            (user_id, user_id, user_id),
+        ).fetchall()
+    if not rows:
+        return results
+    by_zid: dict[str, int] = {}
+    by_md5: dict[str, int] = {}
+    shelf_dicts: list[dict] = []
+    for row in rows:
+        d = dict(row)
+        shelf_dicts.append(d)
+        if d.get("zlib_id"):
+            by_zid.setdefault(str(d["zlib_id"]), d["id"])
+        if d.get("md5"):
+            by_md5.setdefault(str(d["md5"]).lower(), d["id"])
+    index = shelf_matcher.build_shelf_index(shelf_dicts)
+    for r in results:
+        rid = str(r.get("id") or "").strip()
+        bid = by_zid.get(rid) or by_md5.get(rid.lower())
+        if bid is None:
+            raw_isbn = r.get("isbn")
+            isbns = [raw_isbn] if isinstance(raw_isbn, str) else (raw_isbn or ())
+            if isinstance(raw_isbn, str) and "," in raw_isbn:
+                isbns = [p.strip() for p in raw_isbn.split(",") if p.strip()]
+            matched = shelf_matcher.match_book(
+                index,
+                isbns=isbns,
+                title=str(r.get("name") or r.get("title") or ""),
+                authors=str(r.get("authors") or ""),
+            )
+            if matched is not None:
+                bid = matched["id"]
+        if bid is not None:
+            r["in_library"] = True
+            r["book_id"] = bid
+    return results
+
+
+_VALID_BULK_ACTIONS = frozenset(
+    {"status", "delete", "collection_add", "collection_remove", "tag_add", "tag_remove", "group"}
+)
+
+
+def bulk_books(
+    user: dict,
+    book_ids: list[int],
+    action: str,
+    *,
+    status: str | None = None,
+    collection_id: int | None = None,
+    tag: str | None = None,
+) -> tuple[int, list[reading_activity.ScrobblePayload]]:
+    """Run a synchronous bulk book operation. Returns ``(affected_count, scrobbles)``."""
+    if not book_ids or len(book_ids) > 200:
+        raise ValidationError("book_ids must contain 1..200 items")
+    if action not in _VALID_BULK_ACTIONS:
+        raise ValidationError(f"unsupported bulk action {action!r}")
+    if status is not None and status not in reading_activity.VALID_STATUSES:
+        raise ValidationError("invalid status")
+    if tag is not None and len(tag) > 200:
+        raise ValidationError("tag exceeds 200 characters")
+
+    ids = list(dict.fromkeys(int(b) for b in book_ids))
+    if action == "group":
+        if len(ids) < 2:
+            raise ValidationError("select at least two books to link as editions")
+        linked = 0
+        for other_id in ids[1:]:
+            try:
+                group_books(user, ids[0], other_id)
+                linked += 1
+            except (NotFoundError, ForbiddenError):
+                continue
+        return (linked + 1 if linked else 0), []
+
+    target_tags: list[str] = []
+    if action in ("tag_add", "tag_remove"):
+        norm_in = services.normalize_tags(tag or "")
+        if not norm_in:
+            raise ValidationError("tag is required")
+        target_tags = [t.strip() for t in norm_in.split(",") if t.strip()]
+
+    unlink_targets: list[Path] = []
+    scrobbles: list[reading_activity.ScrobblePayload] = []
+    affected = 0
+    with db.conn() as con:
+        col = None
+        if action in ("collection_add", "collection_remove"):
+            if collection_id is None:
+                raise ValidationError("collection_id is required")
+            col = collections.editable_collection(con, collection_id, user["id"])
+        for bid in ids:
+            if action == "status":
+                try:
+                    res = reading_activity.update_book_meta(
+                        user["id"], bid, status=status, con=con
+                    )
+                except reading_activity.BookNotVisibleError:
+                    continue
+                affected += 1
+                if res.scrobble is not None:
+                    scrobbles.append(res.scrobble)
+            elif action in ("tag_add", "tag_remove"):
+                if not services.book_visible(con, user["id"], bid):
+                    continue
+                row = con.execute(
+                    "SELECT tags FROM user_book_meta WHERE user_id=? AND book_id=?",
+                    (user["id"], bid),
+                ).fetchone()
+                cur_norm = services.normalize_tags(row["tags"] if row else "")
+                cur_list = [t.strip() for t in cur_norm.split(",") if t.strip()] if cur_norm else []
+                if action == "tag_add":
+                    seen = {t.lower() for t in cur_list}
+                    for t in target_tags:
+                        if t.lower() not in seen:
+                            cur_list.append(t)
+                            seen.add(t.lower())
+                else:
+                    drop = {t.lower() for t in target_tags}
+                    cur_list = [t for t in cur_list if t.lower() not in drop]
+                try:
+                    res = reading_activity.update_book_meta(
+                        user["id"], bid, tags=", ".join(cur_list), con=con
+                    )
+                except reading_activity.BookNotVisibleError:
+                    continue
+                affected += 1
+                if res.scrobble is not None:
+                    scrobbles.append(res.scrobble)
+            elif action == "collection_add":
+                if not services.book_visible(con, user["id"], bid):
+                    continue
+                if col["user_id"] != user["id"] and not services.book_visible(con, col["user_id"], bid):
+                    raise ForbiddenError("only books accessible to the collection owner can be added")
+                con.execute(
+                    "INSERT OR IGNORE INTO collection_books(collection_id, book_id) VALUES(?,?)",
+                    (collection_id, bid),
+                )
+                affected += 1
+            elif action == "collection_remove":
+                cur = con.execute(
+                    "DELETE FROM collection_books WHERE collection_id=? AND book_id=?",
+                    (collection_id, bid),
+                )
+                if cur.rowcount:
+                    affected += 1
+            elif action == "delete":
+                try:
+                    unlink_targets.extend(
+                        services.soft_or_hard_remove_book(con, bid, user["id"], trash=True)
+                    )
+                except NotFoundError:
+                    continue
+                affected += 1
+    for p in unlink_targets:
+        p.unlink(missing_ok=True)
+    return affected, scrobbles
 
 
 def get_book(user_id: int, book_id: int) -> dict:
