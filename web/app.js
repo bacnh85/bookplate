@@ -992,6 +992,66 @@ $("#share-form").onsubmit = async (e) => {
   finally { btn.disabled = false; }
 };
 
+function renderPublicLinkRow(l, { showTarget = false, onRevoke, errorEl } = {}) {
+  const row = document.createElement("div");
+  row.className = "admin-row pl-link-row";
+  const info = document.createElement("div");
+  info.className = "au-email";
+  const baseLabel = l.label ? `${l.label} (${l.token_prefix}…)` : `${l.token_prefix}…`;
+  const titleEl = document.createElement("div");
+  titleEl.className = "au-title";
+  if (showTarget) {
+    const tLabel = l.target_title || (l.target_type === "collection" ? "(deleted collection)" : "(deleted book)");
+    titleEl.textContent = `${tLabel} — ${baseLabel}`;
+  } else {
+    titleEl.textContent = baseLabel;
+  }
+  const metaBits = [];
+  if (showTarget) metaBits.push(l.target_type === "collection" ? "Collection" : "Book");
+  if (l.has_password) metaBits.push("password");
+  if (l.max_downloads != null) metaBits.push(`${l.download_count}/${l.max_downloads} dl`);
+  else if (l.download_count) metaBits.push(`${l.download_count} dl`);
+  const isExpired = l.expires_at && Date.parse(String(l.expires_at).replace(" ", "T") + "Z") <= Date.now();
+  if (l.expires_at) metaBits.push(`${isExpired ? "expired" : "exp"} ${String(l.expires_at).slice(0, 16)} UTC`);
+  if (l.revoked_at) metaBits.push("revoked");
+  const subEl = document.createElement("div");
+  subEl.className = "result-sub";
+  subEl.textContent = metaBits.join(" · ") || "Active";
+  info.append(titleEl, subEl);
+  const isOrphaned = showTarget && (l.target_title === "(deleted book)" || l.target_title === "(deleted collection)");
+  if (isOrphaned) {
+    const ob = document.createElement("span");
+    ob.className = "badge badge-warn";
+    ob.textContent = "Orphaned";
+    info.append(ob);
+  }
+  row.append(info);
+  if (!l.revoked_at) {
+    const rev = document.createElement("button");
+    rev.type = "button";
+    rev.className = "btn-danger";
+    rev.textContent = "Revoke";
+    rev.onclick = async () => {
+      rev.disabled = true;
+      try {
+        await api(`/api/public-links/${l.id}`, { method: "DELETE" });
+        onRevoke?.();
+        toast("Public link revoked");
+      } catch (err) {
+        if (errorEl) errorEl.textContent = err.message;
+        rev.disabled = false;
+      }
+    };
+    row.append(rev);
+  } else {
+    const bdg = document.createElement("span");
+    bdg.className = "badge badge-warn";
+    bdg.textContent = "Revoked";
+    row.append(bdg);
+  }
+  return row;
+}
+
 async function loadPublicLinks() {
   const box = $("#pl-links-list");
   if (!shareTarget.id) { box.innerHTML = ""; return; }
@@ -1004,49 +1064,35 @@ async function loadPublicLinks() {
       return;
     }
     for (const l of links) {
-      const row = document.createElement("div");
-      row.className = "admin-row pl-link-row";
-      const info = document.createElement("div");
-      info.className = "au-email";
-      const title = l.label ? `${l.label} (${l.token_prefix}…)` : `${l.token_prefix}…`;
-      const metaBits = [];
-      if (l.has_password) metaBits.push("password");
-      if (l.max_downloads != null) metaBits.push(`${l.download_count}/${l.max_downloads} dl`);
-      else if (l.download_count) metaBits.push(`${l.download_count} dl`);
-      if (l.expires_at) metaBits.push(`exp ${String(l.expires_at).slice(0, 16)} UTC`);
-      if (l.revoked_at) metaBits.push("revoked");
-      const titleEl = document.createElement("div");
-      titleEl.className = "au-title";
-      titleEl.textContent = title;
-      const subEl = document.createElement("div");
-      subEl.className = "result-sub";
-      subEl.textContent = metaBits.join(" · ") || "Active";
-      info.append(titleEl, subEl);
-      row.append(info);
-      if (!l.revoked_at) {
-        const rev = document.createElement("button");
-        rev.type = "button";
-        rev.className = "btn-danger";
-        rev.textContent = "Revoke";
-        rev.onclick = async () => {
-          rev.disabled = true;
-          try {
-            await api(`/api/public-links/${l.id}`, { method: "DELETE" });
-            loadPublicLinks();
-            toast("Public link revoked");
-          } catch (err) { $("#pl-error").textContent = err.message; rev.disabled = false; }
-        };
-        row.append(rev);
-      } else {
-        const bdg = document.createElement("span");
-        bdg.className = "badge badge-warn";
-        bdg.textContent = "Revoked";
-        row.append(bdg);
-      }
-      box.append(row);
+      box.append(renderPublicLinkRow(l, { onRevoke: loadPublicLinks, errorEl: $("#pl-error") }));
     }
   } catch (err) {
     box.innerHTML = `<p class="error-line">${esc(err.message)}</p>`;
+  }
+}
+
+async function loadMyPublicLinks() {
+  const box = $("#my-public-links-list");
+  const empty = $("#my-public-links-empty");
+  const errEl = $("#my-public-links-error");
+  if (!box) return;
+  if (errEl) errEl.textContent = "";
+  box.innerHTML = `<p class="result-sub">Loading…</p>`;
+  try {
+    const links = await api("/api/public-links");
+    box.innerHTML = "";
+    if (!links.length) {
+      if (empty) empty.hidden = false;
+      return;
+    }
+    if (empty) empty.hidden = true;
+    for (const l of links) {
+      box.append(renderPublicLinkRow(l, { showTarget: true, onRevoke: loadMyPublicLinks, errorEl: errEl }));
+    }
+  } catch (err) {
+    box.innerHTML = "";
+    if (empty) empty.hidden = true;
+    if (errEl) errEl.textContent = err.message;
   }
 }
 
@@ -1726,11 +1772,18 @@ async function openBulkCollectionDialog(ids) {
     const box = $("#collection-list");
     box.innerHTML = "";
     if (!cols.length) box.innerHTML = `<p class="result-sub">No editable collections yet — create one below.</p>`;
+    if (cols.some((c) => !c.own)) {
+      const note = document.createElement("p");
+      note.className = "result-sub";
+      note.textContent = "Shared collections: only books accessible to the collection owner can be added.";
+      box.append(note);
+    }
     for (const c of cols) {
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "kindle-device";
-      btn.innerHTML = `<strong>${esc(c.name)}</strong><span class="result-sub">Add ${ids.length} book${ids.length === 1 ? "" : "s"}</span>`;
+      const pill = !c.own ? ` <span class="col-shared-pill">Shared by ${esc(c.shared_by || "owner")}</span>` : "";
+      btn.innerHTML = `<strong>${esc(c.name)}${pill}</strong><span class="result-sub">Add ${ids.length} book${ids.length === 1 ? "" : "s"}</span>`;
       btn.onclick = async () => {
         try {
           await api("/api/books/bulk", { method: "POST", json: { book_ids: ids, action: "collection_add", collection_id: c.id } });
@@ -1754,6 +1807,12 @@ async function openCollectionDialog(b) {
     const box = $("#collection-list");
     box.innerHTML = "";
     if (!cols.length) box.innerHTML = `<p class="result-sub">No editable collections yet — create one below.</p>`;
+    if (cols.some((c) => !c.own)) {
+      const note = document.createElement("p");
+      note.className = "result-sub";
+      note.textContent = "Shared collections: only books accessible to the collection owner can be added.";
+      box.append(note);
+    }
     for (const c of cols) {
       const row = document.createElement("label");
       row.className = "check-row collection-row";
@@ -1769,6 +1828,12 @@ async function openCollectionDialog(b) {
         } catch (e) { cb.checked = !cb.checked; $("#collection-error").textContent = e.message; }
       };
       row.append(cb, document.createTextNode(` ${c.name} `));
+      if (!c.own) {
+        const pill = document.createElement("span");
+        pill.className = "col-shared-pill";
+        pill.textContent = `Shared by ${c.shared_by || "owner"}`;
+        row.append(pill, document.createTextNode(" "));
+      }
       const n = document.createElement("span");
       n.className = "result-sub";
       n.textContent = c.book_count ? `(${c.book_count})` : "(empty)";
@@ -4357,6 +4422,7 @@ function setAdminTab(tab, fromHash = false) {
     $("#account-email").value = me_email || "";
     $("#pw-current-wrap").hidden = !me_has_password;
     $("#pw-current").required = me_has_password;
+    loadMyPublicLinks();
   }
   if (tab === "users") loadAdminUsers();
   if (tab === "settings") loadAdminSettings();

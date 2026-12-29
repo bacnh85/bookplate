@@ -272,7 +272,7 @@ body:not(.chrome-hidden) #peek { visibility: hidden; }
     </div>
     <textarea id="note-text" rows="3" placeholder="Add a note…"></textarea>
     <input id="note-tags" type="text" maxlength="300" placeholder="Tags (comma-separated, e.g. philosophy, quotes)">
-    <label class="note-share-row" id="note-shared-wrap"><input id="note-shared" type="checkbox"> Share with household</label>
+    <label class="note-share-row" id="note-shared-wrap" title="Opt-in household sharing for this book's annotations"><input id="note-shared" type="checkbox"> Share with Book Club</label>
     <div class="pop-row">
       <button id="note-del" type="button" hidden>Delete</button>
       <button id="note-cancel" type="button">Cancel</button>
@@ -327,7 +327,7 @@ body:not(.chrome-hidden) #peek { visibility: hidden; }
   </div>
   <div id="anno-panel" hidden>
     <div id="anno-head"><span>Highlights &amp; bookmarks</span>
-      <label class="anno-club-toggle" title="Show household shared annotations"><input id="anno-include-shared" type="checkbox"> Book Club</label>
+      <label class="anno-club-toggle" title="Show opt-in Book Club annotations shared by household members who have this book"><input id="anno-include-shared" type="checkbox"> Book Club</label>
       <button id="anno-close" type="button" aria-label="Close">×</button></div>
     <div id="anno-list"></div>
     <div id="anno-foot">

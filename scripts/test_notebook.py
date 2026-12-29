@@ -894,6 +894,57 @@ Wrong author should not link.
             hits = con.execute("SELECT rowid FROM annotations_fts WHERE annotations_fts MATCH 'healing'").fetchall()
             self.assertEqual(len(hits), 1)
 
+    def test_book_club_filters_and_tags(self):
+        # Share b1 (alice owns) with bob, and b2 (alice owns) with bob
+        self.client.post(f"/api/books/{self.b1}/share", json={"username": "bob"}, headers=self.h1)
+        self.client.post(f"/api/books/{self.b2}/share", json={"username": "bob"}, headers=self.h1)
+
+        self.client.post(
+            f"/api/books/{self.b1}/annotations",
+            json={"cfi": "c1", "text": "Alice yellow club", "color": "yellow", "kind": "highlight", "tags": "theme", "shared": True},
+            headers=self.h1,
+        )
+        self.client.post(
+            f"/api/books/{self.b2}/annotations",
+            json={"cfi": "c2", "text": "Bob green underline", "color": "green", "kind": "underline", "tags": "craft", "shared": True},
+            headers=self.h2,
+        )
+        self.client.post(
+            f"/api/books/{self.b1}/annotations",
+            json={"cfi": "c3", "text": "Alice private secret", "color": "red", "kind": "highlight", "tags": "secret", "shared": False},
+            headers=self.h1,
+        )
+
+        # Unfiltered Book Club returns both shared items + books + members
+        all_club = self.client.get("/api/notebook/highlights?source=shared", headers=self.h2).json()
+        self.assertEqual(all_club["total"], 2)
+        self.assertEqual({b["id"] for b in all_club["books"]}, {self.b1, self.b2})
+        self.assertEqual({m["username"] for m in all_club["members"]}, {"alice", "bob"})
+
+        # Filter by member
+        by_alice = self.client.get("/api/notebook/highlights?source=shared&member=alice", headers=self.h2).json()
+        self.assertEqual([x["text"] for x in by_alice["items"]], ["Alice yellow club"])
+
+        # Filter by book_id
+        by_b2 = self.client.get(f"/api/notebook/highlights?source=shared&book_id={self.b2}", headers=self.h2).json()
+        self.assertEqual([x["text"] for x in by_b2["items"]], ["Bob green underline"])
+
+        # Filter by tag, color, kind
+        by_tag = self.client.get("/api/notebook/highlights?source=shared&tag=CRAFT", headers=self.h2).json()
+        self.assertEqual([x["text"] for x in by_tag["items"]], ["Bob green underline"])
+        by_color = self.client.get("/api/notebook/highlights?source=shared&color=yellow", headers=self.h2).json()
+        self.assertEqual([x["text"] for x in by_color["items"]], ["Alice yellow club"])
+        by_kind = self.client.get("/api/notebook/highlights?source=shared&kind=underline", headers=self.h2).json()
+        self.assertEqual([x["text"] for x in by_kind["items"]], ["Bob green underline"])
+
+        # Shared tags endpoint excludes private tags
+        shared_tags = self.client.get("/api/notebook/tags?source=shared", headers=self.h2).json()
+        self.assertEqual({t["tag"] for t in shared_tags}, {"theme", "craft"})
+
+        # Export respects member and tag on source=shared
+        exp = self.client.get("/api/notebook/export?format=json&source=shared&member=alice&tag=theme", headers=self.h2).json()
+        self.assertEqual([x["text"] for x in exp], ["Alice yellow club"])
+
 
 if __name__ == "__main__":
     unittest.main()

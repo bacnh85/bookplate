@@ -342,9 +342,11 @@ assert.equal(buildPdfSearchRegex("   "), null);
   await fmt.syncAllAnnotations(sampleAnnos);
   assert.equal(added.some((x) => x.remove && x.payload.value === "epubcfi(/6/2!/4/6)"), false, "bookmarks skipped");
   assert.equal(added[0].remove, false);
-  assert.deepEqual(added[0].payload, { value: "epubcfi(/6/2!/4/2)", color: "green", note: "my note" });
+  assert.deepEqual(added[0].payload, { value: "epubcfi(/6/2!/4/2)", key: "anno:1", color: "green", note: "my note" });
   assert.equal(added[1].remove, true);
+  assert.deepEqual(added[1].payload, { value: "epubcfi(/6/2!/4/2)" });
   assert.equal(added[2].remove, true);
+  assert.deepEqual(added[2].payload, { value: "epubcfi(/6/2!/4/2)", key: "anno:1" });
   assert.equal(added[3].remove, false);
 
   // handleDrawAnnotationEvent
@@ -370,6 +372,22 @@ assert.equal(buildPdfSearchRegex("   "), null);
   added.length = 0;
   fmt.handleCreateOverlay(sampleAnnos);
   assert.equal(added.length, 2);
+
+  // Duplicate-CFI Book Club annotations use distinct overlay keys and independent removal
+  const sharedCfi = "epubcfi(/6/2!/4/8)";
+  const clubPair = [
+    { id: 101, cfi: sharedCfi, color: "blue", note: "Alice note", kind: "highlight" },
+    { id: 102, cfi: sharedCfi, color: "yellow", note: "Bob note", kind: "highlight" },
+  ];
+  added.length = 0;
+  await fmt.syncAllAnnotations(clubPair);
+  assert.equal(added.length, 2);
+  assert.equal(added[0].payload.value, sharedCfi);
+  assert.equal(added[1].payload.value, sharedCfi);
+  assert.notEqual(added[0].payload.key, added[1].payload.key, "same-CFI annotations must have distinct overlay keys");
+  added.length = 0;
+  fmt.removeAnnotation(clubPair[0]);
+  assert.deepEqual(added[0], { payload: { value: sharedCfi, key: "anno:101" }, remove: true });
 
   // onSectionLoad / renderPage are safe no-ops on reflow
   fmt.onSectionLoad(null, 0);

@@ -821,12 +821,19 @@ class UnifiedExporterTests(unittest.TestCase):
             },
         )
 
-        # source="shared" ignores tag & favorited filters and adds username/is_own while scrubbing favorited
-        shared_json = notebook.export_notebook(
+        # source="shared" honors Book Club tag filters, ignores private favorited oracle, and adds username/is_own while scrubbing favorited
+        shared_tag_miss = notebook.export_notebook(
             self.bob,
             format="json",
             source="shared",
             tag="nonexistent",
+        )
+        self.assertEqual(len(shared_tag_miss.items), 0)
+
+        shared_json = notebook.export_notebook(
+            self.bob,
+            format="json",
+            source="shared",
             favorited=1,
         )
         self.assertEqual(len(shared_json.items), 1)
