@@ -22,7 +22,25 @@ from mcp.server.transport_security import TransportSecuritySettings
 from starlette.datastructures import Headers
 from starlette.responses import JSONResponse
 
-from . import auth, collections, db, download_queue, errors, ingestion, kindle, library, notebook, reading_activity, services, sharing, webfetch
+from . import (
+    ai,
+    auth,
+    collections,
+    db,
+    download_queue,
+    errors,
+    hardcover,
+    ingestion,
+    kindle,
+    kobo as kobo_domain,
+    library,
+    notebook,
+    oidc,
+    reading_activity,
+    services,
+    sharing,
+    webfetch,
+)
 
 # Injectable SMTP sender hook for MCP tests (passed to kindle.send_book_to_device).
 _KINDLE_SENDER_VAR: ContextVar = ContextVar("bookplate_mcp_kindle_sender", default=None)
@@ -152,15 +170,91 @@ def _build_book_patch_kwargs(
 
 
 @mcp.tool()
-async def search_library(query: str = "", limit: int = 200, offset: int = 0,
-                         ctx: Context = None) -> list[dict]:
-    """Search the user's visible books (title/authors/categories/ISBN full-text).
+async def search_library(
+    query: str = "",
+    limit: int = 200,
+    offset: int = 0,
+    status: str = "",
+    format: str = "",
+    sort: str = "recent",
+    group_editions: bool = False,
+    ctx: Context = None,
+) -> list[dict]:
+    """Search the user's visible books (title/authors/categories/ISBN/tags/review full-text).
+    Optional filters: status ('want'|'reading'|'read'|'dnf'|'none'), format (e.g. 'epub'),
+    sort ('recent'|'title'|'author'|'rating'|'year'|'progress'), group_editions.
     Empty query lists the most recent books (limit clamped to 1..200)."""
     eff_limit = max(1, min(limit, 200))
     eff_offset = max(0, offset)
     user = _tool_user(ctx)
-    rows, _ = library.list_books(user["id"], q=query, limit=eff_limit, offset=eff_offset)
+    rows, _ = library.list_books(
+        user["id"],
+        q=query,
+        limit=eff_limit,
+        offset=eff_offset,
+        status=status,
+        ext=format,
+        sort=sort,
+        group_editions=group_editions,
+    )
     return rows
+
+
+@mcp.tool()
+async def get_me(ctx: Context = None) -> dict:
+    """Your account profile, Kindle devices, OIDC status, and configured book/AI sources."""
+    from .sources import libgen_source, registry, zlib_source
+    user = _tool_user(ctx)
+    devices = kindle.list_devices(user["id"])
+    with db.conn() as con:
+        oidc_linked = bool(
+            con.execute(
+                "SELECT 1 FROM oidc_identities WHERE user_id=? LIMIT 1",
+                (user["id"],),
+            ).fetchone()
+        )
+    smtp_ok = kindle.smtp_ready()
+    enabled = zlib_source.enabled_accounts()
+    return {
+        "id": user["id"],
+        "username": user["username"],
+        "email": user.get("email") or "",
+        "timezone": user.get("timezone") or "UTC",
+        "role": user["role"],
+        "status": user["status"],
+        "has_password": auth.has_password(user),
+        "oidc_linked": oidc_linked,
+        "oidc_enabled": oidc.configured(),
+        "oidc_name": oidc.display_name(),
+        "smtp_ready": smtp_ok,
+        "kindle_from": kindle.sender_address(),
+        "kindle": bool(smtp_ok and devices),
+        "devices": devices,
+        "sources": {
+            "zlib": zlib_source.enabled,
+            "libgen": libgen_source.enabled,
+            "zlib_domain": str(enabled[0]["domain"] or "") if enabled else "",
+            "libgen_mirrors": libgen_source.mirrors(),
+            "ai": ai.ai_enabled(),
+            "items": registry.describe(),
+        },
+    }
+
+
+@mcp.tool()
+async def list_sources(ctx: Context = None) -> dict:
+    """List registered Book Store sources and their enabled/configured status."""
+    from .sources import registry
+    _tool_user(ctx)
+    return {"sources": registry.describe(), "default": registry.default_id()}
+
+
+@mcp.tool()
+async def get_zlib_limits(ctx: Context = None) -> dict:
+    """Aggregate daily quota summary across enabled Z-Library pool accounts (no credentials)."""
+    from .sources import zlib_source
+    _tool_user(ctx)
+    return zlib_source.quota_summary()
 
 
 @mcp.tool()
@@ -191,11 +285,19 @@ async def add_to_collection(collection_id: int, book_ids: list[int],
 
 
 @mcp.tool()
-async def search_store(query: str, source: str = "", ext: str = "", lang: str = "") -> list[dict]:
+async def search_store(
+    query: str,
+    source: str = "",
+    ext: str = "",
+    lang: str = "",
+    page: int = 1,
+    ctx: Context = None,
+) -> list[dict]:
     """Search a configured download store (e.g. Z-Library or LibGen) for books to queue.
     source: a registered source id ('zlibrary', 'libgen'), 'all', or '' for whichever is default.
     ext: optional format filter (pdf, epub, mobi, azw, azw3, prc, fb2, cbz).
-    lang: optional language filter (e.g. 'en' or 'English')."""
+    lang: optional language filter (e.g. 'en' or 'English').
+    page: 1-indexed result page. Rows already on your shelf include in_library=True and book_id."""
     from .sources import registry
     if source not in ("", "all"):
         adapter = registry.get(source)
@@ -205,15 +307,22 @@ async def search_store(query: str, source: str = "", ext: str = "", lang: str = 
     else:
         adapter = None
     eff_ext = download_queue.check_queue_ext(ext)
+    eff_page = max(1, int(page or 1))
     if source == "all":
-        res = await registry.search_all(query, count=8, page=1, ext=eff_ext, lang=lang)
-        return res["results"]
-    if adapter is None:
-        src_id = registry.default_id()
-        adapter = registry.get(src_id)
+        res = await registry.search_all(query, count=8, page=eff_page, ext=eff_ext, lang=lang)
+        rows = res["results"]
+    else:
         if adapter is None:
-            raise ValueError(f"unknown source {src_id!r}")
-    return await adapter.search(query, count=8, ext=eff_ext, lang=lang)
+            src_id = registry.default_id()
+            adapter = registry.get(src_id)
+            if adapter is None:
+                raise ValueError(f"unknown source {src_id!r}")
+        page_res = await adapter.search_page(query, count=8, page=eff_page, ext=eff_ext, lang=lang)
+        rows = page_res["results"]
+    if ctx is not None:
+        user = _tool_user(ctx)
+        rows = library.mark_shelf_rows(user["id"], rows)
+    return rows
 
 
 @mcp.tool()
@@ -546,6 +655,91 @@ async def ungroup_book(book_id: int, ctx: Context = None) -> dict:
 
 
 @mcp.tool()
+async def bulk_books(
+    book_ids: list[int],
+    action: str,
+    status: str | None = None,
+    collection_id: int | None = None,
+    tag: str | None = None,
+    ctx: Context = None,
+) -> dict:
+    """Apply a bulk action across 1..200 books: 'status', 'delete' (Trash),
+    'collection_add', 'collection_remove', 'tag_add', 'tag_remove', 'group', or 'remetadata'."""
+    user = _tool_user(ctx)
+    if action == "remetadata":
+        if not book_ids or len(book_ids) > 200:
+            raise errors.ValidationError("book_ids must contain 1..200 items")
+        ids = list(dict.fromkeys(int(b) for b in book_ids))
+        affected = 0
+        for bid in ids:
+            try:
+                await ingestion.remetadata_book(user, bid)
+                affected += 1
+            except (errors.NotFoundError, errors.ForbiddenError):
+                continue
+        return {"ok": True, "affected": affected}
+    affected, scrobbles = library.bulk_books(
+        user,
+        book_ids,
+        action,
+        status=status,
+        collection_id=collection_id,
+        tag=tag,
+    )
+    for sc in scrobbles:
+        hardcover.schedule_scrobble_async(sc)
+    return {"ok": True, "affected": affected}
+
+
+@mcp.tool()
+async def get_kobo_config(ctx: Context = None) -> dict:
+    """Get your Kobo Sync configuration, shelf filter, and synced/archived book counts."""
+    return kobo_domain.get_config(_tool_user(ctx)["id"])
+
+
+@mcp.tool()
+async def create_kobo_token(base_url: str = "", ctx: Context = None) -> dict:
+    """Create or rotate your Kobo Sync token (raw token returned once)."""
+    return kobo_domain.create_or_rotate_token(_tool_user(ctx), base_url=base_url)
+
+
+@mcp.tool()
+async def update_kobo_config(
+    shelf_type: str = "all",
+    shelf_id: int | None = None,
+    kepub_enabled: bool = True,
+    enabled: bool = True,
+    ctx: Context = None,
+) -> dict:
+    """Update your Kobo Sync shelf scope ('all'|'collection'|'smart_shelf'), KEPUB conversion, or enabled flag."""
+    return kobo_domain.update_config(
+        _tool_user(ctx)["id"],
+        shelf_type=shelf_type,
+        shelf_id=shelf_id,
+        kepub_enabled=kepub_enabled,
+        enabled=enabled,
+    )
+
+
+@mcp.tool()
+async def revoke_kobo_token(ctx: Context = None) -> dict:
+    """Revoke your Kobo Sync token and clear synced book state."""
+    return kobo_domain.revoke_token(_tool_user(ctx))
+
+
+@mcp.tool()
+async def list_kobo_archived(ctx: Context = None) -> list[dict]:
+    """List books archived on your Kobo device."""
+    return kobo_domain.list_archived(_tool_user(ctx)["id"])
+
+
+@mcp.tool()
+async def restore_kobo_archived(book_id: int, ctx: Context = None) -> dict:
+    """Restore an archived book so it re-syncs to your Kobo device."""
+    return kobo_domain.restore_archived(_tool_user(ctx)["id"], book_id)
+
+
+@mcp.tool()
 async def update_book_journal(
     book_id: int,
     status: str | None = None,
@@ -575,6 +769,7 @@ async def update_book_journal(
     if not kwargs:
         raise errors.ValidationError("nothing to update")
     res = reading_activity.update_book_meta(_tool_user(ctx)["id"], book_id, **kwargs)
+    hardcover.schedule_scrobble_async(res.scrobble)
     if set(kwargs) <= {"status", "rating"}:
         return {"status": res.meta["status"], "rating": res.meta["rating"]}
     return res.meta
@@ -606,7 +801,8 @@ async def list_annotations(book_id: int, include_shared: bool = False,
 @mcp.tool()
 async def create_annotation(book_id: int, cfi: str, text: str = "", note: str = "",
                             color: str = "yellow", kind: str = "highlight",
-                            shared: bool = False, ctx: Context = None) -> dict:
+                            shared: bool = False, tags: str = "",
+                            ctx: Context = None) -> dict:
     """Create a highlight, underline, or bookmark annotation on a visible book."""
     return notebook.create_annotation(
         _tool_user(ctx)["id"],
@@ -617,6 +813,7 @@ async def create_annotation(book_id: int, cfi: str, text: str = "", note: str = 
         color=color,
         kind=kind,
         shared=shared,
+        tags=tags,
     )
 
 
@@ -641,11 +838,22 @@ async def export_annotations(book_id: int | None = None, format: str = "markdown
 @mcp.tool()
 async def update_annotation(annotation_id: int, note: str | None = None,
                             color: str | None = None, kind: str | None = None,
-                            shared: bool | None = None, ctx: Context = None) -> dict:
-    """Update an existing annotation's note, color, kind, or Book Club sharing flag."""
+                            shared: bool | None = None, tags: str | None = None,
+                            favorited: bool | None = None,
+                            review_state: str | None = None,
+                            ctx: Context = None) -> dict:
+    """Update an existing annotation's note, color, kind, sharing flag, tags, favorited, or review_state."""
     kwargs = {
         k: v
-        for k, v in (("note", note), ("color", color), ("kind", kind), ("shared", shared))
+        for k, v in (
+            ("note", note),
+            ("color", color),
+            ("kind", kind),
+            ("shared", shared),
+            ("tags", tags),
+            ("favorited", favorited),
+            ("review_state", review_state),
+        )
         if v is not None
     }
     if not kwargs:
@@ -761,6 +969,7 @@ async def update_reading_progress(book_id: int, pct: int, cfi: str = "",
         cfi=cfi,
         locator_mode="replace",
     )
+    hardcover.schedule_scrobble_async(res.scrobble)
     return {"ok": True, "updated_at": res.updated_at}
 
 
@@ -998,6 +1207,80 @@ async def save_vocab(
         tags=tags,
         book_id=book_id,
         cfi=cfi,
+    )
+
+
+@mcp.tool()
+async def update_vocab(
+    vocab_id: int,
+    word: str | None = None,
+    definition: str | None = None,
+    translation: str | None = None,
+    target_lang: str | None = None,
+    context_sentence: str | None = None,
+    notes: str | None = None,
+    tags: str | None = None,
+    state: str | None = None,
+    ctx: Context = None,
+) -> dict:
+    """Update an owned vocabulary card's fields or SM-2 state ('new'|'learning'|'review'|'suspended')."""
+    return notebook.update_vocab(
+        _tool_user(ctx)["id"],
+        vocab_id,
+        word=word,
+        definition=definition,
+        translation=translation,
+        target_lang=target_lang,
+        context_sentence=context_sentence,
+        notes=notes,
+        tags=tags,
+        state=state,
+    )
+
+
+@mcp.tool()
+async def export_vocab(
+    format: str = "anki",
+    query: str = "",
+    tag: str = "",
+    state: str = "",
+    book_id: int | None = None,
+    ctx: Context = None,
+) -> dict:
+    """Export filtered vocabulary flashcards as 'anki' (TSV), 'csv', or 'json'."""
+    res = notebook.export_vocab(
+        _tool_user(ctx)["id"],
+        format=format,
+        q=query,
+        tag=tag,
+        state=state,
+        book_id=book_id,
+    )
+    if format == "json":
+        return {"format": "json", "items": res.items}
+    body = res.body.decode("utf-8-sig") if isinstance(res.body, bytes) else res.body
+    return {"format": format, "filename": res.filename, "content": body}
+
+
+@mcp.tool()
+async def get_review_settings(ctx: Context = None) -> dict:
+    """Get your Daily Review settings (daily highlights cap, vocab cap, include_external)."""
+    return notebook.get_review_settings(_tool_user(ctx)["id"])
+
+
+@mcp.tool()
+async def update_review_settings(
+    daily_highlights: int = 5,
+    daily_vocab: int = 10,
+    include_external: bool = True,
+    ctx: Context = None,
+) -> dict:
+    """Update your Daily Review settings (highlights 0..50, vocab 0..100, include_external)."""
+    return notebook.update_review_settings(
+        _tool_user(ctx)["id"],
+        daily_highlights=daily_highlights,
+        daily_vocab=daily_vocab,
+        include_external=include_external,
     )
 
 

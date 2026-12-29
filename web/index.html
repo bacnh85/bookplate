@@ -562,9 +562,14 @@ addEventListener("load", () => setTimeout(() => {
               <input type="url" id="set-tts-base" placeholder="base URL (default OpenAI / AI base URL)">
               <input type="text" id="set-tts-model" placeholder="model (default tts-1)">
               <input type="text" id="set-tts-voice" placeholder="default voice (default alloy)">
-              <h3>Hardcover</h3>
+              <h3>Hardcover — Metadata Enrichment (server-wide API key)</h3>
+              <p class="result-sub">Used by the server to search book metadata and covers for everyone. For personal reading sync, set your own token under <em>Settings → Import &amp; Sync</em>.</p>
               <div class="secret-row"><input type="password" id="set-hardcover-key" placeholder="API key (Bearer token)" autocomplete="new-password">
                 <button type="button" class="btn-ghost link" data-clear="hardcover.api_key">clear</button></div>
+              <div class="secret-row">
+                <button type="button" class="btn-ghost" id="hardcover-admin-test-btn">Test connection</button>
+                <span class="result-sub" id="hardcover-admin-test-result"></span>
+              </div>
               <h3>Email &amp; Send to Kindle — SMTP gateway (server-wide)</h3>
               <input type="email" id="set-kindle-from" placeholder="sender email — users add this to their Amazon approved-sender list">
               <input type="text" id="set-kindle-host" placeholder="SMTP host, e.g. smtp.gmail.com">
@@ -729,18 +734,20 @@ addEventListener("load", () => setTimeout(() => {
             </div>
 
             <div class="import-card">
-              <h3>Hardcover Scrobbling</h3>
-              <p class="result-sub">Automatically sync your reading status, rating, and dates to Hardcover whenever you update a book.</p>
+              <h3>Hardcover Scrobbling — Personal Reading Sync (your token)</h3>
+              <p class="result-sub">Uses your personal Hardcover token to sync reading status, ratings, dates, reviews, and re-reads to your own account whenever you update a book (distinct from the admin metadata enrichment key).</p>
               <form id="hc-scrobble-form" class="admin-stack">
-                <label>Hardcover API token
+                <label>Personal Hardcover token
                   <input type="password" id="hc-token" placeholder="Paste your Hardcover Bearer token" autocomplete="new-password">
                 </label>
                 <label class="check-row"><input type="checkbox" id="hc-enabled"> Enable automatic scrobbling</label>
                 <div class="au-actions">
                   <button class="btn-primary" type="submit">Save Hardcover sync</button>
+                  <button class="btn-ghost" id="hc-test-btn" type="button">Test connection</button>
                   <button class="btn-danger" id="hc-clear" type="button" hidden>Disconnect</button>
                 </div>
               </form>
+              <div id="hc-test-result" class="result-sub" aria-live="polite"></div>
               <div id="hc-status" class="result-sub" aria-live="polite"></div>
             </div>
           </section>

@@ -16,7 +16,7 @@ import httpx
 from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 from pydantic import BaseModel, Field, field_validator
 
-from .. import db, library, reading_activity, services, shelf_matcher
+from .. import db, hardcover, library, reading_activity, services, shelf_matcher
 from ..auth import UserDep
 
 router = APIRouter(prefix="/api")
@@ -25,12 +25,7 @@ MAX_CSV_BYTES = 10 * 1024 * 1024
 MAX_CALIBRE_BYTES = 50 * 1024 * 1024
 SQLITE_MAGIC = b"SQLite format 3\x00"
 
-HARDCOVER_STATUS_IDS = {
-    "want": 1,
-    "reading": 2,
-    "read": 3,
-    "dnf": 5,
-}
+HARDCOVER_STATUS_IDS = hardcover.HARDCOVER_STATUS_IDS
 
 
 # ---------- Re-read log ----------
@@ -758,65 +753,36 @@ class HardcoverIntegrationReq(BaseModel):
     clear: bool = False
 
 
-def _format_hardcover_row(row: sqlite3.Row | None) -> dict[str, Any]:
-    tok = (row["token"] or "") if row else ""
-    hint = ("••••" if len(tok) <= 4 else ("…" + tok[-4:])) if tok else ""
-    return {
-        "configured": bool(tok),
-        "enabled": bool(row["enabled"]) if row else False,
-        "token_hint": hint,
-        "last_sync_at": row["last_sync_at"] if row else None,
-    }
+class HardcoverTestReq(BaseModel):
+    token: str = Field(default="", max_length=2000)
 
 
 @router.get("/integrations/hardcover")
 def get_hardcover_integration(user=UserDep):
-    with db.conn() as con:
-        row = con.execute(
-            "SELECT token, enabled, last_sync_at FROM user_integrations WHERE user_id=? AND provider='hardcover'",
-            (user["id"],),
-        ).fetchone()
-    return _format_hardcover_row(row)
+    return hardcover.get_integration(user["id"])
 
 
 @router.put("/integrations/hardcover")
 def put_hardcover_integration(req: HardcoverIntegrationReq, user=UserDep):
-    with db.conn() as con:
-        existing = con.execute(
-            "SELECT token, enabled, last_sync_at FROM user_integrations WHERE user_id=? AND provider='hardcover'",
-            (user["id"],),
-        ).fetchone()
-        if req.clear:
-            con.execute(
-                "DELETE FROM user_integrations WHERE user_id=? AND provider='hardcover'",
-                (user["id"],),
-            )
-            return _format_hardcover_row(None)
-        clean_tok = re.sub(r"^Bearer\s+", "", req.token.strip(), flags=re.I).strip()
-        final_tok = clean_tok if clean_tok else ((existing["token"] or "") if existing else "")
-        con.execute(
-            """INSERT INTO user_integrations(user_id, provider, token, enabled)
-               VALUES(?,?,?,?)
-               ON CONFLICT(user_id, provider) DO UPDATE SET
-                 token=excluded.token,
-                 enabled=excluded.enabled""",
-            (user["id"], "hardcover", final_tok, 1 if req.enabled else 0),
-        )
-        row = con.execute(
-            "SELECT token, enabled, last_sync_at FROM user_integrations WHERE user_id=? AND provider='hardcover'",
-            (user["id"],),
-        ).fetchone()
-    return _format_hardcover_row(row)
+    return hardcover.put_integration(
+        user["id"],
+        token=req.token,
+        enabled=req.enabled,
+        clear=req.clear,
+    )
 
 
 @router.delete("/integrations/hardcover")
 def delete_hardcover_integration(user=UserDep):
-    with db.conn() as con:
-        con.execute(
-            "DELETE FROM user_integrations WHERE user_id=? AND provider='hardcover'",
-            (user["id"],),
-        )
-    return {"ok": True}
+    return hardcover.delete_integration(user["id"])
+
+
+@router.post("/integrations/hardcover/test")
+async def test_hardcover_integration(req: HardcoverTestReq | None = None, user=UserDep):
+    return await hardcover.test_user_connection(
+        user["id"],
+        token_override=req.token if req else "",
+    )
 
 
 def schedule_scrobble(background_tasks, scrobble) -> None:
@@ -831,85 +797,10 @@ def schedule_scrobble(background_tasks, scrobble) -> None:
 
 
 async def scrobble_to_hardcover(user_id: int, book: dict, meta: dict) -> bool:
-    """Best-effort scrobble of reading status/rating to Hardcover GraphQL API. Never raises."""
-    try:
-        with db.conn() as con:
-            integ = con.execute(
-                "SELECT token, enabled FROM user_integrations WHERE user_id=? AND provider='hardcover'",
-                (user_id,),
-            ).fetchone()
-        if not integ or not integ["enabled"] or not (integ["token"] or "").strip():
-            return False
-        token = integ["token"].strip()
-        status_id = HARDCOVER_STATUS_IDS.get(meta.get("status") or "")
-        rating = meta.get("rating")
-        if status_id is None and rating is None:
-            return False
-
-        isbn = shelf_matcher.clean_isbn(book.get("isbn"))
-        query_str = isbn or f"{book.get('title') or ''} {book.get('authors') or ''}".strip()
-        if not query_str:
-            return False
-
-        headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
-        search_gql = (
-            "query SearchBooks($q: String!) { "
-            'search(query: $q, query_type: "Book", per_page: 1) { results } }'
-        )
-        async with httpx.AsyncClient(timeout=6.0) as cx:
-            sr = await cx.post(
-                "https://api.hardcover.app/v1/graphql",
-                headers=headers,
-                json={"query": search_gql, "variables": {"q": query_str}},
-            )
-            if sr.status_code != 200:
-                return False
-            spayload = sr.json() or {}
-            raw_res = (((spayload.get("data") or {}).get("search") or {}).get("results"))
-            if isinstance(raw_res, str):
-                import json
-                raw_res = json.loads(raw_res)
-            if isinstance(raw_res, dict):
-                hits = raw_res.get("hits") or []
-                docs = [h.get("document") if isinstance(h, dict) and "document" in h else h for h in hits]
-            elif isinstance(raw_res, list):
-                docs = raw_res
-            else:
-                docs = []
-            if not docs or not isinstance(docs[0], dict) or not docs[0].get("id"):
-                return False
-            hc_book_id = int(docs[0]["id"])
-
-            obj: dict[str, Any] = {"book_id": hc_book_id}
-            if status_id is not None:
-                obj["status_id"] = status_id
-            if rating is not None:
-                obj["rating"] = float(rating)
-            if meta.get("started_at"):
-                obj["date_started"] = meta["started_at"]
-            if meta.get("finished_at"):
-                obj["date_finished"] = meta["finished_at"]
-
-            mut_gql = (
-                "mutation UpsertUserBook($object: UserBookCreateInput!) { "
-                "insert_user_book(object: $object) { id } }"
-            )
-            mr = await cx.post(
-                "https://api.hardcover.app/v1/graphql",
-                headers=headers,
-                json={"query": mut_gql, "variables": {"object": obj}},
-            )
-            if mr.status_code != 200:
-                return False
-            mpayload = mr.json() or {}
-            if mpayload.get("errors"):
-                return False
-
-        with db.conn() as con:
-            con.execute(
-                "UPDATE user_integrations SET last_sync_at=datetime('now') WHERE user_id=? AND provider='hardcover'",
-                (user_id,),
-            )
-        return True
-    except Exception:
-        return False
+    """Best-effort scrobble of reading status/rating/review/re-reads to Hardcover. Never raises."""
+    return await hardcover.scrobble_to_hardcover(
+        user_id,
+        book,
+        meta,
+        client_factory=httpx.AsyncClient,
+    )

@@ -5,7 +5,6 @@ import hashlib
 import json
 import math
 import re
-import secrets
 import sqlite3
 import uuid
 import zipfile
@@ -16,7 +15,7 @@ from fastapi import APIRouter, BackgroundTasks, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel
 
-from .. import auth, db, epub_tools, oidc, reading_activity, services, settings
+from .. import auth, db, epub_tools, kobo as kobo_domain, oidc, reading_activity, services, settings
 from ..auth import UserDep
 from ..collections import evaluate_smart_shelf
 from ..storage import book_path, cover_path
@@ -27,7 +26,7 @@ router = APIRouter()
 _KOBO_FORMATS = ("epub", "pdf", "cbz", "fb2")
 _ALLOWED_DOWNLOAD_FMTS = ("epub", "kepub", "pdf", "cbz")
 _ALLOWED_COVER_EXTS = ("jpg", "jpeg", "png", "gif", "webp", "svg")
-_VALID_SHELF_TYPES = ("all", "collection", "smart_shelf")
+_VALID_SHELF_TYPES = kobo_domain.VALID_SHELF_TYPES
 SYNC_PAGE_SIZE = 100
 
 
@@ -347,60 +346,11 @@ def _reading_state(b: dict, book_uuid: str, *, spent_minutes: float = 0.0) -> di
 
 
 def _scope_is_missing(con: sqlite3.Connection, user_id: int, shelf_type: str, shelf_id: int | None) -> bool:
-    if shelf_type == "collection" and shelf_id:
-        return not bool(
-            con.execute(
-                """SELECT 1 FROM collections c
-                   LEFT JOIN collection_shares cs ON cs.collection_id=c.id AND cs.to_user=?
-                   WHERE c.id=? AND (c.user_id=? OR cs.to_user IS NOT NULL)""",
-                (user_id, shelf_id, user_id),
-            ).fetchone()
-        )
-    if shelf_type == "smart_shelf" and shelf_id:
-        return not bool(
-            con.execute(
-                "SELECT 1 FROM smart_shelves WHERE id=? AND user_id=?",
-                (shelf_id, user_id),
-            ).fetchone()
-        )
-    return False
+    return kobo_domain.scope_is_missing(con, user_id, shelf_type, shelf_id)
 
 
 def _config_response(con: sqlite3.Connection, user_id: int) -> dict:
-    row = con.execute("SELECT * FROM kobo_tokens WHERE user_id=?", (user_id,)).fetchone()
-    if not row:
-        return {
-            "configured": False,
-            "enabled": False,
-            "token_prefix": "",
-            "shelf_type": "all",
-            "shelf_id": None,
-            "kepub_enabled": True,
-            "last_sync_at": None,
-            "synced_count": 0,
-            "archived_count": 0,
-            "scope_missing": False,
-        }
-    synced_count = con.execute(
-        "SELECT COUNT(*) AS c FROM kobo_synced_books WHERE user_id=? AND archived=0",
-        (user_id,),
-    ).fetchone()["c"]
-    archived_count = con.execute(
-        "SELECT COUNT(*) AS c FROM kobo_synced_books WHERE user_id=? AND archived=1",
-        (user_id,),
-    ).fetchone()["c"]
-    return {
-        "configured": True,
-        "enabled": bool(row["enabled"]),
-        "token_prefix": row["token_prefix"],
-        "shelf_type": row["shelf_type"],
-        "shelf_id": row["shelf_id"],
-        "kepub_enabled": bool(row["kepub_enabled"]),
-        "last_sync_at": row["last_sync_at"],
-        "synced_count": synced_count,
-        "archived_count": archived_count,
-        "scope_missing": _scope_is_missing(con, user_id, row["shelf_type"], row["shelf_id"]),
-    }
+    return kobo_domain.config_response(con, user_id)
 
 
 # ---------- Authenticated user config routes (/api/kobo/...) ----------
@@ -414,113 +364,38 @@ class KoboConfigReq(BaseModel):
 
 @router.get("/api/kobo/config")
 def get_kobo_config(user=UserDep):
-    with db.conn() as con:
-        return _config_response(con, user["id"])
+    return kobo_domain.get_config(user["id"])
 
 
 @router.post("/api/kobo/token")
 def create_or_rotate_kobo_token(request: Request, user=UserDep):
-    raw_token = "kobo_" + secrets.token_urlsafe(24)
-    tok_hash = hashlib.sha256(raw_token.encode()).hexdigest()
-    tok_prefix = raw_token[:12]
-    with db.conn() as con:
-        existed = bool(con.execute("SELECT 1 FROM kobo_tokens WHERE user_id=?", (user["id"],)).fetchone())
-        con.execute(
-            """INSERT INTO kobo_tokens(user_id, token_hash, token_prefix, shelf_type, shelf_id, kepub_enabled, enabled, last_sync_at)
-               VALUES(?, ?, ?, 'all', NULL, 1, 1, NULL)
-               ON CONFLICT(user_id) DO UPDATE SET
-                 token_hash=excluded.token_hash,
-                 token_prefix=excluded.token_prefix,
-                 enabled=1,
-                 last_sync_at=NULL""",
-            (user["id"], tok_hash, tok_prefix),
-        )
-        con.execute("DELETE FROM kobo_synced_books WHERE user_id=?", (user["id"],))
-    services.log_audit(
-        user,
-        "kobo.token.rotate" if existed else "kobo.token.create",
-        f"user:{user['id']}",
-        f"prefix={tok_prefix}",
-    )
-    base = _base_url(request)
-    api_endpoint = f"{base}/kobo/{raw_token}"
-    conf_snippet = f"[OneStoreServices]\napi_endpoint={api_endpoint}\n"
-    return {
-        "token": raw_token,
-        "token_prefix": tok_prefix,
-        "api_endpoint": api_endpoint,
-        "conf_snippet": conf_snippet,
-    }
+    return kobo_domain.create_or_rotate_token(dict(user), base_url=_base_url(request))
 
 
 @router.put("/api/kobo/config")
 def update_kobo_config(req: KoboConfigReq, user=UserDep):
-    if req.shelf_type not in _VALID_SHELF_TYPES:
-        raise HTTPException(400, "invalid shelf_type (must be all, collection, or smart_shelf)")
-    shelf_id = req.shelf_id
-    with db.conn() as con:
-        existing = con.execute("SELECT 1 FROM kobo_tokens WHERE user_id=?", (user["id"],)).fetchone()
-        if not existing:
-            raise HTTPException(404, "kobo sync not configured — generate a sync URL first")
-        if req.shelf_type == "all":
-            shelf_id = None
-        elif req.shelf_type == "collection":
-            if shelf_id is None:
-                raise HTTPException(400, "shelf_id required for collection")
-            if not con.execute(
-                """SELECT 1 FROM collections c
-                   LEFT JOIN collection_shares cs ON cs.collection_id=c.id AND cs.to_user=?
-                   WHERE c.id=? AND (c.user_id=? OR cs.to_user IS NOT NULL)""",
-                (user["id"], shelf_id, user["id"]),
-            ).fetchone():
-                raise HTTPException(404, "collection not found")
-        elif req.shelf_type == "smart_shelf":
-            if shelf_id is None:
-                raise HTTPException(400, "shelf_id required for smart_shelf")
-            if not con.execute("SELECT 1 FROM smart_shelves WHERE id=? AND user_id=?", (shelf_id, user["id"])).fetchone():
-                raise HTTPException(404, "smart shelf not found")
-        con.execute(
-            """UPDATE kobo_tokens
-               SET shelf_type=?, shelf_id=?, kepub_enabled=?, enabled=?
-               WHERE user_id=?""",
-            (req.shelf_type, shelf_id, int(bool(req.kepub_enabled)), int(bool(req.enabled)), user["id"]),
-        )
-        return _config_response(con, user["id"])
+    return kobo_domain.update_config(
+        user["id"],
+        shelf_type=req.shelf_type,
+        shelf_id=req.shelf_id,
+        kepub_enabled=req.kepub_enabled,
+        enabled=req.enabled,
+    )
 
 
 @router.delete("/api/kobo/token")
 def revoke_kobo_token(user=UserDep):
-    with db.conn() as con:
-        con.execute("DELETE FROM kobo_synced_books WHERE user_id=?", (user["id"],))
-        con.execute("DELETE FROM kobo_tokens WHERE user_id=?", (user["id"],))
-    services.log_audit(user, "kobo.token.revoke", f"user:{user['id']}", "")
-    return {"ok": True}
+    return kobo_domain.revoke_token(dict(user))
 
 
 @router.get("/api/kobo/archived")
 def list_kobo_archived(user=UserDep):
-    with db.conn() as con:
-        rows = con.execute(
-            """SELECT ksb.book_id, ksb.synced_at, b.title, b.authors, b.ext
-               FROM kobo_synced_books ksb
-               JOIN books b ON b.id = ksb.book_id
-               WHERE ksb.user_id=? AND ksb.archived=1
-               ORDER BY ksb.synced_at DESC, b.id DESC""",
-            (user["id"],),
-        ).fetchall()
-    return [dict(r) for r in rows]
+    return kobo_domain.list_archived(user["id"])
 
 
 @router.post("/api/kobo/archived/{book_id}/restore")
 def restore_kobo_archived(book_id: int, user=UserDep):
-    with db.conn() as con:
-        cur = con.execute(
-            "DELETE FROM kobo_synced_books WHERE user_id=? AND book_id=? AND archived=1",
-            (user["id"], book_id),
-        )
-    if not cur.rowcount:
-        raise HTTPException(404, "archived book not found")
-    return {"ok": True, "book_id": book_id}
+    return kobo_domain.restore_archived(user["id"], book_id)
 
 
 # ---------- Kobo Store API emulation (/kobo/{token}/...) ----------

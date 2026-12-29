@@ -458,10 +458,9 @@ class Phase3Tests(unittest.TestCase):
         self.assertTrue(gids[0])
         self.assertEqual(gids[0], gids[1])
 
-        # group with fewer than 2 books raises HTTPException 400
-        with self.assertRaises(main.HTTPException) as ctx:
+        # group with fewer than 2 books raises ValidationError (HTTP 400)
+        with self.assertRaises(errors.ValidationError):
             main.bulk_books(main.BulkBooksReq(book_ids=[bids[0]], action="group"), user=self.u1)
-        self.assertEqual(ctx.exception.status_code, 400)
 
         # remetadata
         with mock.patch("app.ingestion.remetadata_book", mock.AsyncMock(return_value={"changed": ["description"]})):

@@ -645,7 +645,24 @@ class JournalAndImportTests(unittest.TestCase):
             async def post(self, url, headers=None, json=None):
                 calls.append((url, headers, json))
                 if "SearchBooks" in json["query"]:
-                    return FakeResp({"data": {"search": {"results": {"hits": [{"document": {"id": 4242}}]}}}})
+                    return FakeResp({
+                        "data": {
+                            "search": {
+                                "results": {
+                                    "hits": [{
+                                        "document": {
+                                            "id": 4242,
+                                            "title": "Dune",
+                                            "author_names": ["Frank Herbert"],
+                                            "isbns": ["9780441172719"],
+                                        }
+                                    }]
+                                }
+                            }
+                        }
+                    })
+                if "InsertUserBookRead" in json["query"]:
+                    return FakeResp({"data": {"insert_user_book_read": {"id": 77}}})
                 return FakeResp({"data": {"insert_user_book": {"id": 99}}})
 
         with patch.object(journal_router.httpx, "AsyncClient", FakeClient):
@@ -653,7 +670,13 @@ class JournalAndImportTests(unittest.TestCase):
                 journal_router.scrobble_to_hardcover(
                     self.u1["id"],
                     {"title": "Dune", "authors": "Frank Herbert", "isbn": "9780441172719"},
-                    {"status": "read", "rating": 4.5, "started_at": "2025-01-01", "finished_at": "2025-01-10"},
+                    {
+                        "status": "read",
+                        "rating": 4.5,
+                        "started_at": "2025-01-01",
+                        "finished_at": "2025-01-10",
+                        "review": "Masterpiece.",
+                    },
                 )
             )
         self.assertTrue(ok)
@@ -663,9 +686,12 @@ class JournalAndImportTests(unittest.TestCase):
         self.assertEqual(mut_vars["book_id"], 4242)
         self.assertEqual(mut_vars["status_id"], 3)
         self.assertEqual(mut_vars["rating"], 4.5)
+        self.assertEqual(mut_vars["review_raw"], "Masterpiece.")
 
         g_after = self.client.get("/api/integrations/hardcover", headers=self.h1).json()
         self.assertIsNotNone(g_after["last_sync_at"])
+        self.assertEqual(g_after["last_error"], "")
+        self.assertIsNone(g_after["last_error_at"])
 
         # Real HTTP PUT /api/books/{id}/meta triggers scrobble_to_hardcover via BackgroundTasks
         bid = _seed_book(self.u1["id"], "sha-hc-http", title="Dune", authors="Frank Herbert", isbn="9780441172719")
@@ -694,6 +720,194 @@ class JournalAndImportTests(unittest.TestCase):
         # Delete integration
         self.assertEqual(self.client.delete("/api/integrations/hardcover", headers=self.h1).status_code, 200)
         self.assertFalse(self.client.get("/api/integrations/hardcover", headers=self.h1).json()["configured"])
+
+    def test_hardcover_matching_errors_rereads_and_test_endpoints(self):
+        self.client.put(
+            "/api/integrations/hardcover",
+            headers=self.h1,
+            json={"token": "hc-user-tok-1234", "enabled": True},
+        )
+        bid = _seed_book(
+            self.u1["id"],
+            "sha-hc-harden",
+            title="The Left Hand of Darkness",
+            authors="Ursula K. Le Guin",
+            isbn="9780441478125",
+        )
+        with db.conn() as con:
+            con.execute(
+                "INSERT INTO reading_log(user_id, book_id, started_at, finished_at, rating, notes) "
+                "VALUES(?,?,?,?,?,?)",
+                (self.u1["id"], bid, "2024-02-01", "2024-02-14", 5.0, "Re-read"),
+            )
+
+        class FakeResp:
+            def __init__(self, payload, status_code=200):
+                self.status_code = status_code
+                self._payload = payload
+
+            def json(self):
+                return self._payload
+
+        # 1. Blind docs[0] mismatch is rejected and surfaces last_error / last_error_at
+        class MismatchClient:
+            def __init__(self, *a, **kw):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *a):
+                return False
+
+            async def post(self, url, headers=None, json=None):
+                return FakeResp({
+                    "data": {
+                        "search": {
+                            "results": {
+                                "hits": [{
+                                    "document": {
+                                        "id": 999,
+                                        "title": "Totally Different Book",
+                                        "author_names": ["Someone Else"],
+                                        "isbns": ["9780000000001"],
+                                    }
+                                }]
+                            }
+                        }
+                    }
+                })
+
+        with patch.object(journal_router.httpx, "AsyncClient", MismatchClient):
+            ok = asyncio.run(
+                journal_router.scrobble_to_hardcover(
+                    self.u1["id"],
+                    {"id": bid, "title": "The Left Hand of Darkness", "authors": "Ursula K. Le Guin", "isbn": "9780441478125"},
+                    {"status": "read", "rating": 5.0, "review": "Brilliant."},
+                )
+            )
+        self.assertFalse(ok)
+        cfg_err = self.client.get("/api/integrations/hardcover", headers=self.h1).json()
+        self.assertIn("match", cfg_err["last_error"].lower())
+        self.assertIsNotNone(cfg_err["last_error_at"])
+
+        # 2. Match in hits[1] by title+author (even with no ISBN overlap), sync review & read logs, clear last_error
+        calls = []
+
+        class MatchSecondAndReadsClient:
+            def __init__(self, *a, **kw):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *a):
+                return False
+
+            async def post(self, url, headers=None, json=None):
+                calls.append((url, headers, json))
+                q = json["query"]
+                if "SearchBooks" in q:
+                    return FakeResp({
+                        "data": {
+                            "search": {
+                                "results": {
+                                    "hits": [
+                                        {"document": {"id": 111, "title": "Wrong Book", "author_names": ["Other"]}},
+                                        {"document": {"id": 222, "title": "The Left Hand of Darkness", "author_names": ["Ursula K. Le Guin"]}},
+                                    ]
+                                }
+                            }
+                        }
+                    })
+                if "InsertUserBookRead" in q:
+                    return FakeResp({"data": {"insert_user_book_read": {"id": 88}}})
+                return FakeResp({"data": {"insert_user_book": {"id": 55}}})
+
+        with patch.object(journal_router.httpx, "AsyncClient", MatchSecondAndReadsClient):
+            ok2 = asyncio.run(
+                journal_router.scrobble_to_hardcover(
+                    self.u1["id"],
+                    {"id": bid, "title": "The Left Hand of Darkness", "authors": "Ursula K. Le Guin", "isbn": ""},
+                    {"status": "read", "rating": 5.0, "review": "Unforgettable."},
+                )
+            )
+        self.assertTrue(ok2)
+        self.assertEqual(calls[1][2]["variables"]["object"]["book_id"], 222)
+        self.assertEqual(calls[1][2]["variables"]["object"]["review_raw"], "Unforgettable.")
+        self.assertTrue(any("InsertUserBookRead" in c[2]["query"] for c in calls))
+        read_call = next(c for c in calls if "InsertUserBookRead" in c[2]["query"])
+        self.assertEqual(read_call[2]["variables"]["user_book_id"], 55)
+        self.assertEqual(read_call[2]["variables"]["user_book_read"]["started_at"], "2024-02-01")
+        self.assertEqual(read_call[2]["variables"]["user_book_read"]["finished_at"], "2024-02-14")
+
+        cfg_ok = self.client.get("/api/integrations/hardcover", headers=self.h1).json()
+        self.assertEqual(cfg_ok["last_error"], "")
+        self.assertIsNone(cfg_ok["last_error_at"])
+
+        # 3. User & admin test connection endpoints
+        class MeClient:
+            def __init__(self, *a, **kw):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *a):
+                return False
+
+            async def post(self, url, headers=None, json=None):
+                tok = (headers or {}).get("Authorization", "")
+                if "bad" in tok:
+                    return FakeResp({"error": "unauthorized"}, status_code=401)
+                return FakeResp({"data": {"me": [{"id": 7, "username": "alice"}]}})
+
+        from app import hardcover, settings
+        with patch.object(hardcover.httpx, "AsyncClient", MeClient):
+            rt = self.client.post("/api/integrations/hardcover/test", headers=self.h1, json={})
+            self.assertEqual(rt.status_code, 200)
+            self.assertTrue(rt.json()["ok"])
+            self.assertEqual(rt.json()["username"], "alice")
+
+            settings.set("hardcover.api_key", "hc-admin-key-5678")
+            admin_u, admin_tok = _create_user("hcadmin", role="admin")
+            ah = {"Authorization": f"Bearer {admin_tok}"}
+            ra = self.client.post("/api/admin/hardcover/test", headers=ah, json={})
+            self.assertEqual(ra.status_code, 200)
+            self.assertTrue(ra.json()["ok"])
+            self.assertEqual(ra.json()["username"], "alice")
+
+            r_bad = self.client.post("/api/admin/hardcover/test", headers=ah, json={"api_key": "bad-key"})
+            self.assertEqual(r_bad.status_code, 503)
+
+            # Non-admin blocked from admin test endpoint
+            self.assertEqual(self.client.post("/api/admin/hardcover/test", headers=self.h1, json={}).status_code, 403)
+
+    def test_user_integrations_migration_idempotent(self):
+        with tempfile.TemporaryDirectory(prefix="bookplate-ui-mig-") as tmp:
+            old_data, old_db = db.DATA_DIR, db.DB_PATH
+            db.DATA_DIR = pathlib.Path(tmp)
+            db.DB_PATH = pathlib.Path(tmp) / "ebook.db"
+            try:
+                con = sqlite3.connect(db.DB_PATH)
+                con.execute("""CREATE TABLE user_integrations(
+                    user_id INTEGER NOT NULL,
+                    provider TEXT NOT NULL,
+                    token TEXT NOT NULL DEFAULT '',
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    last_sync_at TEXT,
+                    PRIMARY KEY(user_id, provider)
+                )""")
+                con.commit()
+                con.close()
+                db.init()
+                db.init()  # idempotent second pass
+                with db.conn() as c:
+                    cols = {r["name"] for r in c.execute("PRAGMA table_info(user_integrations)")}
+                self.assertIn("last_error", cols)
+                self.assertIn("last_error_at", cols)
+            finally:
+                db.DATA_DIR, db.DB_PATH = old_data, old_db
 
 
 if __name__ == "__main__":

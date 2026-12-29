@@ -77,8 +77,8 @@ OPDS for iOS reader apps, AI metadata fallback (optional).
   an existing book, updates search instantly, and re-fetches the cover
   (embedded art → PDF page-1 → Google/OL → deterministic placeholder last resort).
 - **Series**: series name + number are read on upload (calibre OPF meta,
-  EPUB3 belongs-to-collection, CBZ ComicInfo) and editable per book (API PATCH
-  or the AI "correct book fields"); the Library's Series chip groups the shelf
+  EPUB3 belongs-to-collection, CBZ ComicInfo) and editable per book (Book Detail
+  UI, API PATCH, or Ask AI Action Cards); the Library's Series chip groups the shelf
   by series in reading order.
 - **Content-addressed storage** (SHA-256): re-uploading the same file dedups
   instantly; a *logical* duplicate (same normalized title + author, different file)
@@ -121,12 +121,14 @@ OPDS for iOS reader apps, AI metadata fallback (optional).
 - **LibGen (Library Genesis)**: enabled by default with no account or daily quota
   required; searches books, fiction, and comics with automatic mirror failover,
   MD5 verification, cover proxying, and a **Test mirrors** probe in Admin settings.
-- **Format filter**: search chips narrow results to one format — epub, pdf,
-  mobi, azw, azw3, prc, fb2, cbz — on both sources.
-- **Download queue**: shared, sequential, quota-aware. It respects the Z-Library
-  daily limit (waits and re-checks when exhausted), retries transient failures with
-  backoff (3 attempts, 5/30 min), and survives restarts (jobs resume).
-  See progress per job; retry or cancel from the UI.
+- **Format & language filters**: narrow results across supported formats — epub, pdf,
+  mobi, azw, azw3, prc, fb2, cbz — and languages on both sources.
+- **Download queue**: independent per-source household workers (so LibGen never
+  blocks behind Z-Library) with per-user round-robin claiming on quota-limited
+  sources. It rotates across the Z-Library account pool (waits and re-checks when
+  all accounts are exhausted), retries transient failures with backoff (3 attempts,
+  5/30 min), and survives restarts (jobs resume). See progress per job; retry or
+  cancel from the UI.
 - **Send to Kindle & Native Kobo Sync**: one click on a shelf card emails an
   EPUB, PDF, or auto-converted FB2 to your Kindle via Amazon's email gateway (with
   automatic EPUB repair/metadata embedding). Stock **Kobo** e-readers can also sync
@@ -150,14 +152,15 @@ OPDS for iOS reader apps, AI metadata fallback (optional).
   The last active admin can't be demoted or disabled.
 - **Per-user shelf**: users only see books they uploaded or that were shared with
   them; sharing is per user.
-- All users share one Z-Library account and its daily download quota (FIFO queue).
+- All users share the Z-Library **account pool** and its combined daily download
+  quota (per-source workers with per-user round-robin claiming).
 - **API tokens & MCP**: every user can create personal bearer tokens
   (`bp_…`, hashed at rest, shown once, revocable under Settings → API) that
-  unlock the whole REST API for external tools, and a 68-tool MCP server at `/mcp`
-  (streamable HTTP, same token) exposes the library to AI agents: search,
-  direct upload/download/replace, covers, trash, collections, smart shelves,
-  store queueing, metadata/cover repair, journal/goals/annotations, sharing,
-  and Send-to-Kindle.
+  unlock the whole REST API for external tools, and a 90-tool MCP server at `/mcp`
+  (streamable HTTP, same token) exposes the library to AI agents: search/filter,
+  bulk ops, direct upload/download/replace, covers, trash, collections, smart
+  shelves, store queueing/limits, metadata/cover repair, journal/goals/annotations,
+  Notebook/vocab/review settings, Kobo Sync config, sharing, and Send-to-Kindle.
 
 ![API tokens — per-user bearer tokens for external tools and MCP agents](docs/images/api-tokens.png)
 
@@ -180,7 +183,7 @@ OPDS for iOS reader apps, AI metadata fallback (optional).
   from the cached file via synthesized HTTP Range responses, and the shelf
   loads from cache when the server is unreachable.
 - Multi-arch image (amd64 + arm64), checksum-verified `zlib` CLI baked in.
-- OPDS 1.2 catalog for iOS reader apps (basic auth).
+- OPDS 1.2 & 2.0 catalogs for reader apps (Basic auth with password or `bp_` API token).
 - No build step: vanilla-JS frontend, vendored foliate-js.
 
 ## Deploy with Docker
@@ -210,13 +213,10 @@ docker run --rm -v bookplate-data:/dest -v "$PWD/data":/src:ro alpine sh -c 'cp 
 
 Frontend caching: HTML is served `Cache-Control: no-cache`, but proxies/CDNs in front
 (most notably Cloudflare's default Browser Cache TTL) may pin JS/CSS for a long time.
-Asset URLs are therefore stamped (`/app.css?v=2`, `/app.js?v=10`, `/reader.js?v=2`) —
-bump the `?v=` number in `index.html`/`reader.html` on every JS/CSS change.
-`scripts/test_frontend.py` asserts the stamping is present. Vendored `web/foliate-js`
-uses relative imports, which the entry's `?v=` does not cover — so when anything under
-`web/foliate-js/` changes, copy the tree to a new directory (e.g. `foliate-js/` →
-`foliate-js2/`) and point `reader.js`'s import there; relative URLs then resolve fresh
-wholesale.
+Asset URLs are stamped automatically at serve time by `app/assets.py:AssetDelivery`
+(stat-cached transitive `?v=` stamping for top-level assets and `web/foliate-js/*.js`
+relative ES module imports), so proxies/CDNs always pick up fresh assets without manual
+directory renaming.
 
 The `chown` matters: `cp -a` keeps the source uid (501 on macOS, your uid on Linux) but
 the container runs as uid 1000 — without it the migrated DB is unwritable and the
@@ -263,8 +263,8 @@ in the UI); after that env is ignored entirely.
   registration to **closed**.
 - Admins manage accounts in Admin → Users: approve/enable/disable, set role, reset
   password. The last active admin can't be demoted or disabled (409).
-- All users share the one Z-Library account's daily download limit (single queue,
-  first-come-first-served).
+- All users share the Z-Library **account pool**'s combined daily download limit
+  (per-source workers with per-user round-robin claiming).
 
 ### Z-Library admin (Admin → Z-Library)
 

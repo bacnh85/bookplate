@@ -761,7 +761,7 @@ class McpTests(unittest.TestCase):
         asyncio.run(run_stranger())
 
     def test_phase3_tools_docs_and_isolation(self):
-        expected_76 = {
+        expected_90 = {
             # Original 11
             "search_library", "get_book", "list_collections", "create_collection",
             "add_to_collection", "search_store", "queue_book", "list_queue",
@@ -792,11 +792,17 @@ class McpTests(unittest.TestCase):
             "search_notebook", "list_notebook_tags", "link_external_highlights",
             "list_vocab", "save_vocab", "delete_vocab",
             "get_daily_review", "submit_review",
+            # Ticket 12 parity (14)
+            "get_me", "list_sources", "get_zlib_limits",
+            "get_kobo_config", "create_kobo_token", "update_kobo_config",
+            "revoke_kobo_token", "list_kobo_archived", "restore_kobo_archived",
+            "bulk_books", "update_vocab", "export_vocab",
+            "get_review_settings", "update_review_settings",
         }
-        self.assertEqual(len(expected_76), 76)
+        self.assertEqual(len(expected_90), 90)
 
         docs_src = (pathlib.Path(__file__).resolve().parent.parent / "web" / "docs.html").read_text()
-        for tool_name in sorted(expected_76):
+        for tool_name in sorted(expected_90):
             self.assertIn(f"<code>{tool_name}</code>", docs_src, f"missing {tool_name} in web/docs.html")
 
         with db.conn() as con:
@@ -830,7 +836,7 @@ class McpTests(unittest.TestCase):
             s = _InProcessSession(TOKEN)
             tools = await s.list_tools()
             names = {t.name for t in tools.tools}
-            self.assertEqual(names, expected_76)
+            self.assertEqual(names, expected_90)
 
             # Journal & partial update preservation + field clearing + tags + stats
             self.assertTrue((await s.call_tool("update_book_journal", {"book_id": p3_bid})).isError)
@@ -1232,6 +1238,217 @@ class McpTests(unittest.TestCase):
             ):
                 self.assertTrue((await s.call_tool(tool, args)).isError, msg=f"{tool} should fail for stranger")
         asyncio.run(run_stranger())
+
+    def test_ticket12_parity_filters_and_hardcover_scrobble(self):
+        from unittest.mock import patch
+        from app import hardcover
+        from app.sources import registry
+
+        with db.conn() as con:
+            u_id = con.execute(
+                "INSERT INTO users(username, password_hash, role, status) "
+                "VALUES('t12user', ?, 'user', 'active')",
+                (hash_password("secret6"),),
+            ).lastrowid
+            b_epub = con.execute(
+                "INSERT INTO books(sha256, ext, size, title, norm_title, authors, isbn, work_group_id, added_by) "
+                "VALUES('t12sha1', 'epub', 100, 'Alpha Book', 'alpha book', 'Ada Writer', '9780441172719', 'wg-t12', ?)",
+                (u_id,),
+            ).lastrowid
+            b_pdf = con.execute(
+                "INSERT INTO books(sha256, ext, size, title, norm_title, authors, work_group_id, added_by) "
+                "VALUES('t12sha2', 'pdf', 200, 'Alpha Book', 'alpha book', 'Ada Writer', 'wg-t12', ?)",
+                (u_id,),
+            ).lastrowid
+            b_other = con.execute(
+                "INSERT INTO books(sha256, ext, size, title, norm_title, authors, added_by) "
+                "VALUES('t12sha3', 'cbz', 300, 'Zeta Comic', 'zeta comic', 'Bob Artist', ?)",
+                (u_id,),
+            ).lastrowid
+            for bid in (b_epub, b_pdf, b_other):
+                con.execute("INSERT INTO user_books(user_id, book_id) VALUES(?,?)", (u_id, bid))
+            col_id = con.execute(
+                "INSERT INTO collections(user_id, name) VALUES(?, 'T12 Kobo Col')",
+                (u_id,),
+            ).lastrowid
+
+        _, tok = _mk_token(u_id, "t12")
+
+        class FakeAdapter:
+            id = "libgen"
+
+            def __init__(self):
+                self.last_page = None
+
+            async def search_page(self, query, count=8, page=1, ext="", lang=""):
+                self.last_page = page
+                return {
+                    "results": [
+                        {
+                            "source": "libgen",
+                            "id": "lg-alpha",
+                            "name": "Alpha Book",
+                            "authors": "Ada Writer",
+                            "isbn": "9780441172719",
+                        },
+                        {
+                            "source": "libgen",
+                            "id": "lg-new",
+                            "name": "Brand New Book",
+                            "authors": "Unknown",
+                            "isbn": "",
+                        },
+                    ],
+                    "page": page,
+                    "has_more": False,
+                }
+
+        fake_adapter = FakeAdapter()
+
+        async def run():
+            s = _InProcessSession(tok)
+
+            # get_me, list_sources, get_zlib_limits
+            me = _tool_payload(await s.call_tool("get_me", {}))
+            self.assertEqual(me["username"], "t12user")
+            self.assertIn("sources", me)
+            self.assertIn("kindle_from", me)
+
+            srcs = _tool_payload(await s.call_tool("list_sources", {}))
+            self.assertIn("sources", srcs)
+            self.assertIn("default", srcs)
+
+            lim = _tool_payload(await s.call_tool("get_zlib_limits", {}))
+            self.assertIn("total_remaining", lim)
+            self.assertIn("total_allowed", lim)
+
+            # Hardcover scrobbling wired into update_book_journal & update_reading_progress
+            scrobbles = []
+            with patch.object(hardcover, "schedule_scrobble_async", side_effect=scrobbles.append):
+                j_res = _tool_payload(
+                    await s.call_tool("update_book_journal", {"book_id": b_epub, "status": "reading", "rating": 4.0})
+                )
+                self.assertEqual(j_res, {"status": "reading", "rating": 4.0})
+                self.assertEqual(len(scrobbles), 1)
+                self.assertIsNotNone(scrobbles[0])
+
+                p_res = _tool_payload(
+                    await s.call_tool("update_reading_progress", {"book_id": b_epub, "pct": 100})
+                )
+                self.assertEqual(set(p_res.keys()), {"ok", "updated_at"})
+                self.assertTrue(p_res["ok"])
+                self.assertEqual(len(scrobbles), 2)
+                self.assertIsNotNone(scrobbles[1])
+
+            # search_library filters: status, format, sort, group_editions
+            by_fmt = _tool_payload(await s.call_tool("search_library", {"format": "pdf"}))
+            self.assertEqual([r["id"] for r in by_fmt], [b_pdf])
+
+            by_status = _tool_payload(await s.call_tool("search_library", {"status": "read"}))
+            self.assertIn(b_epub, [r["id"] for r in by_status])
+            self.assertNotIn(b_other, [r["id"] for r in by_status])
+
+            grouped = _tool_payload(await s.call_tool("search_library", {"group_editions": True, "sort": "title"}))
+            self.assertEqual(len(grouped), 2)
+            self.assertEqual(grouped[0]["title"], "Alpha Book")
+            self.assertEqual(grouped[1]["title"], "Zeta Comic")
+
+            self.assertTrue((await s.call_tool("search_library", {"status": "bogus"})).isError)
+            self.assertTrue((await s.call_tool("search_library", {"sort": "bogus"})).isError)
+
+            # search_store pagination + in_library enrichment
+            with patch.object(registry, "get", return_value=fake_adapter):
+                s_rows = _tool_payload(
+                    await s.call_tool("search_store", {"query": "Alpha", "source": "libgen", "page": 3})
+                )
+            self.assertEqual(fake_adapter.last_page, 3)
+            self.assertTrue(s_rows[0]["in_library"])
+            self.assertEqual(s_rows[0]["book_id"], b_epub)
+            self.assertFalse(s_rows[1].get("in_library", False))
+
+            # bulk_books
+            b_res = _tool_payload(
+                await s.call_tool("bulk_books", {"book_ids": [b_other], "action": "tag_add", "tag": "sci-fi, fav"})
+            )
+            self.assertEqual(b_res, {"ok": True, "affected": 1})
+            b_col = _tool_payload(
+                await s.call_tool("bulk_books", {"book_ids": [b_other], "action": "collection_add", "collection_id": col_id})
+            )
+            self.assertEqual(b_col, {"ok": True, "affected": 1})
+            self.assertTrue((await s.call_tool("bulk_books", {"book_ids": [b_other], "action": "bogus"})).isError)
+
+            # create_annotation / update_annotation with tags, favorited, review_state
+            ann = _tool_payload(
+                await s.call_tool(
+                    "create_annotation",
+                    {"book_id": b_epub, "cfi": "epubcfi(/6/2!/4/1)", "text": "Quoted", "tags": "theme, quote"},
+                )
+            )
+            self.assertEqual(ann["tags"], "theme, quote")
+            upd = _tool_payload(
+                await s.call_tool(
+                    "update_annotation",
+                    {"annotation_id": ann["id"], "tags": "updated", "favorited": True, "review_state": "archived"},
+                )
+            )
+            self.assertEqual(upd["tags"], "updated")
+            self.assertEqual(upd["favorited"], 1)
+            self.assertEqual(upd["review_state"], "archived")
+
+            # update_vocab, export_vocab, review settings
+            saved = _tool_payload(await s.call_tool("save_vocab", {"word": "lacuna", "definition": "a gap"}))
+            vid = saved["item"]["id"]
+            uv = _tool_payload(
+                await s.call_tool("update_vocab", {"vocab_id": vid, "notes": "latin", "state": "learning"})
+            )
+            self.assertEqual(uv["notes"], "latin")
+            self.assertEqual(uv["state"], "learning")
+            exp_v = _tool_payload(await s.call_tool("export_vocab", {"format": "json"}))
+            self.assertEqual(exp_v["format"], "json")
+            self.assertEqual(exp_v["items"][0]["word"], "lacuna")
+
+            rs0 = _tool_payload(await s.call_tool("get_review_settings", {}))
+            self.assertIn("daily_highlights", rs0)
+            rs1 = _tool_payload(
+                await s.call_tool(
+                    "update_review_settings",
+                    {"daily_highlights": 8, "daily_vocab": 15, "include_external": False},
+                )
+            )
+            self.assertEqual(rs1["daily_highlights"], 8)
+            self.assertEqual(rs1["daily_vocab"], 15)
+            self.assertFalse(bool(rs1["include_external"]))
+
+            # Kobo config / token / archived tools
+            k0 = _tool_payload(await s.call_tool("get_kobo_config", {}))
+            self.assertFalse(k0["configured"])
+            ktok = _tool_payload(await s.call_tool("create_kobo_token", {"base_url": "https://books.example"}))
+            self.assertTrue(ktok["token"].startswith("kobo_"))
+            self.assertIn("https://books.example/kobo/", ktok["api_endpoint"])
+            kcfg = _tool_payload(
+                await s.call_tool(
+                    "update_kobo_config",
+                    {"shelf_type": "collection", "shelf_id": col_id, "kepub_enabled": False, "enabled": True},
+                )
+            )
+            self.assertEqual(kcfg["shelf_type"], "collection")
+            self.assertEqual(kcfg["shelf_id"], col_id)
+            self.assertFalse(kcfg["kepub_enabled"])
+            with db.conn() as con:
+                con.execute(
+                    "INSERT INTO kobo_synced_books(user_id, book_id, archived) VALUES(?,?,1)",
+                    (u_id, b_epub),
+                )
+            arch = _tool_payload(await s.call_tool("list_kobo_archived", {}))
+            self.assertEqual([a["book_id"] for a in arch], [b_epub])
+            rest = _tool_payload(await s.call_tool("restore_kobo_archived", {"book_id": b_epub}))
+            self.assertTrue(rest["ok"])
+            self.assertEqual(_tool_payload(await s.call_tool("list_kobo_archived", {})), [])
+            krev = _tool_payload(await s.call_tool("revoke_kobo_token", {}))
+            self.assertTrue(krev["ok"])
+            self.assertFalse(_tool_payload(await s.call_tool("get_kobo_config", {}))["configured"])
+
+        asyncio.run(run())
 
 
 class McpHttpSmokeTests(unittest.TestCase):
