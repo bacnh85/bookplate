@@ -161,6 +161,8 @@ CREATE TABLE IF NOT EXISTS annotations(
   review_interval_days REAL NOT NULL DEFAULT 1,
   next_review_at TEXT,
   last_reviewed_at TEXT,
+  client_id TEXT,
+  updated_at TEXT,
   created_at TEXT DEFAULT (datetime('now'))
 );
 CREATE TABLE IF NOT EXISTS vocab_items(
@@ -476,6 +478,7 @@ CREATE INDEX IF NOT EXISTS idx_annotations_user_book ON annotations(user_id, boo
 CREATE INDEX IF NOT EXISTS idx_annotations_book_user ON annotations(book_id, user_id);
 CREATE INDEX IF NOT EXISTS idx_annotations_user_review ON annotations(user_id, review_state, next_review_at);
 CREATE INDEX IF NOT EXISTS idx_annotations_user_dedup ON annotations(user_id, dedup_hash);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_annotations_user_client_id ON annotations(user_id, client_id) WHERE client_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_vocab_user_review ON vocab_items(user_id, state, next_review_at);
 CREATE INDEX IF NOT EXISTS idx_vocab_user_book ON vocab_items(user_id, book_id);
 CREATE INDEX IF NOT EXISTS idx_review_logs_user_ts ON review_logs(user_id, reviewed_at);
@@ -695,13 +698,15 @@ def init() -> None:
                   review_interval_days REAL NOT NULL DEFAULT 1,
                   next_review_at TEXT,
                   last_reviewed_at TEXT,
+                  client_id TEXT,
+                  updated_at TEXT,
                   created_at TEXT DEFAULT (datetime('now'))
                 )""")
                 all_anno_cols = (
                     "id", "user_id", "book_id", "cfi", "text", "note", "color", "kind", "shared",
                     "tags", "source_title", "source_authors", "source_kind", "source_location",
                     "dedup_hash", "favorited", "review_state", "review_count", "review_interval_days",
-                    "next_review_at", "last_reviewed_at", "created_at",
+                    "next_review_at", "last_reviewed_at", "client_id", "updated_at", "created_at",
                 )
                 copy_cols = [col for col in all_anno_cols if col in acols]
                 cols_sql = ", ".join(copy_cols)
@@ -721,6 +726,11 @@ def init() -> None:
                 if col_name not in acols:
                     c.execute(f"ALTER TABLE annotations ADD COLUMN {col_name} {col_def}")
                     rebuild_anno_fts = True
+        if acols:
+            for col_name, col_def in (("client_id", "TEXT"), ("updated_at", "TEXT")):
+                if col_name not in acols:
+                    c.execute(f"ALTER TABLE annotations ADD COLUMN {col_name} {col_def}")
+                    acols.add(col_name)
         ubm_cols = {r["name"] for r in c.execute("PRAGMA table_info(user_book_meta)")}
         if ubm_cols:
             if "started_at" not in ubm_cols:

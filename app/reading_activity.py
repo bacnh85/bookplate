@@ -462,12 +462,43 @@ def _utc_today() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
 
+MAX_SESSION_MINUTES = 1440.0
+
+
 def _parse_ts(ts: str | None) -> float:
-    """SQLite datetime('now') is UTC 'YYYY-MM-DD HH:MM:SS' -> epoch seconds."""
-    try:
-        return datetime.strptime(str(ts), "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc).timestamp()
-    except (TypeError, ValueError):
+    """Parse SQLite UTC ('YYYY-MM-DD HH:MM:SS') or ISO-8601 UTC timestamp -> epoch seconds."""
+    if not ts:
         return time.time()
+    s = str(ts).strip().replace(" ", "T")
+    if s.endswith(("Z", "z")):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+    except ValueError:
+        return time.time()
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
+
+
+def _parse_client_ts(raw: str | None) -> tuple[float, str] | None:
+    """Validate and parse an optional client_ts -> (epoch_sec, SQLite UTC string)."""
+    if raw is None:
+        return None
+    if not isinstance(raw, str) or not raw.strip() or len(raw) > 64:
+        raise errors.ValidationError("client_ts must be a valid timestamp (max 64 characters)")
+    s = raw.strip().replace(" ", "T")
+    if s.endswith(("Z", "z")):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+    except ValueError as exc:
+        raise errors.ValidationError("invalid client_ts") from exc
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    else:
+        dt = dt.astimezone(timezone.utc)
+    return dt.timestamp(), dt.strftime("%Y-%m-%d %H:%M:%S")
 
 
 def _merge_locator(existing_cfi: str | None, incoming_cfi: str | None, locator_mode: str) -> str:
@@ -563,6 +594,7 @@ def record_progress(
     locator_mode: str = "replace",
     status_hint: str | None = None,
     session_minutes: float | None = None,
+    client_ts: str | None = None,
     con: sqlite3.Connection | None = None,
 ) -> ProgressResult:
     """Record Reading Progress, optional Reading Session, and status transitions."""
@@ -572,6 +604,7 @@ def record_progress(
         raise errors.ValidationError(f"invalid locator_mode: {locator_mode!r}")
     if status_hint is not None and status_hint not in VALID_STATUS_HINTS:
         raise errors.ValidationError(f"invalid status_hint: {status_hint!r}")
+    sm: float | None = None
     if session_minutes is not None:
         if isinstance(session_minutes, bool):
             raise errors.ValidationError("invalid session_minutes")
@@ -579,8 +612,9 @@ def record_progress(
             sm = float(session_minutes)
         except (TypeError, ValueError, OverflowError) as exc:
             raise errors.ValidationError("invalid session_minutes") from exc
-        if not math.isfinite(sm) or sm < 0:
-            raise errors.ValidationError("session_minutes must be finite and non-negative")
+        if not math.isfinite(sm) or sm < 0 or sm > MAX_SESSION_MINUTES:
+            raise errors.ValidationError("session_minutes must be finite and between 0 and 1440")
+    parsed_ts = _parse_client_ts(client_ts)
     with _use_conn(con) as active_con:
         if not book_visible(active_con, user_id, book_id):
             raise BookNotVisibleError(f"book {book_id} not visible to user {user_id}")
@@ -592,23 +626,61 @@ def record_progress(
         existing_cfi = prev["cfi"] if prev else ""
         incoming_cfi = "" if cfi is None else cfi
         new_cfi = _merge_locator(existing_cfi, incoming_cfi, locator_mode)
-        active_con.execute(
-            """INSERT INTO reading_progress(user_id, book_id, cfi, pct, updated_at)
-               VALUES(?,?,?,?,datetime('now'))
-               ON CONFLICT(user_id, book_id)
-               DO UPDATE SET cfi=excluded.cfi, pct=excluded.pct,
-                             updated_at=datetime('now')""",
-            (user_id, book_id, new_cfi, clamped_pct),
+
+        is_stale = bool(
+            parsed_ts is not None
+            and prev is not None
+            and parsed_ts[0] < _parse_ts(prev["updated_at"])
         )
+
+        # Always preserve explicitly reported offline session minutes, even if
+        # progress position is older than server state or pct did not advance.
         session_logged = False
-        if prev is not None and clamped_pct > prev["pct"]:
-            mins = _resolve_session_minutes(prev["updated_at"], session_minutes)
+        if sm is not None and sm > 0:
+            active_con.execute(
+                """INSERT INTO reading_sessions(user_id, book_id, pct_from, pct_to, minutes)
+                   VALUES(?,?,?,?,?)""",
+                (user_id, book_id, prev["pct"] if prev else clamped_pct, clamped_pct, round(sm, 2)),
+            )
+            session_logged = True
+        elif not is_stale and prev is not None and clamped_pct > prev["pct"]:
+            mins = _resolve_session_minutes(prev["updated_at"], sm)
             active_con.execute(
                 """INSERT INTO reading_sessions(user_id, book_id, pct_from, pct_to, minutes)
                    VALUES(?,?,?,?,?)""",
                 (user_id, book_id, prev["pct"], clamped_pct, mins),
             )
             session_logged = True
+
+        if is_stale:
+            _, old = _read_meta_row(active_con, user_id, book_id)
+            return ProgressResult(
+                pct=prev["pct"],
+                cfi=prev["cfi"],
+                updated_at=prev["updated_at"],
+                session_logged=session_logged,
+                status=old["status"],
+                scrobble=None,
+            )
+
+        if parsed_ts is not None:
+            active_con.execute(
+                """INSERT INTO reading_progress(user_id, book_id, cfi, pct, updated_at)
+                   VALUES(?,?,?,?,?)
+                   ON CONFLICT(user_id, book_id)
+                   DO UPDATE SET cfi=excluded.cfi, pct=excluded.pct,
+                                 updated_at=excluded.updated_at""",
+                (user_id, book_id, new_cfi, clamped_pct, parsed_ts[1]),
+            )
+        else:
+            active_con.execute(
+                """INSERT INTO reading_progress(user_id, book_id, cfi, pct, updated_at)
+                   VALUES(?,?,?,?,datetime('now'))
+                   ON CONFLICT(user_id, book_id)
+                   DO UPDATE SET cfi=excluded.cfi, pct=excluded.pct,
+                                 updated_at=datetime('now')""",
+                (user_id, book_id, new_cfi, clamped_pct),
+            )
         _, old = _read_meta_row(active_con, user_id, book_id)
         cur_status = old["status"]
         cur_started = old["started_at"]

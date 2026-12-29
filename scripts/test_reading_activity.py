@@ -204,6 +204,60 @@ class ReadingActivityTests(unittest.TestCase):
             ).fetchone()["minutes"]
         self.assertEqual(mins_exp, 17.25)
 
+    def test_offline_client_ts_newest_wins_and_always_logs_session_minutes(self):
+        from app import errors
+        # First progress with explicit offline session_minutes still logs a session
+        r1 = ra.record_progress(
+            self.u1,
+            self.b1,
+            30,
+            cfi="epubcfi(/6/6)",
+            client_ts="2026-04-01T12:00:00.000Z",
+            session_minutes=14.5,
+        )
+        self.assertTrue(r1.session_logged)
+        self.assertEqual(r1.pct, 30)
+        self.assertEqual(r1.cfi, "epubcfi(/6/6)")
+
+        # Older client_ts does NOT overwrite newer position, yet DOES record offline session minutes
+        r_stale = ra.record_progress(
+            self.u1,
+            self.b1,
+            15,
+            cfi="epubcfi(/6/2)",
+            client_ts="2026-04-01T11:30:00.000Z",
+            session_minutes=8.0,
+        )
+        self.assertTrue(r_stale.session_logged)
+        self.assertEqual(r_stale.pct, 30)
+        self.assertEqual(r_stale.cfi, "epubcfi(/6/6)")
+
+        # Equal pct with explicit offline session_minutes still logs a session
+        r_same = ra.record_progress(
+            self.u1,
+            self.b1,
+            30,
+            cfi="epubcfi(/6/6)",
+            client_ts="2026-04-01T12:15:00.000Z",
+            session_minutes=6.25,
+        )
+        self.assertTrue(r_same.session_logged)
+        with db.conn() as con:
+            total = con.execute(
+                "SELECT ROUND(SUM(minutes), 2) m, COUNT(*) c FROM reading_sessions WHERE user_id=? AND book_id=?",
+                (self.u1, self.b1),
+            ).fetchone()
+        self.assertEqual(total["c"], 3)
+        self.assertAlmostEqual(total["m"], 28.75, places=2)
+
+        # Validation bounds enforced on client_ts and session_minutes
+        with self.assertRaises(errors.ValidationError):
+            ra.record_progress(self.u1, self.b1, 30, client_ts="not-a-timestamp")
+        with self.assertRaises(errors.ValidationError):
+            ra.record_progress(self.u1, self.b1, 30, client_ts="x" * 65)
+        with self.assertRaises(errors.ValidationError):
+            ra.record_progress(self.u1, self.b1, 30, session_minutes=1441)
+
     def test_record_progress_validates_numeric_inputs_and_none_pct(self):
         from app import errors
         for bad in (float("inf"), float("-inf"), float("nan"), True, False):

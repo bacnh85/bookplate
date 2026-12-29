@@ -556,6 +556,8 @@ def get_book(book_id: int, user=UserDep):
 class ProgressReq(BaseModel):
     cfi: str = Field(default="", max_length=512)  # real CFIs are <200 chars
     pct: int
+    session_minutes: float | None = Field(default=None, ge=0, le=1440)
+    client_ts: str | None = Field(default=None, max_length=64)
 
 
 @app.put("/api/books/{book_id}/progress")
@@ -573,6 +575,8 @@ def put_progress(
         req.pct,
         cfi=req.cfi,
         locator_mode="replace",
+        session_minutes=req.session_minutes,
+        client_ts=req.client_ts,
     )
     journal_router.schedule_scrobble(background_tasks, result.scrobble)
     return {"ok": True, "updated_at": result.updated_at}
@@ -591,6 +595,8 @@ class AnnotationReq(BaseModel):
     kind: str = Field(default="highlight", pattern="^(highlight|underline|bookmark)$")
     shared: bool = False
     tags: str = Field(default="", max_length=500)
+    client_id: str | None = Field(default=None, min_length=1, max_length=128)
+    client_ts: str | None = Field(default=None, max_length=64)
 
 
 class AnnotationPatch(BaseModel):
@@ -601,6 +607,7 @@ class AnnotationPatch(BaseModel):
     tags: str | None = Field(default=None, max_length=500)
     favorited: bool | None = None
     review_state: str | None = Field(default=None, pattern="^(active|archived)$")
+    client_ts: str | None = Field(default=None, max_length=64)
 
 
 @app.get("/api/books/{book_id}/annotations")
@@ -620,6 +627,8 @@ def create_annotation(book_id: int, req: AnnotationReq, user=UserDep):
         kind=req.kind,
         shared=req.shared,
         tags=req.tags,
+        client_id=req.client_id,
+        client_ts=req.client_ts,
     )
 
 
@@ -635,12 +644,13 @@ def update_annotation(aid: int, req: AnnotationPatch, user=UserDep):
         tags=req.tags,
         favorited=req.favorited,
         review_state=req.review_state,
+        client_ts=req.client_ts,
     )
 
 
 @app.delete("/api/annotations/{aid}")
-def delete_annotation(aid: int, user=UserDep):
-    return notebook.delete_annotation(user["id"], aid)
+def delete_annotation(aid: int, user=UserDep, client_ts: str | None = None):
+    return notebook.delete_annotation(user["id"], aid, client_ts=client_ts)
 
 
 def _raise404():
