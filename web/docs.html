@@ -54,6 +54,7 @@ curl -H "Authorization: Bearer bp_YOUR_TOKEN" \
       <tr><td><code>GET</code></td><td><code>/api/me</code></td><td>your profile (email, timezone, OIDC state, sender address), Kindle devices, and configured sources</td></tr>
       <tr><td><code>PUT</code></td><td><code>/api/me/email</code></td><td><code>{email}</code> — set, update, or clear your optional email address</td></tr>
       <tr><td><code>PUT</code></td><td><code>/api/me/timezone</code></td><td><code>{timezone}</code> — IANA timezone for streaks, daily/yearly goals, and stats</td></tr>
+      <tr><td><code>PUT</code></td><td><code>/api/me/broadcast-preferences</code></td><td>opt out of or re-enable Kindle broadcasts</td></tr>
       <tr><td><code>GET</code></td><td><code>/api/tokens</code></td><td>list your API tokens (no secrets)</td></tr>
       <tr><td><code>POST</code></td><td><code>/api/tokens</code></td><td><code>{label}</code> → <code>{token}</code> — shown once, store it now</td></tr>
       <tr><td><code>DELETE</code></td><td><code>/api/tokens/{id}</code></td><td>revoke a token</td></tr>
@@ -206,9 +207,11 @@ curl -H "Authorization: Bearer bp_YOUR_TOKEN" \
     <thead><tr><th>Method</th><th>Path</th><th>Purpose</th></tr></thead>
     <tbody>
       <tr><td><code>GET</code></td><td><code>/api/health</code></td><td>container healthcheck</td></tr>
-      <tr><td><code>GET</code></td><td><code>/api/admin/audit</code></td><td>append-only administrative and security Audit Log</td></tr>
+      <tr><td><code>GET</code></td><td><code>/api/admin/audit</code></td><td>append-only administrative and security Audit Log (supports search, action filter, pagination)</td></tr>
+      <tr><td><code>GET</code></td><td><code>/api/admin/diagnostics</code></td><td>disk breakdown, worker health, and version diagnostics</td></tr>
       <tr><td><code>GET</code></td><td><code>/api/admin/backup</code></td><td>download consistent SQLite snapshot (<code>VACUUM INTO</code> — DB only, excludes book files/covers)</td></tr>
-      <tr><td><code>POST</code></td><td><code>/api/admin/gc</code></td><td>scan or clean orphaned files in storage</td></tr>
+      <tr><td><code>POST</code></td><td><code>/api/admin/gc</code></td><td>scan or clean orphaned files in storage, <code>tmp/</code>, and aged <code>ingest/_failed/</code></td></tr>
+      <tr><td><code>GET</code> / <code>POST</code> / <code>DELETE</code></td><td><code>/api/admin/ingest/scan</code> · <code>/failed</code> · <code>/failed/{name}/retry</code> · <code>/failed/{name}</code></td><td>trigger Watch Folder scan, list/retry/delete quarantined <code>_failed/</code> files</td></tr>
       <tr><td><code>POST</code> / <code>DELETE</code></td><td><code>/api/admin/fonts</code> · <code>/{filename}</code></td><td>upload or delete custom reader fonts (<code>.woff2</code>/<code>.ttf</code>/<code>.otf</code>)</td></tr>
       <tr><td><code>GET</code> / <code>POST</code></td><td><code>/api/admin/users</code></td><td>list or create accounts (with email and Kindle device count)</td></tr>
       <tr><td><code>PUT</code></td><td><code>/api/admin/users/{uid}/email</code></td><td>set or clear a user's email address</td></tr>
@@ -216,7 +219,7 @@ curl -H "Authorization: Bearer bp_YOUR_TOKEN" \
       <tr><td><code>DELETE</code></td><td><code>/api/admin/users/{uid}/oidc</code></td><td>unlink a user's OIDC identity</td></tr>
       <tr><td><code>GET</code></td><td><code>/api/admin/books/{id}/broadcast/preview?target=</code></td><td>preview eligible recipients (<code>email</code>, <code>kindle</code>, or <code>both</code>) and skipped active users</td></tr>
       <tr><td><code>POST</code></td><td><code>/api/admin/books/{id}/broadcast</code></td><td><code>{target, subject?, message?}</code> — queue background email broadcast</td></tr>
-      <tr><td><code>GET</code></td><td><code>/api/admin/broadcasts</code> · <code>/{bid}</code></td><td>list recent email broadcasts and inspect per-recipient delivery results</td></tr>
+      <tr><td><code>GET</code> / <code>POST</code></td><td><code>/api/admin/broadcasts</code> · <code>/{bid}</code> · <code>/{bid}/retry</code></td><td>list recent email broadcasts, inspect per-recipient results, or retry failed recipients</td></tr>
       <tr><td><code>GET</code> / <code>PUT</code></td><td><code>/api/admin/settings</code></td><td>server settings (<code>{values: {key: value}}</code>); secrets are masked on read</td></tr>
       <tr><td><code>POST</code></td><td><code>/api/admin/oidc/test</code> · <code>/kindle/test</code> · <code>/ai/test</code> · <code>/hardcover/test</code></td><td>test OIDC discovery, SMTP delivery, AI endpoint, or server-wide Hardcover metadata key</td></tr>
       <tr><td><code>POST</code></td><td><code>/api/admin/sources/libgen/test</code></td><td>probe configured (or override <code>{mirrors}</code>) LibGen mirrors for health and latency</td></tr>

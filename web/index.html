@@ -419,7 +419,7 @@ addEventListener("load", () => setTimeout(() => {
 
         <div id="admin-view" hidden>
           <div class="admin-tabs" role="tablist">
-            <button class="btn-ghost admin-tab active" data-tab="devices" role="tab" aria-selected="true" type="button">Kindle devices</button>
+            <button class="btn-ghost admin-tab active" data-tab="devices" role="tab" aria-selected="true" type="button">Devices &amp; Sync</button>
             <button class="btn-ghost admin-tab" data-tab="account" role="tab" aria-selected="false" type="button">Account</button>
             <button class="btn-ghost admin-tab" data-tab="api" role="tab" aria-selected="false" type="button">API</button>
             <button class="btn-ghost admin-tab" data-tab="import" role="tab" aria-selected="false" type="button">Import &amp; Sync</button>
@@ -485,15 +485,21 @@ addEventListener("load", () => setTimeout(() => {
                 <button class="btn-ghost" id="koreader-clear-btn" type="button" hidden>Clear</button>
               </form>
             </div>
+            <div id="opds-sync-sec" class="kobo-card">
+              <h3>OPDS Catalog</h3>
+              <p class="result-sub">Browse and download your Shelf from OPDS reader apps (KyBook, MapleRead, Yomu, Thorium). Use your username (<code id="opds-username"></code>) with your password or a personal API Token from the <strong>API</strong> tab.</p>
+              <div class="result-sub">OPDS 1.2 (Atom): <code id="opds-v1-url">/opds</code> · OPDS 2.0 (JSON): <code id="opds-v2-url">/opds/v2</code></div>
+            </div>
           </section>
 
           <section id="admin-account" hidden>
-            <h3>Email address</h3>
-            <p class="result-sub">Optional. Administrators can email shared library books to this address; leave blank to opt out.</p>
+            <h3>Email &amp; broadcast preferences</h3>
+            <p class="result-sub">Optional. Administrators can broadcast shared library books to this address; leave blank to opt out of email broadcasts.</p>
             <form id="email-form" class="admin-row">
               <input type="email" id="account-email" placeholder="you@example.com (optional)" autocomplete="email">
               <button class="btn-primary" type="submit">Save email</button>
             </form>
+            <label class="check-row"><input type="checkbox" id="account-kindle-opt-out"> Opt out of admin Kindle broadcasts</label>
             <h3>Timezone</h3>
             <p class="result-sub">Used for reading streaks, daily/monthly/yearly stats, and Reading Goals.</p>
             <form id="timezone-form" class="admin-row">
@@ -502,12 +508,13 @@ addEventListener("load", () => setTimeout(() => {
               <button class="btn-ghost" id="account-tz-detect" type="button">Use browser</button>
               <button class="btn-primary" type="submit">Save timezone</button>
             </form>
-            <h3>Password</h3>
-            <p class="result-sub">Changing your password signs out all other sessions while keeping this browser active.</p>
+            <h3>Password &amp; sessions</h3>
+            <p class="result-sub">Changing your password signs out all other browser sessions while keeping this browser active. <strong>Sign out everywhere</strong> revokes all browser sessions (including this one); check the box below to also revoke API tokens and your Kobo sync URL.</p>
             <form id="password-form" class="admin-stack">
               <label id="pw-current-wrap">Current password <input type="password" id="pw-current" autocomplete="current-password"></label>
               <label>New password <input type="password" id="pw-new" minlength="6" autocomplete="new-password" required></label>
               <label>Confirm new password <input type="password" id="pw-confirm" minlength="6" autocomplete="new-password" required></label>
+              <label class="check-row"><input type="checkbox" id="logout-all-revoke-tokens"> Also revoke API tokens and Kobo sync token when signing out everywhere</label>
               <div class="admin-row">
                 <button class="btn-primary" type="submit">Update password</button>
                 <button class="btn-ghost" id="logout-all-btn" type="button">Sign out everywhere</button>
@@ -534,98 +541,125 @@ addEventListener("load", () => setTimeout(() => {
           </section>
 
           <section id="admin-settings" hidden>
+            <div class="admin-subtabs" role="tablist" aria-label="App settings sections">
+              <button class="chip active" type="button" data-ssec="sources" role="tab" aria-selected="true">Sources &amp; AI</button>
+              <button class="chip" type="button" data-ssec="email-auth" role="tab" aria-selected="false">Email &amp; Auth</button>
+              <button class="chip" type="button" data-ssec="watch" role="tab" aria-selected="false">Watch Folder</button>
+              <button class="chip" type="button" data-ssec="appearance" role="tab" aria-selected="false">Appearance</button>
+              <button class="chip" type="button" data-ssec="maintenance" role="tab" aria-selected="false">Maintenance</button>
+              <button class="chip" type="button" data-ssec="audit" role="tab" aria-selected="false">Audit Log</button>
+            </div>
             <form id="admin-settings-form">
-              <h3>Z-Library</h3>
-              <p class="result-sub">Accounts are managed under <button type="button" class="btn-ghost link admin-tab" data-tab="zlib">Z-Library</button> — the pool there rotates daily free quotas (10 books/day each). Legacy values below were migrated automatically.</p>
-              <h3>LibGen (Library Genesis)</h3>
-              <label class="check-row"><input type="checkbox" id="set-libgen-enabled"> enabled</label>
-              <input type="text" id="set-libgen-mirrors" placeholder="mirrors (comma-separated), e.g. https://libgen.li, https://libgen.vg">
-              <div class="secret-row">
-                <button type="button" class="btn-ghost" id="libgen-test-btn">Test mirrors</button>
-                <span class="result-sub" id="libgen-test-result"></span>
+              <div class="admin-settings-group" data-ssec-panel="sources">
+                <h3>Z-Library</h3>
+                <p class="result-sub">Accounts are managed under <button type="button" class="btn-ghost link admin-tab" data-tab="zlib">Z-Library</button> — the pool there rotates daily free quotas (10 books/day each). Legacy values below were migrated automatically.</p>
+                <h3>LibGen (Library Genesis)</h3>
+                <label class="check-row"><input type="checkbox" id="set-libgen-enabled"> enabled</label>
+                <input type="text" id="set-libgen-mirrors" placeholder="mirrors (comma-separated), e.g. https://libgen.li, https://libgen.vg">
+                <div class="secret-row">
+                  <button type="button" class="btn-ghost" id="libgen-test-btn">Test mirrors</button>
+                  <span class="result-sub" id="libgen-test-result"></span>
+                </div>
+                <p class="result-sub">No account or daily quota needed. Bookplate automatically fails over across configured mirrors.</p>
+                <h3>AI Assistant &amp; metadata</h3>
+                <label class="check-row"><input type="checkbox" id="set-ai-enabled"> enabled</label>
+                <div class="secret-row"><input type="password" id="set-ai-key" placeholder="API key" autocomplete="new-password">
+                  <button type="button" class="btn-ghost link" data-clear="ai.api_key">clear</button></div>
+                <input type="url" id="set-ai-base" placeholder="base URL (default https://api.z.ai/api/paas/v4)">
+                <input type="text" id="set-ai-model" placeholder="model (default glm-4.6)">
+                <div class="secret-row">
+                  <button type="button" class="btn-ghost" id="ai-test-btn">Test connection</button>
+                  <span class="result-sub" id="ai-test-result"></span>
+                </div>
+                <h3>Neural TTS (Read Aloud)</h3>
+                <label class="check-row"><input type="checkbox" id="set-tts-enabled"> enabled</label>
+                <div class="secret-row"><input type="password" id="set-tts-key" placeholder="API key (optional if AI key set)" autocomplete="new-password">
+                  <button type="button" class="btn-ghost link" data-clear="tts.api_key">clear</button></div>
+                <input type="url" id="set-tts-base" placeholder="base URL (default OpenAI / AI base URL)">
+                <input type="text" id="set-tts-model" placeholder="model (default tts-1)">
+                <input type="text" id="set-tts-voice" placeholder="default voice (default alloy)">
+                <h3>Hardcover — Metadata Enrichment (server-wide API key)</h3>
+                <p class="result-sub">Used by the server to search book metadata and covers for everyone. For personal reading sync, set your own token under <em>Settings → Import &amp; Sync</em>.</p>
+                <div class="secret-row"><input type="password" id="set-hardcover-key" placeholder="API key (Bearer token)" autocomplete="new-password">
+                  <button type="button" class="btn-ghost link" data-clear="hardcover.api_key">clear</button></div>
+                <div class="secret-row">
+                  <button type="button" class="btn-ghost" id="hardcover-admin-test-btn">Test connection</button>
+                  <span class="result-sub" id="hardcover-admin-test-result"></span>
+                </div>
               </div>
-              <p class="result-sub">No account or daily quota needed. Bookplate automatically fails over across configured mirrors.</p>
-              <h3>AI Assistant &amp; metadata</h3>
-              <label class="check-row"><input type="checkbox" id="set-ai-enabled"> enabled</label>
-              <div class="secret-row"><input type="password" id="set-ai-key" placeholder="API key" autocomplete="new-password">
-                <button type="button" class="btn-ghost link" data-clear="ai.api_key">clear</button></div>
-              <input type="url" id="set-ai-base" placeholder="base URL (default https://api.z.ai/api/paas/v4)">
-              <input type="text" id="set-ai-model" placeholder="model (default glm-4.6)">
-              <div class="secret-row">
-                <button type="button" class="btn-ghost" id="ai-test-btn">Test connection</button>
-                <span class="result-sub" id="ai-test-result"></span>
+              <div class="admin-settings-group" data-ssec-panel="email-auth" hidden>
+                <h3>Email &amp; Send to Kindle — SMTP gateway (server-wide)</h3>
+                <input type="email" id="set-kindle-from" placeholder="sender email — users add this to their Amazon approved-sender list">
+                <input type="text" id="set-kindle-host" placeholder="SMTP host, e.g. smtp.gmail.com">
+                <div class="secret-row"><input type="text" id="set-kindle-port" placeholder="SMTP port (default 587)">
+                  <select id="set-kindle-security">
+                    <option value="starttls">STARTTLS</option>
+                    <option value="ssl">SSL/TLS</option>
+                    <option value="none">no encryption</option>
+                  </select></div>
+                <input type="text" id="set-kindle-user" placeholder="SMTP username (optional)">
+                <div class="secret-row"><input type="password" id="set-kindle-password" placeholder="SMTP password" autocomplete="new-password">
+                  <button type="button" class="btn-ghost link" data-clear="kindle.smtp_password">clear</button></div>
+                <div class="secret-row">
+                  <input type="email" id="smtp-test-to" placeholder="recipient email for SMTP test">
+                  <button type="button" class="btn-ghost" id="smtp-test-btn">Send test email</button>
+                  <span class="result-sub" id="smtp-test-result"></span>
+                </div>
+                <p class="result-sub">Kindle accepts EPUB, PDF, and FB2. Each user manages their own device addresses under Settings → Devices &amp; Sync.</p>
+                <h3>Registration</h3>
+                <select id="set-registration">
+                  <option value="approval">new accounts need admin approval</option>
+                  <option value="closed">registration closed</option>
+                </select>
+                <h3>Single Sign-On (OIDC / Pocket ID)</h3>
+                <label class="check-row"><input type="checkbox" id="set-oidc-enabled"> enabled</label>
+                <input type="text" id="set-oidc-name" placeholder="button display name (default Pocket ID)">
+                <input type="url" id="set-oidc-issuer" placeholder="issuer URL, e.g. https://id.example.com">
+                <input type="text" id="set-oidc-client-id" placeholder="client ID">
+                <div class="secret-row"><input type="password" id="set-oidc-client-secret" placeholder="client secret (optional for public PKCE clients)" autocomplete="new-password">
+                  <button type="button" class="btn-ghost link" data-clear="oidc.client_secret">clear</button></div>
+                <input type="url" id="set-oidc-public-url" placeholder="Bookplate public URL (optional, e.g. https://books.example.com)">
+                <div id="oidc-callback-row"><input type="text" id="oidc-callback-url" readonly aria-label="OIDC callback URL">
+                  <button type="button" class="btn-ghost" id="oidc-copy-cb">Copy callback</button></div>
+                <input type="text" id="set-oidc-scopes" placeholder="scopes (default: openid profile email groups)">
+                <select id="set-oidc-provision">
+                  <option value="auto">provision: auto-create active users</option>
+                  <option value="approval">provision: new SSO users need admin approval</option>
+                  <option value="existing_only">provision: existing linked accounts only</option>
+                </select>
+                <select id="set-oidc-autolink">
+                  <option value="off">auto-link: off (link manually in Settings)</option>
+                  <option value="email">auto-link: match verified email to account email or username</option>
+                  <option value="username">auto-link: match preferred_username to username</option>
+                </select>
+                <input type="text" id="set-oidc-allowed-group" placeholder="allowed group(s), comma-separated (optional)">
+                <input type="text" id="set-oidc-admin-group" placeholder="admin group name (optional)">
+                <label class="check-row"><input type="checkbox" id="set-oidc-disable-local"> disable local password login</label>
+                <div class="secret-row">
+                  <button type="button" class="btn-ghost" id="oidc-test-btn">Test connection</button>
+                  <span class="result-sub" id="oidc-test-result"></span>
+                </div>
+                <p class="result-sub">To use SSO with an existing local account (such as <code>admin</code>), link it under <em>Settings → Single Sign-On</em> before signing in via SSO.</p>
               </div>
-              <h3>Neural TTS (Read Aloud)</h3>
-              <label class="check-row"><input type="checkbox" id="set-tts-enabled"> enabled</label>
-              <div class="secret-row"><input type="password" id="set-tts-key" placeholder="API key (optional if AI key set)" autocomplete="new-password">
-                <button type="button" class="btn-ghost link" data-clear="tts.api_key">clear</button></div>
-              <input type="url" id="set-tts-base" placeholder="base URL (default OpenAI / AI base URL)">
-              <input type="text" id="set-tts-model" placeholder="model (default tts-1)">
-              <input type="text" id="set-tts-voice" placeholder="default voice (default alloy)">
-              <h3>Hardcover — Metadata Enrichment (server-wide API key)</h3>
-              <p class="result-sub">Used by the server to search book metadata and covers for everyone. For personal reading sync, set your own token under <em>Settings → Import &amp; Sync</em>.</p>
-              <div class="secret-row"><input type="password" id="set-hardcover-key" placeholder="API key (Bearer token)" autocomplete="new-password">
-                <button type="button" class="btn-ghost link" data-clear="hardcover.api_key">clear</button></div>
-              <div class="secret-row">
-                <button type="button" class="btn-ghost" id="hardcover-admin-test-btn">Test connection</button>
-                <span class="result-sub" id="hardcover-admin-test-result"></span>
+              <div class="admin-settings-group" data-ssec-panel="watch" hidden>
+                <h3>Watch Folder</h3>
+                <p class="result-sub">Automatically scan <code>data/ingest/</code> (including subdirectories) for new book files and import them onto a designated Shelf.</p>
+                <label class="check-row"><input type="checkbox" id="set-ingest-enabled"> watch data/ingest folder for automatic imports</label>
+                <label>Target Shelf user
+                  <select id="set-ingest-user">
+                    <option value="">Auto (first active admin)</option>
+                  </select>
+                </label>
+                <div class="au-actions">
+                  <button type="button" class="btn-ghost" id="ingest-scan-btn">Scan now</button>
+                  <span class="result-sub" id="ingest-scan-result" aria-live="polite"></span>
+                </div>
+                <h4>Quarantined files (<code>_failed/</code>)</h4>
+                <div id="ingest-failed-list" class="admin-table"></div>
               </div>
-              <h3>Email &amp; Send to Kindle — SMTP gateway (server-wide)</h3>
-              <input type="email" id="set-kindle-from" placeholder="sender email — users add this to their Amazon approved-sender list">
-              <input type="text" id="set-kindle-host" placeholder="SMTP host, e.g. smtp.gmail.com">
-              <div class="secret-row"><input type="text" id="set-kindle-port" placeholder="SMTP port (default 587)">
-                <select id="set-kindle-security">
-                  <option value="starttls">STARTTLS</option>
-                  <option value="ssl">SSL/TLS</option>
-                  <option value="none">no encryption</option>
-                </select></div>
-              <input type="text" id="set-kindle-user" placeholder="SMTP username (optional)">
-              <div class="secret-row"><input type="password" id="set-kindle-password" placeholder="SMTP password" autocomplete="new-password">
-                <button type="button" class="btn-ghost link" data-clear="kindle.smtp_password">clear</button></div>
-              <div class="secret-row">
-                <input type="email" id="smtp-test-to" placeholder="recipient email for SMTP test">
-                <button type="button" class="btn-ghost" id="smtp-test-btn">Send test email</button>
-                <span class="result-sub" id="smtp-test-result"></span>
-              </div>
-              <p class="result-sub">Kindle accepts EPUB, PDF, and FB2. Each user manages their own device addresses under Settings → Kindle devices.</p>
-              <h3>Registration</h3>
-              <select id="set-registration">
-                <option value="approval">new accounts need admin approval</option>
-                <option value="closed">registration closed</option>
-              </select>
-              <h3>Single Sign-On (OIDC / Pocket ID)</h3>
-              <label class="check-row"><input type="checkbox" id="set-oidc-enabled"> enabled</label>
-              <input type="text" id="set-oidc-name" placeholder="button display name (default Pocket ID)">
-              <input type="url" id="set-oidc-issuer" placeholder="issuer URL, e.g. https://id.example.com">
-              <input type="text" id="set-oidc-client-id" placeholder="client ID">
-              <div class="secret-row"><input type="password" id="set-oidc-client-secret" placeholder="client secret (optional for public PKCE clients)" autocomplete="new-password">
-                <button type="button" class="btn-ghost link" data-clear="oidc.client_secret">clear</button></div>
-              <input type="url" id="set-oidc-public-url" placeholder="Bookplate public URL (optional, e.g. https://books.example.com)">
-              <div id="oidc-callback-row"><input type="text" id="oidc-callback-url" readonly aria-label="OIDC callback URL">
-                <button type="button" class="btn-ghost" id="oidc-copy-cb">Copy callback</button></div>
-              <input type="text" id="set-oidc-scopes" placeholder="scopes (default: openid profile email groups)">
-              <select id="set-oidc-provision">
-                <option value="auto">provision: auto-create active users</option>
-                <option value="approval">provision: new SSO users need admin approval</option>
-                <option value="existing_only">provision: existing linked accounts only</option>
-              </select>
-              <select id="set-oidc-autolink">
-                <option value="off">auto-link: off (link manually in Settings)</option>
-                <option value="email">auto-link: match verified email to username</option>
-                <option value="username">auto-link: match preferred_username to username</option>
-              </select>
-              <input type="text" id="set-oidc-allowed-group" placeholder="allowed group(s), comma-separated (optional)">
-              <input type="text" id="set-oidc-admin-group" placeholder="admin group name (optional)">
-              <label class="check-row"><input type="checkbox" id="set-oidc-disable-local"> disable local password login</label>
-              <label class="check-row"><input type="checkbox" id="set-ingest-enabled"> watch data/ingest folder for automatic imports</label>
-              <div class="secret-row">
-                <button type="button" class="btn-ghost" id="oidc-test-btn">Test connection</button>
-                <span class="result-sub" id="oidc-test-result"></span>
-              </div>
-              <p class="result-sub">To use SSO with an existing local account (such as <code>admin</code>), link it under <em>Settings → Single Sign-On</em> before signing in via SSO.</p>
               <button class="btn-primary" id="settings-save" type="submit">Save settings</button>
             </form>
-            <div class="admin-fonts">
+            <div class="admin-fonts admin-settings-group" data-ssec-panel="appearance" hidden>
               <h3>Custom Reader Fonts</h3>
               <p class="result-sub">Upload <code>.woff2</code>, <code>.ttf</code>, or <code>.otf</code> fonts (max 5 MB) for the reader Font menu.</p>
               <div class="au-actions">
@@ -635,19 +669,44 @@ addEventListener("load", () => setTimeout(() => {
               <div class="result-sub" id="admin-font-status" aria-live="polite"></div>
               <div id="admin-fonts-list" class="admin-table"></div>
             </div>
-            <div class="admin-maintenance">
-              <h3>Maintenance &amp; Audit</h3>
-              <p class="result-sub">Download a consistent SQLite snapshot (<code>VACUUM INTO</code>), scan or clean orphaned files, and inspect recent administrative actions.</p>
+            <div class="admin-maintenance admin-settings-group" data-ssec-panel="maintenance" hidden>
+              <h3>System Diagnostics</h3>
               <div class="au-actions">
-                <a class="btn-ghost" id="admin-backup-btn" href="/api/admin/backup" download>Download DB backup</a>
+                <button type="button" class="btn-ghost" id="admin-diag-refresh">Refresh diagnostics</button>
+                <span class="result-sub" id="admin-diag-summary" aria-live="polite"></span>
+              </div>
+              <div id="admin-diagnostics" class="diag-grid"></div>
+              <h3>Database Backup</h3>
+              <p class="result-sub"><strong>DB-only backup:</strong> Downloads a consistent SQLite snapshot (<code>VACUUM INTO</code>) containing accounts, metadata, notes, and settings. <strong>Excludes book files and covers</strong> — back up <code>data/books/</code> and <code>data/covers/</code> separately.</p>
+              <div class="au-actions">
+                <a class="btn-ghost" id="admin-backup-btn" href="/api/admin/backup" download>Download DB-only backup</a>
+              </div>
+              <h3>Orphan &amp; Temp File Cleanup</h3>
+              <p class="result-sub">Scans <code>books/</code>, <code>covers/</code>, <code>linearized/</code>, <code>tmp/</code>, and aged <code>ingest/_failed/</code> files.</p>
+              <div class="au-actions">
                 <button class="btn-ghost" id="admin-gc-scan" type="button">Scan orphans</button>
                 <button class="btn-danger" id="admin-gc-run" type="button">Clean orphans</button>
               </div>
               <div class="result-sub" id="admin-gc-result" aria-live="polite"></div>
-              <h4>Recent audit log</h4>
-              <div id="admin-audit-list" class="admin-table"></div>
-              <h4>Recent email broadcasts</h4>
+              <ul id="admin-gc-files" class="gc-files-list" hidden></ul>
+              <h4>Recent broadcasts</h4>
               <div id="admin-broadcast-list" class="admin-table"></div>
+            </div>
+            <div class="admin-settings-group" data-ssec-panel="audit" hidden>
+              <h3>Audit Log</h3>
+              <div class="admin-row">
+                <input type="search" id="audit-search" placeholder="Search actor, action, target, or detail…">
+                <select id="audit-action-filter" aria-label="Filter audit action">
+                  <option value="">All actions</option>
+                </select>
+                <button type="button" class="btn-ghost" id="audit-apply-btn">Filter</button>
+              </div>
+              <div class="admin-pager">
+                <button class="btn-ghost" id="audit-prev" type="button">←</button>
+                <span id="audit-page" class="result-sub"></span>
+                <button class="btn-ghost" id="audit-next" type="button">→</button>
+              </div>
+              <div id="admin-audit-list" class="admin-table"></div>
             </div>
           </section>
 
@@ -699,6 +758,12 @@ addEventListener("load", () => setTimeout(() => {
               Full guides: <strong>Documentation</strong> in the sidebar (REST API, MCP, OPDS).</p>
             <form id="token-form" class="admin-row">
               <input type="text" id="token-label" placeholder="label, e.g. Claude">
+              <select id="token-expires-days" aria-label="Token expiration">
+                <option value="">Never expires</option>
+                <option value="30">Expires in 30 days</option>
+                <option value="90">Expires in 90 days</option>
+                <option value="365">Expires in 1 year</option>
+              </select>
               <button class="btn-primary" type="submit">Create token</button>
             </form>
             <div id="token-shown" class="result-sub token-shown" hidden></div>
@@ -941,7 +1006,7 @@ addEventListener("load", () => setTimeout(() => {
         <button class="btn-primary" id="sd-read" type="button">Read</button>
         <button class="btn-ghost" id="sd-export-obsidian" type="button">Export Obsidian notes</button>
         <label class="btn-ghost sd-upload-label" id="sd-replace-wrap" hidden>Replace file<input type="file" id="sd-replace-file" class="visually-hidden" accept=".pdf,.epub,.mobi,.azw,.azw3,.prc,.fb2,.cbz"></label>
-        <button class="btn-ghost" id="sd-broadcast" type="button" hidden>Email to all…</button>
+        <button class="btn-ghost" id="sd-broadcast" type="button" hidden>Broadcast…</button>
         <select id="sd-status" aria-label="Reading status">
           <option value="">No status</option>
           <option value="want">Want to read</option>
@@ -1129,16 +1194,25 @@ addEventListener("load", () => setTimeout(() => {
 
 <dialog id="broadcast-dialog">
   <button class="btn-ghost detail-close" id="bc-close" type="button" aria-label="Close">✕</button>
-  <h2>Email book to all users</h2>
+  <h2>Broadcast book</h2>
   <p class="result-sub" id="bc-book-info"></p>
   <form id="bc-form" class="admin-stack">
-    <label>Recipients
+    <label>Delivery channel
       <select id="bc-target">
         <option value="email">Registered user emails</option>
         <option value="kindle">Kindle devices (@kindle.com)</option>
         <option value="both">Both (user emails + Kindle devices)</option>
       </select>
     </label>
+    <label>Audience
+      <select id="bc-scope">
+        <option value="all">All active users</option>
+        <option value="selected">Selected users only</option>
+      </select>
+    </label>
+    <div id="bc-users-wrap" class="bc-users-list" hidden>
+      <div id="bc-users-list"></div>
+    </div>
     <p class="result-sub" id="bc-notice" hidden></p>
     <p class="result-sub" id="bc-preview-summary"></p>
     <details id="bc-preview-details" hidden>
@@ -1150,12 +1224,15 @@ addEventListener("load", () => setTimeout(() => {
     <div class="error-line" id="bc-error" role="alert"></div>
     <div class="au-actions" style="justify-content:flex-end">
       <button class="btn-ghost" type="button" data-close-dialog="cancel">Cancel</button>
-      <button class="btn-primary" id="bc-send" type="submit">Send to all</button>
+      <button class="btn-primary" id="bc-send" type="submit">Send broadcast</button>
     </div>
   </form>
   <div id="bc-progress" hidden>
     <p class="result-sub" id="bc-status-line"></p>
     <div class="goal-track bc-track"><div class="goal-fill" id="bc-bar-fill" style="width:0%"></div></div>
+    <div class="au-actions" style="margin:8px 0">
+      <button class="btn-primary" id="bc-retry-btn" type="button" hidden>Retry failed</button>
+    </div>
     <div id="bc-results" class="admin-table"></div>
   </div>
 </dialog>

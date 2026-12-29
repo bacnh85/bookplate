@@ -439,5 +439,130 @@ class BasicAuthTests(unittest.TestCase):
         self.assertIsNone(auth._user_from_basic(self._basic_request("q@x", "wrong")))
 
 
+class WatchFolderOpsAndDiagnosticsTests(unittest.TestCase):
+    def setUp(self):
+        uid = mk_user("opsadmin", role="admin")
+        self.admin = admin_row(uid)
+
+    def tearDown(self):
+        import shutil
+        for sub in ("ingest", "tmp"):
+            shutil.rmtree(db.DATA_DIR / sub, ignore_errors=True)
+        with db.conn() as con:
+            con.execute("DELETE FROM audit_log")
+            con.execute("DELETE FROM books")
+            con.execute("DELETE FROM user_books")
+            con.execute("DELETE FROM users WHERE username='opsadmin'")
+
+    def test_ingest_recursive_scan_failed_error_persistence_retry_and_delete(self):
+        import asyncio
+        import io
+        from pypdf import PdfWriter
+        from app import ingest_watch
+        from app.routers import ops as ops_router
+
+        watch_dir = ingest_watch.ingest_dir_path()
+        sub = watch_dir / "nested" / "scifi"
+        sub.mkdir(parents=True, exist_ok=True)
+        w = PdfWriter()
+        w.add_blank_page(width=200, height=200)
+        w.add_metadata({"/Title": "Nested Import"})
+        buf = io.BytesIO()
+        w.write(buf)
+        (sub / "nested.pdf").write_bytes(buf.getvalue())
+        (sub / "broken.pdf").write_bytes(b"NOT A PDF")
+        (watch_dir / "bad.exe").write_bytes(b"MZ")
+
+        counts = asyncio.run(ingest_watch.scan_ingest_once(watch_dir, self.admin["id"], min_age_sec=0))
+        self.assertEqual(counts["imported"], 1)
+        self.assertEqual(counts["failed"], 2)
+
+        failed = ops_router.list_ingest_failed(admin=self.admin)
+        names = {f["name"] for f in failed}
+        self.assertIn("broken.pdf", names)
+        self.assertIn("bad.exe", names)
+        broken_entry = next(f for f in failed if f["name"] == "broken.pdf")
+        self.assertTrue(bool(broken_entry["error"]))
+        self.assertEqual(broken_entry["rel_path"], "nested/scifi/broken.pdf")
+
+        # Traversal rejected
+        from app import errors
+        with self.assertRaises(errors.ValidationError):
+            ops_router.retry_ingest_failed("..%2Fsecret", admin=self.admin)
+
+        # Retry moves back to ingest root and clears sidecar
+        res_retry = ops_router.retry_ingest_failed("broken.pdf", admin=self.admin)
+        self.assertTrue(res_retry["ok"])
+        self.assertTrue((watch_dir / "broken.pdf").exists())
+        self.assertFalse((watch_dir / "_failed" / "broken.pdf.err.json").exists())
+
+        # Delete removes quarantined file + sidecar
+        res_del = ops_router.delete_ingest_failed("bad.exe", admin=self.admin)
+        self.assertTrue(res_del["ok"])
+        self.assertFalse((watch_dir / "_failed" / "bad.exe").exists())
+
+        # Scan now endpoint runs immediately (min_age_sec=0)
+        res_scan = asyncio.run(ops_router.trigger_ingest_scan(admin=self.admin))
+        self.assertEqual(res_scan["failed"], 1)
+
+    def test_diagnostics_extended_gc_and_audit_filter_pagination(self):
+        from app import ingest_watch, services
+        from app.routers import ops as ops_router
+
+        tmp_file = db.DATA_DIR / "tmp" / "stale.tmp"
+        tmp_file.parent.mkdir(parents=True, exist_ok=True)
+        tmp_file.write_bytes(b"temp-bytes")
+        failed_dir = ingest_watch.ingest_dir_path() / "_failed"
+        failed_dir.mkdir(parents=True, exist_ok=True)
+        failed_file = failed_dir / "old_fail.pdf"
+        failed_file.write_bytes(b"bad-bytes")
+        sidecar = failed_dir / "old_fail.pdf.err.json"
+        sidecar.write_text('{"error":"bad"}', encoding="utf-8")
+        old_ts = 1_600_000_000
+        for p in (tmp_file, failed_file, sidecar):
+            os.utime(p, (old_ts, old_ts))
+
+        diag = ops_router.system_diagnostics(admin=self.admin)
+        self.assertIn("disk", diag)
+        for key in ("books", "covers", "linearized", "db", "tmp", "ingest", "ingest_failed"):
+            self.assertIn(key, diag["disk"])
+        self.assertGreaterEqual(diag["disk"]["tmp"]["bytes"], 10)
+        self.assertGreaterEqual(diag["disk"]["ingest_failed"]["bytes"], 9)
+        self.assertIn("workers", diag)
+        self.assertIn("version", diag)
+
+        # Extended GC dry_run reports tmp/ and _failed/ files with breakdown
+        gc_dry = ops_router.garbage_collect_files(dry_run=True, admin=self.admin)
+        self.assertIn("breakdown", gc_dry)
+        self.assertGreaterEqual(gc_dry["breakdown"]["tmp"], 1)
+        self.assertGreaterEqual(gc_dry["breakdown"]["failed"], 1)
+        self.assertTrue(any("tmp/stale.tmp" in f for f in gc_dry["files"]))
+        self.assertTrue(any("_failed/old_fail.pdf" in f for f in gc_dry["files"]))
+        self.assertTrue(tmp_file.exists())
+
+        gc_run = ops_router.garbage_collect_files(dry_run=False, admin=self.admin)
+        self.assertFalse(tmp_file.exists())
+        self.assertFalse(failed_file.exists())
+        self.assertFalse(sidecar.exists())
+        self.assertGreaterEqual(gc_run["orphan_count"], 2)
+
+        # Audit log search, action filter, pagination, and include_meta=1
+        services.log_audit(self.admin, "admin.alpha", "target:one", "needle-xyz")
+        services.log_audit(self.admin, "admin.beta", "target:two", "other-1")
+        services.log_audit(self.admin, "admin.beta", "target:three", "other-2")
+
+        # Default response stays a list for backwards compatibility
+        resp_q = ops_router.list_audit_log(q="needle-xyz", admin=self.admin)
+        self.assertIsInstance(resp_q, list)
+        self.assertEqual(len(resp_q), 1)
+        self.assertEqual(resp_q[0]["action"], "admin.alpha")
+
+        meta = ops_router.list_audit_log(action="admin.beta", limit=1, offset=0, include_meta=True, admin=self.admin)
+        self.assertEqual(meta["total"], 2)
+        self.assertEqual(len(meta["items"]), 1)
+        self.assertIn("admin.alpha", meta["actions"])
+        self.assertIn("admin.beta", meta["actions"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -5,6 +5,7 @@ import ipaddress
 import os
 import secrets
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 import jwt
@@ -144,32 +145,80 @@ def make_api_token() -> tuple[str, str]:
     return raw, hashlib.sha256(raw.encode()).hexdigest()
 
 
+def token_prefix(raw_token: str) -> str:
+    """Short non-secret display prefix for identifying a stored API token."""
+    return (raw_token or "")[:10]
+
+
+def revoke_user_tokens(user_id: int, *, con=None) -> int:
+    """Delete all API tokens belonging to `user_id` and return count removed."""
+    if con is None:
+        with conn() as c:
+            return c.execute("DELETE FROM api_tokens WHERE user_id=?", (user_id,)).rowcount
+    return con.execute("DELETE FROM api_tokens WHERE user_id=?", (user_id,)).rowcount
+
+
+def _parse_utc_ts(raw: str | None) -> datetime | None:
+    if not raw:
+        return None
+    txt = str(raw).strip()
+    if not txt:
+        return None
+    if txt.endswith("Z"):
+        txt = txt[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(txt)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
 def resolve_api_token(
     raw_token: str,
     *,
     active_only: bool = True,
     user_id: int | None = None,
     con=None,
+    touch: bool = True,
 ):
     """Resolve a raw `bp_` API token to its owning user row (or None)."""
     if not raw_token or not raw_token.startswith("bp_"):
         return None
     h = hashlib.sha256(raw_token.encode()).hexdigest()
-    sql = "SELECT u.* FROM api_tokens t JOIN users u ON u.id=t.user_id WHERE t.token_hash=?"
+    sql = "SELECT id, user_id, expires_at, last_used_at FROM api_tokens WHERE token_hash=?"
     params: list = [h]
     if user_id is not None:
-        sql += " AND t.user_id=?"
+        sql += " AND user_id=?"
         params.append(user_id)
+
+    def _lookup(c):
+        tok = c.execute(sql, params).fetchone()
+        if not tok:
+            return None
+        exp = _parse_utc_ts(tok["expires_at"])
+        if exp is not None and exp <= datetime.now(timezone.utc):
+            return None
+        row = c.execute("SELECT * FROM users WHERE id=?", (tok["user_id"],)).fetchone()
+        if not row:
+            return None
+        if active_only and row["status"] != "active":
+            return None
+        if touch:
+            now_dt = datetime.now(timezone.utc)
+            last_used = _parse_utc_ts(tok["last_used_at"])
+            if last_used is None or (now_dt - last_used).total_seconds() >= 60:
+                c.execute(
+                    "UPDATE api_tokens SET last_used_at=? WHERE id=?",
+                    (now_dt.strftime("%Y-%m-%d %H:%M:%S"), tok["id"]),
+                )
+        return row
+
     if con is None:
         with conn() as c:
-            row = c.execute(sql, params).fetchone()
-    else:
-        row = con.execute(sql, params).fetchone()
-    if not row:
-        return None
-    if active_only and row["status"] != "active":
-        return None
-    return row
+            return _lookup(c)
+    return _lookup(con)
 
 
 def _reject_inactive(row) -> None:

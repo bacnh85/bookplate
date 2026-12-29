@@ -10,7 +10,7 @@ import tempfile
 import time
 import unicodedata
 from contextlib import asynccontextmanager, suppress
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Annotated
 from urllib.parse import quote, urlencode, urlparse
@@ -34,7 +34,9 @@ from .auth import (
     make_api_token,
     make_token,
     record_attempt,
+    revoke_user_tokens,
     session_user,
+    token_prefix,
     verify_password,
 )
 from .kindle import KindleError, normalize_email, smtp_ready, send as kindle_send
@@ -105,7 +107,7 @@ async def lifespan(_app: FastAPI):
             await w
 
 
-app = FastAPI(title="Ebook Manager", lifespan=lifespan)
+app = FastAPI(title="Bookplate", lifespan=lifespan)
 
 _DOMAIN_ERROR_STATUS = (
     (errors.NotFoundError, 404),
@@ -307,10 +309,33 @@ def auth_logout(response: Response, request: Request = None):
     return {"ok": True}
 
 
+class LogoutAllReq(BaseModel):
+    revoke_tokens: bool = False
+
+
 @app.post("/api/auth/logout-all")
-def auth_logout_all(response: Response, user=UserDep, request: Request = None):
+def auth_logout_all(
+    response: Response,
+    req: LogoutAllReq | None = None,
+    user=UserDep,
+    request: Request = None,
+):
+    revoke_tokens = bool(req and req.revoke_tokens)
+    revoked_api = 0
+    revoked_kobo = 0
     with db.conn() as con:
         con.execute("UPDATE users SET token_version=token_version+1 WHERE id=?", (user["id"],))
+        if revoke_tokens:
+            revoked_api = revoke_user_tokens(user["id"], con=con)
+            revoked_kobo = con.execute(
+                "DELETE FROM kobo_tokens WHERE user_id=?", (user["id"],)
+            ).rowcount
+    services.log_audit(
+        user,
+        "user.logout_all",
+        f"user:{user['id']}",
+        f"revoke_tokens={int(revoke_tokens)} api={revoked_api} kobo={revoked_kobo}",
+    )
     response.delete_cookie(
         "session",
         path="/",
@@ -318,7 +343,11 @@ def auth_logout_all(response: Response, user=UserDep, request: Request = None):
         httponly=True,
         secure=oidc.is_https(request) if request else False,
     )
-    return {"ok": True}
+    return {
+        "ok": True,
+        "revoked_api_count": revoked_api,
+        "revoked_kobo_count": revoked_kobo,
+    }
 
 
 class ChangePasswordReq(BaseModel):
@@ -411,7 +440,9 @@ def oidc_unlink_self(user=UserDep):
     if not has_password(user):
         raise HTTPException(409, "set a local password before unlinking SSO")
     with db.conn() as con:
-        con.execute("DELETE FROM oidc_identities WHERE user_id=?", (user["id"],))
+        cur = con.execute("DELETE FROM oidc_identities WHERE user_id=?", (user["id"],))
+    if cur.rowcount:
+        services.log_audit(user, "user.oidc.unlink", f"user:{user['id']}")
     return {"ok": True}
 
 
@@ -456,6 +487,7 @@ async def oidc_callback(
         return _oidc_redirect(params, request)
 
     if mode == "link":
+        services.log_audit(user, "user.oidc.link", f"user:{user['id']}", doc["issuer"])
         return _oidc_redirect({"sso": "linked"}, request)
 
     token = make_token(user["id"])
@@ -474,6 +506,7 @@ def me(user=UserDep):
     return {"id": user["id"], "username": user["username"],
             "email": user["email"] if "email" in user.keys() else "",
             "timezone": (user["timezone"] if "timezone" in user.keys() and user["timezone"] else "UTC"),
+            "broadcast_kindle_opt_out": bool(user["broadcast_kindle_opt_out"]) if "broadcast_kindle_opt_out" in user.keys() else False,
             "role": user["role"], "status": user["status"],
             "has_password": has_password(user),
             "oidc_linked": oidc_linked,
@@ -505,6 +538,24 @@ def update_my_email(req: EmailReq, user=UserDep):
         con.execute("UPDATE users SET email=? WHERE id=?", (email, user["id"]))
     services.log_audit(user, "user.email.update", f"user:{user['id']}", "set" if email else "cleared")
     return {"ok": True, "email": email}
+
+
+class BroadcastPrefsReq(BaseModel):
+    kindle_opt_out: bool
+
+
+@app.put("/api/me/broadcast-preferences")
+def update_my_broadcast_preferences(req: BroadcastPrefsReq, user=UserDep):
+    val = 1 if req.kindle_opt_out else 0
+    with db.conn() as con:
+        con.execute("UPDATE users SET broadcast_kindle_opt_out=? WHERE id=?", (val, user["id"]))
+    services.log_audit(
+        user,
+        "user.broadcast_prefs.update",
+        f"user:{user['id']}",
+        f"kindle_opt_out={val}",
+    )
+    return {"ok": True, "kindle_opt_out": bool(val)}
 
 
 class TimezoneReq(BaseModel):
@@ -880,36 +931,88 @@ def remove_book(book_id: int, user=UserDep, trash: int = 0):
 
 class TokenReq(BaseModel):
     label: str = ""
+    expires_days: int | None = Field(default=None, ge=1, le=3650)
+    expires_at: str | None = Field(default=None, max_length=64)
+
+
+def _normalize_token_expiry(expires_days: int | None, expires_at: str | None) -> str | None:
+    now = datetime.now(timezone.utc)
+    if expires_days is not None:
+        return (now + timedelta(days=int(expires_days))).strftime("%Y-%m-%d %H:%M:%S")
+    if expires_at is None or not expires_at.strip():
+        return None
+    raw = expires_at.strip()
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(raw)
+    except ValueError as e:
+        raise HTTPException(400, "invalid expires_at timestamp") from e
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    dt = dt.astimezone(timezone.utc)
+    if dt <= now:
+        raise HTTPException(400, "expires_at must be in the future")
+    return dt.strftime("%Y-%m-%d %H:%M:%S")
 
 
 @app.post("/api/tokens")
 def token_create(req: TokenReq, user=UserDep):
     label = req.label.strip()[:80]
+    expires_at = _normalize_token_expiry(req.expires_days, req.expires_at)
     raw, token_hash = make_api_token()
+    prefix = token_prefix(raw)
     with db.conn() as con:
-        cur = con.execute("INSERT INTO api_tokens(user_id, token_hash, label) VALUES(?,?,?)",
-                          (user["id"], token_hash, label))
-        created = con.execute("SELECT created_at FROM api_tokens WHERE id=?",
-                              (cur.lastrowid,)).fetchone()["created_at"]
-    return {"token": raw, "id": cur.lastrowid, "label": label, "created_at": created}
+        cur = con.execute(
+            "INSERT INTO api_tokens(user_id, token_hash, token_prefix, label, expires_at) VALUES(?,?,?,?,?)",
+            (user["id"], token_hash, prefix, label, expires_at),
+        )
+        created = con.execute(
+            "SELECT created_at FROM api_tokens WHERE id=?", (cur.lastrowid,)
+        ).fetchone()["created_at"]
+    services.log_audit(
+        user,
+        "user.token.create",
+        f"token:{cur.lastrowid}",
+        f"prefix={prefix} label={label} expires_at={expires_at or 'never'}",
+    )
+    return {
+        "token": raw,
+        "id": cur.lastrowid,
+        "label": label,
+        "token_prefix": prefix,
+        "created_at": created,
+        "last_used_at": None,
+        "expires_at": expires_at,
+    }
 
 
 @app.get("/api/tokens")
 def token_list(user=UserDep):
     with db.conn() as con:
         rows = con.execute(
-            "SELECT id, label, created_at FROM api_tokens WHERE user_id=? ORDER BY id DESC",
-            (user["id"],)).fetchall()
+            "SELECT id, label, token_prefix, created_at, last_used_at, expires_at FROM api_tokens WHERE user_id=? ORDER BY id DESC",
+            (user["id"],),
+        ).fetchall()
     return [dict(r) for r in rows]
 
 
 @app.delete("/api/tokens/{token_id}")
 def token_delete(token_id: int, user=UserDep):
     with db.conn() as con:
-        cur = con.execute("DELETE FROM api_tokens WHERE id=? AND user_id=?",
-                          (token_id, user["id"]))
-        if cur.rowcount == 0:
+        row = con.execute(
+            "SELECT token_prefix, label FROM api_tokens WHERE id=? AND user_id=?",
+            (token_id, user["id"]),
+        ).fetchone()
+        if not row:
             _raise404()
+        con.execute("DELETE FROM api_tokens WHERE id=? AND user_id=?", (token_id, user["id"]))
+    services.log_audit(
+        user,
+        "user.token.revoke",
+        f"token:{token_id}",
+        f"prefix={row['token_prefix'] or ''} label={row['label'] or ''}",
+    )
     return {"ok": True}
 
 

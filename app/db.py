@@ -18,6 +18,7 @@ CREATE TABLE IF NOT EXISTS users(
   token_version INTEGER NOT NULL DEFAULT 1,
   timezone TEXT NOT NULL DEFAULT 'UTC',
   koreader_auth_key TEXT NOT NULL DEFAULT '',
+  broadcast_kindle_opt_out INTEGER NOT NULL DEFAULT 0,
   created_at TEXT DEFAULT (datetime('now'))
 );
 CREATE TABLE IF NOT EXISTS oidc_identities(
@@ -293,7 +294,10 @@ CREATE TABLE IF NOT EXISTS api_tokens(
   id INTEGER PRIMARY KEY,
   user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   token_hash TEXT UNIQUE NOT NULL,
+  token_prefix TEXT NOT NULL DEFAULT '',
   label TEXT NOT NULL DEFAULT '',
+  last_used_at TEXT,
+  expires_at TEXT,
   created_at TEXT DEFAULT (datetime('now'))
 );
 -- pool of Z-Library accounts (each gets its own CLI session dir); the pool is
@@ -632,6 +636,16 @@ def init() -> None:
             c.execute("ALTER TABLE users ADD COLUMN timezone TEXT NOT NULL DEFAULT 'UTC'")
         if "koreader_auth_key" not in ucols:
             c.execute("ALTER TABLE users ADD COLUMN koreader_auth_key TEXT NOT NULL DEFAULT ''")
+        if "broadcast_kindle_opt_out" not in ucols:
+            c.execute("ALTER TABLE users ADD COLUMN broadcast_kindle_opt_out INTEGER NOT NULL DEFAULT 0")
+        at_cols = {r["name"] for r in c.execute("PRAGMA table_info(api_tokens)")}
+        if at_cols:
+            if "token_prefix" not in at_cols:
+                c.execute("ALTER TABLE api_tokens ADD COLUMN token_prefix TEXT NOT NULL DEFAULT ''")
+            if "last_used_at" not in at_cols:
+                c.execute("ALTER TABLE api_tokens ADD COLUMN last_used_at TEXT")
+            if "expires_at" not in at_cols:
+                c.execute("ALTER TABLE api_tokens ADD COLUMN expires_at TEXT")
         kd_cols = {r["name"] for r in c.execute("PRAGMA table_info(kindle_devices)")}
         if kd_cols and "is_default" not in kd_cols:
             c.execute("ALTER TABLE kindle_devices ADD COLUMN is_default INTEGER NOT NULL DEFAULT 0")
