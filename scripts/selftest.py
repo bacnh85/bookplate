@@ -13,6 +13,7 @@ admin and approves its own users. Admin creds: SELFTEST_ADMIN_USER /
 SELFTEST_ADMIN_PASS env — or, when the server shares this filesystem and was
 booted with a generated password, data/initial_admin_password is read.
 """
+import hashlib
 import io
 import base64
 import os
@@ -649,7 +650,273 @@ def main():
         r = cx.get("/api/admin/zlib/history", headers=auth_b)
         check("non-admin blocked from zlib admin", r.status_code == 403, str(r.status_code))
 
-    # 16. static frontend must serve (a bad catch-all route 404s reader.html
+    # 16. v1.5.0 feature-improvements live regression
+    with httpx.Client(base_url=BASE, timeout=30) as cx:
+        def _v15_user(label: str, pw: str = "V15Pass!123") -> tuple[int, str]:
+            uname = f"{label}-{rand}"
+            cr = cx.post(
+                "/api/admin/users",
+                headers=auth_super,
+                json={"username": uname, "password": pw, "role": "user", "email": f"{uname}@t.io"},
+            )
+            assert cr.status_code == 200, cr.text
+            uid = cr.json()["id"]
+            lr = cx.post("/api/auth/login", json={"username": uname, "password": pw})
+            assert lr.status_code == 200, lr.text
+            cx.cookies.clear()
+            return uid, lr.json()["token"]
+
+        def _v15_epub(title: str, identifier: str, author: str = "Ada Lovelace", series: str = "") -> bytes:
+            eb = epub.EpubBook()
+            eb.set_identifier(identifier)
+            eb.set_title(title)
+            eb.add_author(author)
+            eb.set_language("en")
+            if series:
+                eb.add_metadata("OPF", "meta", "", {"name": "calibre:series", "content": series})
+            ch = epub.EpubHtml(title="Ch1", file_name="ch1.xhtml", lang="en")
+            ch.content = f"<h1>{title}</h1><p>Body text for {identifier}.</p>"
+            eb.add_item(ch)
+            eb.toc = (epub.Link("ch1.xhtml", "Ch1", "ch1"),)
+            eb.add_item(epub.EpubNcx())
+            eb.add_item(epub.EpubNav())
+            eb.spine = ["nav", ch]
+            buf = io.BytesIO()
+            epub.write_epub(buf, eb)
+            return buf.getvalue()
+
+        def _v15_ko_md5(data: bytes) -> str:
+            h = hashlib.md5(usedforsecurity=False)
+            for i in range(-1, 11):
+                off = 0 if i == -1 else (1024 << (2 * i))
+                if off >= len(data):
+                    break
+                h.update(data[off : off + 1024])
+            return h.hexdigest()
+
+        v_a_id, v_a_tok = _v15_user("v15a")
+        v_b_id, v_b_tok = _v15_user("v15b")
+        v_ah = {"Authorization": f"Bearer {v_a_tok}"}
+        v_bh = {"Authorization": f"Bearer {v_b_tok}"}
+
+        # T01: sole remaining Shelf Owner editing, reversible Trash, purge demotion, lossless Replace
+        shared_bytes = _v15_epub("V15 Shared Tome", f"v15-sh-{rand}")
+        up1 = upload(cx, v_a_tok, "v15_shared.epub", shared_bytes)["book"]["id"]
+        up2 = upload(cx, v_b_tok, "v15_shared.epub", shared_bytes)
+        check("v15 dedup shares book_id", up2["duplicate"] is True and up2["book"]["id"] == up1)
+        cx.delete(f"/api/books/{up1}?trash=1", headers=v_ah).raise_for_status()
+        cx.delete(f"/api/trash/{up1}", headers=v_ah).raise_for_status()
+        pr = cx.patch(f"/api/books/{up1}", headers=v_bh, json={"title": "V15 Revised"})
+        lr = cx.put(f"/api/books/{up1}/locks", headers=v_bh, json={"locked_fields": ["title"]})
+        check("v15 remaining Shelf Owner edits & locks", pr.status_code == 200 and pr.json().get("title") == "V15 Revised" and lr.status_code == 200)
+
+        solo_id = upload(cx, v_a_tok, "v15_solo.epub", _v15_epub("V15 Solo", f"v15-solo-{rand}"))["book"]["id"]
+        col_id = cx.post("/api/collections", headers=v_ah, json={"name": f"V15 Trash {rand}"}).json()["id"]
+        cx.post(f"/api/collections/{col_id}/books", headers=v_ah, json={"book_id": solo_id}).raise_for_status()
+        cx.post(f"/api/books/{solo_id}/share", headers=v_ah, json={"username": f"v15b-{rand}"}).raise_for_status()
+        cx.post(f"/api/books/{solo_id}/annotations", headers=v_ah, json={"cfi": "epubcfi(/6/2!/4/2)", "text": "Survive purge v15", "color": "yellow", "kind": "highlight"}).raise_for_status()
+        cx.delete(f"/api/books/{solo_id}?trash=1", headers=v_ah).raise_for_status()
+        check("v15 trashed book hidden from recipient", all(x["id"] != solo_id for x in cx.get("/api/books?include_shared=1", headers=v_bh).json()))
+        cx.post(f"/api/trash/{solo_id}/restore", headers=v_ah).raise_for_status()
+        col_ids = [b["id"] for b in cx.get(f"/api/collections/{col_id}", headers=v_ah).json().get("books", [])]
+        check("v15 trash restore keeps collection", solo_id in col_ids)
+        cx.delete(f"/api/books/{solo_id}/shares/{v_b_id}", headers=v_ah).raise_for_status()
+        cx.delete(f"/api/books/{solo_id}?trash=1", headers=v_ah).raise_for_status()
+        cx.delete(f"/api/trash/{solo_id}", headers=v_ah).raise_for_status()
+        ext_items = cx.get("/api/notebook/highlights?source=external", headers=v_ah).json().get("items", [])
+        check("v15 purge demotes annotations to external", any("Survive purge v15" in (x.get("text") or "") for x in ext_items))
+
+        rep_id = upload(cx, v_a_tok, "v15_rep1.epub", _v15_epub("V15 Rep Orig", f"v15-rep1-{rand}"))["book"]["id"]
+        cx.patch(f"/api/books/{rep_id}", headers=v_ah, json={"title": "V15 Curated"}).raise_for_status()
+        cx.put(f"/api/books/{rep_id}/locks", headers=v_ah, json={"locked_fields": ["title"]}).raise_for_status()
+        cx.put(f"/api/books/{rep_id}/progress", headers=v_ah, json={"cfi": "epubcfi(/6/2!/4/2)", "pct": 42, "duration_sec": 300}).raise_for_status()
+        cx.post(f"/api/books/{rep_id}/share", headers=v_ah, json={"username": f"v15b-{rand}"}).raise_for_status()
+        rep_link = cx.post("/api/public-links", headers=v_ah, json={"target_type": "book", "target_id": rep_id, "label": "V15Rep"}).json()
+        mate_id = upload(cx, v_a_tok, "v15_mate.pdf", make_pdf("V15 Mate PDF", "Gene Wolfe"))["book"]["id"]
+        cx.post(f"/api/books/{rep_id}/group", headers=v_ah, json={"other_book_id": mate_id}).raise_for_status()
+        rr = cx.post(f"/api/books/{rep_id}/replace", headers=v_ah, files={"file": ("v15_rep2.epub", _v15_epub("V15 Raw", f"v15-rep2-{rand}"))})
+        new_id = rr.json()["book"]["id"]
+        new_b = cx.get(f"/api/books/{new_id}", headers=v_ah).json()
+        new_links = cx.get(f"/api/public-links?target_type=book&target_id={new_id}", headers=v_ah).json()
+        check("v15 lossless replace preserves state",
+              rr.status_code == 200 and new_b.get("title") == "V15 Curated"
+              and "title" in (new_b.get("locked_fields_list") or [])
+              and int(new_b.get("progress_pct") or 0) == 42 and bool(new_b.get("work_group_id"))
+              and len(cx.get(f"/api/books/{new_id}/shares", headers=v_ah).json()) >= 1
+              and any(lk.get("id") == rep_link.get("id") for lk in new_links))
+
+        # T02 & T03: Work Group fan-out, Read Entries -> Goals, tags, Smart Shelf null exclusion
+        wg_epub = upload(cx, v_a_tok, "v15_wg.epub", _v15_epub("V15 WG", f"v15-wg-{rand}", series=f"V15Saga-{rand}"))["book"]["id"]
+        wg_pdf = upload(cx, v_a_tok, "v15_wg.pdf", make_pdf("V15 WG", "Ada Lovelace"))["book"]["id"]
+        unrated_id = upload(cx, v_a_tok, "v15_unrated.cbz", make_cbz(f"V15Unrated {rand}", "Writer"))["book"]["id"]
+        cx.post(f"/api/books/{wg_epub}/group", headers=v_ah, json={"other_book_id": wg_pdf}).raise_for_status()
+        cx.put(f"/api/books/{wg_epub}/meta", headers=v_ah, json={"status": "reading", "rating": 4.5, "review": "Great", "tags": "v15tag"}).raise_for_status()
+        cx.put(f"/api/books/{wg_epub}/progress", headers=v_ah, json={"cfi": "epubcfi(/6/2!/4/2)", "pct": 33}).raise_for_status()
+        pdf_d = cx.get(f"/api/books/{wg_pdf}", headers=v_ah).json()
+        check("v15 work group syncs journal, keeps progress per file",
+              pdf_d.get("status") == "reading" and pdf_d.get("rating") == 4.5
+              and "v15tag" in (pdf_d.get("tags") or "") and int(pdf_d.get("progress_pct") or 0) == 0)
+        yr = time.strftime("%Y")
+        cx.post(f"/api/books/{wg_epub}/reads", headers=v_ah, json={"started_at": f"{yr}-01-01", "finished_at": f"{yr}-01-05", "rating": 5}).raise_for_status()
+        cx.post(f"/api/books/{wg_epub}/reads", headers=v_ah, json={"started_at": f"{yr}-02-01", "finished_at": f"{yr}-02-05", "rating": 5}).raise_for_status()
+        cx.put("/api/goals", headers=v_ah, json={"yearly_books": 5, "daily_minutes": 15}).raise_for_status()
+        check("v15 read entries feed goals & reread_count",
+              int(cx.get("/api/goals", headers=v_ah).json().get("finished_year") or 0) >= 2
+              and int(cx.get(f"/api/books/{wg_pdf}", headers=v_ah).json().get("reread_count") or 0) >= 1)
+        tag_names = [t.get("tag") or t.get("name") if isinstance(t, dict) else t for t in cx.get("/api/tags", headers=v_ah).json()]
+        ss_null = cx.post("/api/smart-shelves/preview", headers=v_ah, json={"match": "all", "rules": [{"field": "rating", "op": "lt", "value": 3}]}).json()
+        check("v15 tags & smart shelf rating null exclusion",
+              "v15tag" in tag_names and unrated_id not in [b["id"] for b in ss_null.get("books", [])])
+        cx.post("/api/smart-shelves", headers=v_ah, json={"name": f"V15SS-{rand}", "rules": {"match": "all", "rules": [{"field": "tags", "op": "contains", "value": "v15tag"}]}, "sort_by": "rating"}).raise_for_status()
+
+        # T04 & T05: Public Link guards, Book Club shared highlight, non-ASCII vocab
+        sh_col = cx.post("/api/collections", headers=v_ah, json={"name": f"V15Club-{rand}"}).json()["id"]
+        cx.post(f"/api/collections/{sh_col}/books", headers=v_ah, json={"book_id": wg_epub}).raise_for_status()
+        cx.post(f"/api/collections/{sh_col}/shares", headers=v_ah, json={"username": f"v15b-{rand}", "can_edit": False}).raise_for_status()
+        check("v15 non-owner blocked from collection public link",
+              cx.post("/api/public-links", headers=v_bh, json={"target_type": "collection", "target_id": sh_col}).status_code in (403, 404))
+        v_c_id, v_c_tok = _v15_user("v15c")
+        v_ch = {"Authorization": f"Bearer {v_c_tok}"}
+        cb_id = upload(cx, v_c_tok, "v15_c.epub", _v15_epub("V15 C", f"v15-c-{rand}"))["book"]["id"]
+        c_pl = cx.post("/api/public-links", headers=v_ch, json={"target_type": "book", "target_id": cb_id}).json()
+        pl_ok = cx.get(f"/s/{c_pl['token']}").status_code == 200
+        # Capture v15c's session cookie BEFORE disabling so we can test Basic-over-disabled-cookie live
+        disabled_cookie_cx = httpx.Client(base_url=BASE, timeout=30)
+        disabled_cookie_cx.post("/api/auth/login", json={"username": f"v15c-{rand}", "password": "V15Pass!123"}).raise_for_status()
+        has_c_cookie = "session" in disabled_cookie_cx.cookies
+        cx.post(f"/api/admin/users/{v_c_id}/disable", headers=auth_super).raise_for_status()
+        check("v15 disabled creator invalidates public link",
+              pl_ok and cx.get(f"/s/{c_pl['token']}").status_code in (403, 404, 410))
+        cx.post(f"/api/books/{wg_epub}/share", headers=v_ah, json={"username": f"v15b-{rand}"}).raise_for_status()
+        cx.post(f"/api/books/{wg_epub}/annotations", headers=v_ah, json={"cfi": "epubcfi(/6/2!/4/4)", "text": "Club quote v15", "color": "blue", "kind": "highlight", "shared": True}).raise_for_status()
+        club_items = cx.get(f"/api/notebook/highlights?source=shared&book_id={wg_epub}", headers=v_bh).json().get("items", [])
+        obs_r = cx.get(f"/api/notebook/export?format=obsidian&source=shared&book_id={wg_epub}", headers=v_bh)
+        check("v15 book club shared highlight & obsidian export",
+              any("Club quote v15" in (x.get("text") or "") for x in club_items) and obs_r.status_code == 200 and "Club quote v15" in obs_r.text)
+        cx.post("/api/vocab", headers=v_ah, json={"word": "tiếng Việt", "definition": "Vietnamese", "book_id": wg_epub}).raise_for_status()
+        cx.post("/api/vocab", headers=v_ah, json={"word": "日本語", "definition": "Japanese", "book_id": wg_epub}).raise_for_status()
+        vocab_words = {it.get("word") for it in cx.get("/api/vocab", headers=v_ah).json().get("items", [])}
+        check("v15 non-ASCII vocab capture", "tiếng Việt" in vocab_words and "日本語" in vocab_words)
+
+        # T07 & T08: timezone, stats, Readwise v2 export, wishlist PATCH + auto-fulfill
+        cx.put("/api/me/timezone", headers=v_ah, json={"timezone": "Asia/Ho_Chi_Minh"}).raise_for_status()
+        me_tz = cx.get("/api/me", headers=v_ah).json().get("timezone")
+        cx.put(f"/api/books/{wg_epub}/progress", headers=v_ah, json={"cfi": "epubcfi(/6/2!/4/2)", "pct": 33, "duration_sec": 600}).raise_for_status()
+        stats = cx.get("/api/stats", headers=v_ah).json()
+        rw_r = cx.get("/api/annotations/export.json", headers=v_ah)
+        nbj_r = cx.get("/api/notebook/export?format=json", headers=v_ah)
+        vj_r = cx.get("/api/vocab/export?format=json", headers=v_ah)
+        check("v15 stats, timezone & unified exports",
+              me_tz == "Asia/Ho_Chi_Minh"
+              and int(stats.get("minutes_total") or 0) >= 10 and int(stats.get("streak_days") or 0) >= 1
+              and rw_r.status_code == 200 and isinstance(rw_r.json().get("highlights"), list)
+              and nbj_r.status_code == 200 and isinstance(nbj_r.json(), (dict, list)) and bool(nbj_r.json())
+              and vj_r.status_code == 200 and isinstance(vj_r.json(), (dict, list)) and bool(vj_r.json()))
+        wl_id = cx.post("/api/wishlist", headers=v_ah, json={"title": f"V15Wish-{rand}", "authors": "William Gibson"}).json()["id"]
+        wl_p = cx.patch(f"/api/wishlist/{wl_id}", headers=v_ah, json={"notes": "Want"})
+        upload(cx, v_a_tok, "v15_wish.epub", _v15_epub(f"V15Wish-{rand}", f"v15-w-{rand}", author="William Gibson"))
+        wl_items = cx.get("/api/wishlist", headers=v_ah).json()
+        check("v15 wishlist PATCH & auto-fulfill",
+              wl_p.status_code == 200 and wl_p.json().get("notes") == "Want"
+              and not any(i.get("id") == wl_id and i.get("status", "wanted") == "wanted" for i in wl_items))
+
+        # T10, T11, T12: KOReader, Kobo, OPDS Basic-over-cookie, tokens, MCP, broadcast, diagnostics, Watch Folder
+        ko_key = "V15KoSync!1"
+        cx.put("/api/koreader/config", headers=v_ah, json={"sync_key": ko_key}).raise_for_status()
+        ko_hdrs = {"x-auth-user": f"v15a-{rand}", "x-auth-key": hashlib.md5(ko_key.encode(), usedforsecurity=False).hexdigest()}
+        ko_epub = _v15_epub("V15 KO Book", f"v15-ko-{rand}")
+        ko_bid = upload(cx, v_a_tok, "v15_ko.epub", ko_epub)["book"]["id"]
+        ko_hash = _v15_ko_md5(ko_epub)
+        ko_put = cx.put("/api/koreader/syncs/progress", headers=ko_hdrs, json={"document": ko_hash, "progress": "/body/p[1]", "percentage": 0.61, "device": "ST"})
+        check("v15 KOReader MD5 auth, /users/create 403 & progress sync",
+              cx.get("/api/koreader/users/auth", headers=ko_hdrs).status_code == 200
+              and cx.post("/api/koreader/users/create", json={"username": "x", "password": "y"}).status_code == 403
+              and ko_put.status_code == 200
+              and int(cx.get(f"/api/books/{ko_bid}", headers=v_ah).json().get("progress_pct") or 0) == 61)
+
+        kcol = cx.post("/api/collections", headers=v_ah, json={"name": f"V15Kobo-{rand}"}).json()["id"]
+        cx.post(f"/api/collections/{kcol}/books", headers=v_ah, json={"book_id": ko_bid}).raise_for_status()
+        ktok = cx.post("/api/kobo/token", headers=v_ah).json()["token"]
+        cx.put("/api/kobo/config", headers=v_ah, json={"shelf_type": "collection", "shelf_id": kcol, "kepub_enabled": True, "enabled": True}).raise_for_status()
+        mins_before_kobo = int(cx.get("/api/stats", headers=v_ah).json().get("minutes_total") or 0)
+        ksync = cx.get(f"/kobo/{ktok}/v1/library/sync")
+        ents = [e for e in (ksync.json() if ksync.status_code == 200 else []) if isinstance(e, dict) and "NewEntitlement" in e]
+        kuuid = ents[0]["NewEntitlement"]["BookEntitlement"]["Id"] if ents else ""
+        kstate = cx.put(f"/kobo/{ktok}/v1/library/{kuuid}/state", json={"ReadingStates": [{"EntitlementId": kuuid, "CurrentBookmark": {"ProgressPercent": 72}, "StatusInfo": {"Status": "Reading"}, "Statistics": {"SpentReadingMinutes": 14}}]})
+        ko_pct_after = int(cx.get(f"/api/books/{ko_bid}", headers=v_ah).json().get("progress_pct") or 0)
+        mins_after_kobo = int(cx.get("/api/stats", headers=v_ah).json().get("minutes_total") or 0)
+        cx.delete(f"/api/collections/{kcol}", headers=v_ah).raise_for_status()
+        kcfg = cx.get("/api/kobo/config", headers=v_ah).json()
+        check("v15 Kobo sync, SpentReadingMinutes & scope guard",
+              ksync.status_code == 200 and bool(kuuid) and kstate.status_code == 200
+              and ko_pct_after == 72 and mins_after_kobo >= mins_before_kobo + 14
+              and (kcfg.get("scope_missing") is True or kcfg.get("enabled") is False or bool(kcfg.get("warning"))))
+
+        # Explicit Basic Auth with bp_ token MUST beat an ambient disabled-user session cookie,
+        # and invalid Basic Auth MUST return 401 rather than falling back to an active cookie.
+        tok_row = cx.post("/api/tokens", headers=v_ah, json={"label": "v15-opds", "expires_days": 30}).json()
+        bp_tok = tok_row["token"]
+        try:
+            o1 = disabled_cookie_cx.get("/opds", auth=(f"v15a-{rand}", bp_tok))
+            o2 = disabled_cookie_cx.get("/opds/v2/smart-shelves", auth=(f"v15a-{rand}", bp_tok))
+        finally:
+            disabled_cookie_cx.close()
+        with httpx.Client(base_url=BASE, timeout=30) as active_cookie_cx:
+            active_cookie_cx.post("/api/auth/login", json={"username": f"v15a-{rand}", "password": "V15Pass!123"}).raise_for_status()
+            bad_basic_over_cookie = active_cookie_cx.get("/opds", auth=(f"v15a-{rand}", "wrongpw"))
+        tok_after = next((t for t in cx.get("/api/tokens", headers=v_ah).json() if t["id"] == tok_row["id"]), {})
+        check("v15 OPDS 1.2/2.0 Basic bp_ beats cookie & invalid Basic 401s",
+              has_c_cookie
+              and o1.status_code == 200 and b"opds-catalog" in o1.content
+              and o2.status_code == 200 and f"V15SS-{rand}" in o2.text
+              and bad_basic_over_cookie.status_code == 401
+              and bool(tok_after.get("last_used_at")))
+
+        mcp_unauth = cx.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "initialize"})
+        mcp_init = cx.post(
+            "/mcp",
+            headers={"Authorization": f"Bearer {bp_tok}", "Accept": "application/json, text/event-stream"},
+            json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "selftest", "version": "1.0"}}},
+        )
+        check("v15 MCP /mcp auth & initialize",
+              mcp_unauth.status_code == 401 and mcp_init.status_code == 200 and "bookplate" in mcp_init.text.lower())
+
+        cx.put("/api/me/broadcast-preferences", headers=v_bh, json={"kindle_opt_out": True}).raise_for_status()
+        bp_prev = cx.get(f"/api/admin/books/{wg_epub}/broadcast/preview?target=email&user_ids={v_a_id}", headers=auth_super)
+        bp_k = cx.get(f"/api/admin/books/{wg_epub}/broadcast/preview?target=kindle&user_ids={v_a_id},{v_b_id}", headers=auth_super)
+        diag_r = cx.get("/api/admin/diagnostics", headers=auth_super)
+        b_entry = next((u for u in bp_k.json().get("users", []) if u.get("id") == v_b_id), {}) if bp_k.status_code == 200 else {}
+        check("v15 broadcast preview, kindle opt-out & diagnostics",
+              bp_prev.status_code == 200 and bp_prev.json().get("recipient_count") == 1
+              and bp_k.status_code == 200 and b_entry.get("kindle_opt_out") is True
+              and diag_r.status_code == 200 and "disk" in diag_r.json() and "workers" in diag_r.json())
+
+        _, r_tok = _v15_user("v15rev")
+        rt_h = {"Authorization": f"Bearer {r_tok}"}
+        rt_bp = cx.post("/api/tokens", headers=rt_h, json={"label": "rev"}).json()["token"]
+        cx.post("/api/auth/logout-all", headers=rt_h, json={"revoke_tokens": True}).raise_for_status()
+        check("v15 logout-all revoke_tokens invalidates API token",
+              cx.get("/api/me", headers={"Authorization": f"Bearer {rt_bp}"}).status_code == 401)
+
+        explicit_data_dir = os.getenv("BOOKPLATE_DATA_DIR", "").strip()
+        if explicit_data_dir and (Path(explicit_data_dir) / "ebook.db").exists():
+            data_dir = Path(explicit_data_dir)
+            prev_ingest_uid = cx.get("/api/admin/settings", headers=auth_super).json().get("ingest.user_id", "")
+            ingest_dir = data_dir / "ingest"
+            ingest_dir.mkdir(parents=True, exist_ok=True)
+            (ingest_dir / f"v15_ok_{rand}.epub").write_bytes(_v15_epub(f"V15 Watch {rand}", f"v15-watch-{rand}"))
+            (ingest_dir / f"v15_bad_{rand}.epub").write_bytes(b"NOT AN EPUB")
+            try:
+                cx.put("/api/admin/settings", headers=auth_super, json={"values": {"ingest.user_id": str(v_a_id)}}).raise_for_status()
+                sc = cx.post("/api/admin/ingest/scan", headers=auth_super)
+                fl = cx.get("/api/admin/ingest/failed", headers=auth_super).json()
+                check("v15 watch folder scan & _failed/",
+                      sc.status_code == 200 and sc.json().get("imported", 0) >= 1 and sc.json().get("failed", 0) >= 1
+                      and any(f"v15_bad_{rand}" in str(item) for item in fl))
+            finally:
+                cx.put("/api/admin/settings", headers=auth_super, json={"values": {"ingest.user_id": prev_ingest_uid}})
+
+    # 17. static frontend must serve (a bad catch-all route 404s reader.html
     # — shipped once because nothing checked it) and revalidate on load
     for path, label in [("/", "index served"), ("/reader.html", "reader page served"),
                         ("/app.js", "app.js served"), ("/app.css", "app.css served"),

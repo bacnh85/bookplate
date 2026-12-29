@@ -144,6 +144,12 @@ def seed_data(base: str, admin_user: str, admin_pass: str) -> dict:
     fb2_id = cx.post("/api/books", headers=ah, files={"file": ("solaris.fb2", make_fb2())}).json()["book"]["id"]
 
     cx.put(f"/api/books/{epub_id}/meta", headers=ah, json={"status": "reading", "rating": 4.5, "tags": "sci-fi"})
+    zero_id = cx.post("/api/books", headers=ah, files={"file": ("zero.pdf", make_pdf())}).json()["book"]["id"]
+    cx.patch(f"/api/books/{zero_id}", headers=ah, json={"title": "Zero Pct Reading"})
+    cx.put(f"/api/books/{zero_id}/meta", headers=ah, json={"status": "reading"})
+    dnf_id = cx.post("/api/books", headers=ah, files={"file": ("dnf.cbz", make_cbz())}).json()["book"]["id"]
+    cx.patch(f"/api/books/{dnf_id}", headers=ah, json={"title": "DNF Smoke Book"})
+    cx.put(f"/api/books/{dnf_id}/meta", headers=ah, json={"status": "dnf"})
     cx.put("/api/goals", headers=ah, json={"yearly_books": 12, "daily_minutes": 20})
 
     col_id = cx.post("/api/collections", headers=ah, json={"name": "Smoke Collection"}).json()["id"]
@@ -158,6 +164,7 @@ def seed_data(base: str, admin_user: str, admin_pass: str) -> dict:
         json={"cfi": "epubcfi(/6/2!/4/2)", "text": "Fear is the mind-killer.", "note": "Smoke note", "color": "yellow", "kind": "highlight"},
     )
     cx.post("/api/vocab", headers=ah, json={"word": "ephemeral", "definition": "Short-lived", "book_id": epub_id})
+    cx.post("/api/vocab", headers=ah, json={"word": "tiếng Việt", "definition": "Vietnamese", "book_id": epub_id})
     pub_link = cx.post(
         "/api/public-links",
         headers=ah,
@@ -346,6 +353,8 @@ def run_browser_checks(base: str, admin_user: str, admin_pass: str, state: dict)
 
             home_ok = cdp.js("!document.querySelector('#home-view').hidden && document.querySelectorAll('#recent-strip .tile').length >= 1 && !document.querySelector('#home-goals').hidden")
             check("UI Home view with tiles & goals", bool(home_ok))
+            reading_txt = cdp.js("document.querySelector('#reading-strip')?.textContent || ''")
+            check("UI Home Continue Reading includes 0% reading & excludes dnf", "Zero Pct Reading" in reading_txt and "DNF Smoke Book" not in reading_txt, reading_txt[:200])
 
             # Library filters, search, Series, Authors, Author Hub, tile menu & detail dialog
             cdp.js("document.querySelector(\".side-link[data-view='library'][data-filter='all']\").click()")
@@ -381,7 +390,21 @@ def run_browser_checks(base: str, admin_user: str, admin_pass: str, state: dict)
             dlg_open = bool(cdp.js("Boolean(document.querySelector('#shelf-detail-dialog')?.open)"))
             check("UI Shelf Detail dialog", dlg_open)
             if dlg_open:
+                al_chk = bool(cdp.js("Boolean(document.querySelector('#sd-autolock')?.checked)"))
+                check("UI Shelf Detail #sd-autolock checked by default", al_chk)
                 cdp.js("document.querySelector('#shelf-detail-dialog').close()")
+
+            # Offline badge & filter chip
+            cdp.js("document.querySelector('#grid .tile .tile-more')?.click()")
+            time.sleep(0.3)
+            cdp.js("([...document.querySelectorAll('#ctx-menu button')].find(b => /save for offline/i.test(b.textContent)))?.click()")
+            badge_ok = cdp.wait_for("Boolean(document.querySelector('#grid .tile .tile-offline'))", 10)
+            offline_clicked = bool(cdp.js("(() => { const c = [...document.querySelectorAll('#meta-chips .chip')].find(x => /^offline$/i.test(x.textContent.trim())); if (!c) return false; c.click(); return true; })()"))
+            time.sleep(0.4)
+            offline_cnt = cdp.js("document.querySelectorAll('#grid .tile').length")
+            check("UI Offline badge & filter chip", bool(badge_ok and offline_clicked and offline_cnt == 1), f"badge={badge_ok} clicked={offline_clicked} cnt={offline_cnt}")
+            cdp.js("document.querySelector(\".side-link[data-view='library'][data-filter='all']\").click()")
+            time.sleep(0.4)
 
             # Collections, Smart Shelves, Wishlist, Notebook, Book Store, dialogs, Admin/Settings, Docs
             cdp.js("document.querySelector('#nav-new-collection').click()")
@@ -397,6 +420,14 @@ def run_browser_checks(base: str, admin_user: str, admin_pass: str, state: dict)
             cdp.js("document.querySelector('#side-collections .side-link')?.click()")
             time.sleep(0.5)
             check("UI sidebar collection", bool(cdp.js("!document.querySelector('#library-view').hidden")))
+            cdp.js("(() => { const s = document.querySelector('#search'); s.value = 'Akira'; s.dispatchEvent(new Event('input', { bubbles: true })); })()")
+            time.sleep(0.5)
+            scope_vis = bool(cdp.js("(() => { const b = document.querySelector('#search-entire-btn'); return b && !b.closest('[hidden]'); })()"))
+            cdp.js("document.querySelector('#search-entire-btn')?.click()")
+            time.sleep(0.5)
+            check("UI Scoped search + 'Search entire shelf'", scope_vis and cdp.js("document.querySelectorAll('#grid .tile').length") >= 1)
+            cdp.js("(() => { const s = document.querySelector('#search'); s.value = ''; s.dispatchEvent(new Event('input', { bubbles: true })); })()")
+            time.sleep(0.3)
             cdp.js("document.querySelector('#side-smart-shelves .side-link')?.click()")
             time.sleep(0.5)
             check("UI sidebar smart shelf", bool(cdp.js("!document.querySelector('#library-view').hidden")))
@@ -412,6 +443,9 @@ def run_browser_checks(base: str, admin_user: str, admin_pass: str, state: dict)
                 cdp.js(f"document.querySelector(\".nb-tab[data-nb-tab='{tab}']\").click()")
                 time.sleep(0.5)
                 check(f"UI Notebook tab '{tab}'", bool(cdp.js(f"document.querySelector(\".nb-tab[data-nb-tab='{tab}']\").classList.contains('active')")))
+                if tab == "vocab":
+                    v_ok = cdp.js("Boolean(document.querySelector('#nb-vocab-book')) && Boolean(document.querySelector('#nb-vocab-export-json')) && /tiếng Việt/.test(document.body.textContent)")
+                    check("UI Vocab filter, JSON export & non-ASCII word", bool(v_ok))
 
             cdp.js("document.querySelector('#nav-store').click()")
             time.sleep(0.8)
@@ -436,10 +470,20 @@ def run_browser_checks(base: str, admin_user: str, admin_pass: str, state: dict)
                 cdp.js(f"document.querySelector(\".admin-tab[data-tab='{tab}']\")?.click()")
                 time.sleep(0.4)
                 check(f"UI Admin tab '{tab}'", True)
+                if tab == "devices":
+                    check("UI Devices & Sync panels", bool(cdp.js("Boolean(document.querySelector('#koreader-sync-sec') && document.querySelector('#kobo-sync-sec') && document.querySelector('#opds-sync-sec'))")))
+                elif tab == "account":
+                    check("UI Account Public Links, TZ & logout-all revoke", bool(cdp.js("Boolean(document.querySelector('#my-public-links-sec') && document.querySelector('#account-timezone') && document.querySelector('#logout-all-revoke-tokens'))")))
+                elif tab == "settings":
+                    tabs = cdp.js("[...document.querySelectorAll('[data-ssec]')].map(e => e.dataset.ssec)")
+                    check("UI Admin Settings 6 sub-sections", {"sources", "email-auth", "watch", "appearance", "maintenance", "audit"}.issubset(set(tabs or [])))
+                elif tab == "zlib":
+                    check("UI Z-Library picker & no Booklists", bool(cdp.js("Boolean(document.querySelector('#zlib-account-picker')) && !/booklists/i.test(document.querySelector('#admin-zlib')?.textContent || '')")))
 
             cdp.js("document.querySelector(\".side-link[data-view='docs']\").click()")
             time.sleep(0.5)
-            check("UI Docs view", bool(cdp.js("Boolean(document.querySelector('#docs-view') && !document.querySelector('#docs-view').hidden)")))
+            docs_html = cdp.js("document.querySelector('#docs-body')?.innerHTML || ''")
+            check("UI Docs view (KOReader, Kobo, OPDS)", bool(cdp.js("Boolean(document.querySelector('#docs-view') && !document.querySelector('#docs-view').hidden)")) and "koreader" in docs_html.lower() and "kobo" in docs_html.lower() and "opds" in docs_html.lower())
 
             cdp.drain_events(0.4)
             app_log = [e for e in cdp.log_errors if "/api/me" not in e and "/api/admin/zlib/" not in e]
@@ -455,6 +499,7 @@ def run_browser_checks(base: str, admin_user: str, admin_pass: str, state: dict)
             cdp.clear_errors()
             cdp.nav(f"{base}/reader.html?id={state['epub_id']}", settle=1.5)
             check("Reader EPUB loads", cdp.wait_for("!document.querySelector('#loading')", 15))
+            check("Reader EPUB TTS control visible", bool(cdp.js("Boolean(document.querySelector('#btn-tts') && !document.querySelector('#btn-tts').hidden)")))
             cdp.js("document.querySelector('#btn-toc')?.click()")
             time.sleep(0.4)
             check("Reader EPUB TOC", cdp.js("document.querySelectorAll('#toc-list button, #toc-list a, #toc-list li').length") >= 1)
@@ -486,6 +531,10 @@ def run_browser_checks(base: str, admin_user: str, admin_pass: str, state: dict)
                 cdp.clear_errors()
                 cdp.nav(f"{base}/reader.html?id={state[key]}", settle=1.5)
                 check(f"Reader {fmt} loads", cdp.wait_for("!document.querySelector('#loading')", 15))
+                if fmt == "PDF":
+                    check("Reader PDF flow & TTS controls visible", bool(cdp.js("Boolean(document.querySelector('#flow') && !document.querySelector('#flow').hidden && document.querySelector('#btn-tts') && !document.querySelector('#btn-tts').hidden)")))
+                elif fmt == "CBZ":
+                    check("Reader CBZ bookmark button visible", bool(cdp.js("Boolean(document.querySelector('#btn-bookmark') && !document.querySelector('#btn-bookmark').hidden)")))
                 cdp.drain_events(0.4)
                 check(f"Reader {fmt} zero errors", not cdp.exceptions and not cdp.console_errors and not cdp.log_errors and not cdp.http_errors,
                       f"exc={cdp.exceptions} con={cdp.console_errors} log={cdp.log_errors} http={cdp.http_errors}")

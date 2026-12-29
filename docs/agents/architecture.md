@@ -55,3 +55,6 @@ Any `scripts/test_*.py` calling FastAPI route functions directly in Python witho
 
 - `./data/` holds a personal library (`ebook.db`, `books/`, `covers/`, `serve.pid`); always isolate live local servers and `scripts/selftest.py` with `BOOKPLATE_DATA_DIR=$(mktemp -d)` or use `bash scripts/check.sh --e2e` / `bash scripts/check.sh --browser`. Note: `--e2e` and `--browser` require `BypassSandbox: true` (loopback port binding / headless Chrome); `scripts/check.sh`, `--lint-only`, and `--only` run sandboxed.
 - `.github/workflows/docker.yml` publishes `:latest` only on `main` pushes and semver tags (`:X.Y.Z`, `:X.Y`) only on `v*` tag pushes; wait for both CI runs to succeed before pulling `:latest` in prod.
+- Monitor CI runs with `gh run watch <id> --exit-status --compact --interval 15` (avoids verbose 3s TUI redraw dumps).
+- Prod deploys from `/Volumes/Dev/homelab/homelab-playbook` via `ansible-playbook playbooks/services/__all/bookplate/playbook.yml` (host `cloud`, pulls `ghcr.io/bacnh85/bookplate:latest`, restarts `bookplate`); verify with `curl -fsS http://172.30.55.26:8480/api/health` and avoid `{{...}}` Go templates inside `ansible -m shell -a` (Jinja2 expands them).
+- For ad-hoc live API probing against a running server, fetch `GET /openapi.json` once to inspect exact route paths and request schemas.
