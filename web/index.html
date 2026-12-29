@@ -103,6 +103,12 @@ addEventListener("load", () => setTimeout(() => {
       <button class="side-link" data-view="library" data-filter="cbz" type="button">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5h18v14H3zM3 15l5-5 4 4 3-3 6 6"/><circle cx="8.5" cy="8.5" r="1.5"/></svg>
         Comics</button>
+      <button class="side-link" id="nav-series" data-view="library" data-meta="series" type="button">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h10"/></svg>
+        Series</button>
+      <button class="side-link" id="nav-authors" data-view="authors" type="button">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="8" r="4"/><path d="M4 20c0-4 3.6-6 8-6s8 2 8 6"/></svg>
+        Authors</button>
 
       <div class="side-heading">My Collections</div>
       <div id="side-collections"></div>
@@ -250,6 +256,11 @@ addEventListener("load", () => setTimeout(() => {
             </span>
           </div>
           <div class="chips" id="meta-chips"></div>
+          <div class="chips tag-chips-row" id="tag-chips" hidden></div>
+          <div class="search-scope-bar" id="search-scope-bar" hidden>
+            <span class="result-sub" id="search-scope-label"></span>
+            <button class="btn-ghost" id="search-entire-btn" type="button">Search entire shelf</button>
+          </div>
           <div id="bulk-bar" hidden>
             <span id="bulk-count">0 selected</span>
             <select id="bulk-status" aria-label="Bulk reading status">
@@ -261,6 +272,11 @@ addEventListener("load", () => setTimeout(() => {
               <option value="__clear__">Clear status</option>
             </select>
             <button class="btn-ghost" id="bulk-col" type="button">Add to collection…</button>
+            <button class="btn-ghost" id="bulk-col-remove" type="button" hidden>Remove from collection</button>
+            <button class="btn-ghost" id="bulk-tag-add" type="button">+ Tag…</button>
+            <button class="btn-ghost" id="bulk-tag-remove" type="button">− Tag…</button>
+            <button class="btn-ghost" id="bulk-remeta" type="button">Re-fetch metadata</button>
+            <button class="btn-ghost" id="bulk-group" type="button">Link as editions</button>
             <button class="btn-danger" id="bulk-del" type="button">Move to Trash</button>
             <button class="btn-ghost" id="bulk-done" type="button">Done</button>
           </div>
@@ -867,6 +883,7 @@ addEventListener("load", () => setTimeout(() => {
       <h2 id="sd-title" class="detail-title"></h2>
       <div id="sd-authors" class="detail-authors"></div>
       <div id="sd-facts" class="result-sub"></div>
+      <div id="sd-tag-links" class="sd-tag-links" hidden></div>
       <div class="sd-controls">
         <button class="btn-primary" id="sd-read" type="button">Read</button>
         <button class="btn-ghost" id="sd-export-obsidian" type="button">Export Obsidian notes</button>
@@ -910,7 +927,9 @@ addEventListener("load", () => setTimeout(() => {
         <label>Started <input type="date" id="sd-started-at"></label>
         <label>Finished <input type="date" id="sd-finished-at"></label>
       </div>
-      <label>Tags <input type="text" id="sd-tags" placeholder="sci-fi, hugo, comfort read" maxlength="1000"></label>
+      <label>Personal tags (Reading Journal) <input type="text" id="sd-tags" list="sd-tags-datalist" placeholder="sci-fi, hugo, comfort read" maxlength="1000" autocomplete="off"></label>
+      <datalist id="sd-tags-datalist"></datalist>
+      <div id="sd-tags-suggestions" class="chips sd-tags-suggestions" hidden></div>
       <label>Review <textarea id="sd-review" rows="3" maxlength="8000" placeholder="Your notes or review…"></textarea></label>
       <div class="sd-form-foot"><button class="btn-primary" id="sd-journal-save" type="submit">Save journal</button></div>
     </form>
@@ -979,7 +998,11 @@ addEventListener("load", () => setTimeout(() => {
         <div class="sd-field-head"><label for="sd-in-desc">Description</label><button type="button" class="btn-ghost lock-btn" data-lock-field="description" aria-pressed="false" title="Lock description from auto-refresh">🔓</button></div>
         <textarea id="sd-in-desc" rows="3"></textarea>
       </div>
-      <div class="sd-form-foot"><button class="btn-primary" type="submit" id="sd-save">Save metadata</button></div>
+      <div class="sd-form-foot">
+        <label class="check-row"><input type="checkbox" id="sd-autolock" checked> Lock edited fields</label>
+        <span class="spacer"></span>
+        <button class="btn-primary" type="submit" id="sd-save">Save metadata</button>
+      </div>
     </form>
   </section>
   <section id="sd-shares-sec" hidden>
@@ -1119,6 +1142,7 @@ addEventListener("load", () => setTimeout(() => {
     <div class="ss-preview-bar">
       <span class="result-sub" id="ss-preview-count">0 matching books</span>
     </div>
+    <div id="ss-preview-list" class="ss-preview-list" hidden></div>
     <div class="error-line" id="ss-error" role="alert"></div>
     <div class="au-actions ss-foot">
       <button class="btn-danger" id="ss-delete" type="button" hidden>Delete</button>
@@ -1133,7 +1157,8 @@ addEventListener("load", () => setTimeout(() => {
   <button class="btn-ghost detail-close" id="mm-close" type="button" aria-label="Close">✕</button>
   <h2>Match metadata</h2>
   <form id="mm-search-form" class="mm-search-row">
-    <input type="text" id="mm-query" placeholder="Title, author, or ISBN" autocomplete="off">
+    <input type="text" id="mm-query" placeholder="Title or author" autocomplete="off">
+    <input type="text" id="mm-isbn" placeholder="ISBN (optional)" autocomplete="off">
     <button class="btn-primary" id="mm-search" type="submit">Search</button>
   </form>
   <div id="mm-status" class="result-sub" role="status" aria-live="polite"></div>

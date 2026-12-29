@@ -16,6 +16,7 @@ for (const id of [
   "mm-close",
   "mm-search-form",
   "mm-query",
+  "mm-isbn",
   "mm-search",
   "mm-status",
   "mm-results",
@@ -24,6 +25,10 @@ for (const id of [
   "mm-lock",
   "mm-apply",
   "set-hardcover-key",
+  "sd-autolock",
+  "sd-tag-links",
+  "sd-tags-datalist",
+  "sd-tags-suggestions",
 ]) {
   assert.ok(indexHtml.includes(`id="${id}"`), `web/index.html missing #${id}`);
 }
@@ -63,6 +68,12 @@ for (const needle of [
   "safeHttpUrl(cand.cover_url)",
   'img.referrerPolicy = "no-referrer"',
   "Kindle accepts only EPUB, PDF, and FB2",
+  'params.set("isbn", isbn)',
+  "mm-cur-val",
+  "mm-cand-val",
+  "sd-autolock",
+  "meta-filter-link",
+  "Personal tags:",
 ]) {
   assert.ok(appJs.includes(needle), `web/app.js missing wiring: ${needle}`);
 }

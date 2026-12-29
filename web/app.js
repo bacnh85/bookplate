@@ -239,13 +239,24 @@ const EXT_GROUPS = { all: null, books: ["epub", "mobi", "azw", "azw3", "prc", "f
 const FILTER_NAMES = { all: "All", books: "Books", pdf: "PDFs", cbz: "Comics" };
 const STATUS_NAMES = { want: "Want to read", reading: "Reading", read: "Read", dnf: "Did not finish" };
 let metaFilter = null;  // null = any; "want" | "reading" | "read" | "dnf" | "rated"
+let tagFilter = null;   // exact Personal Tag filter
+let langFilter = null;  // exact language filter
+let categoryFilter = null; // category filter
+let seriesFilter = null;   // exact series filter
+let personalTags = [];     // [{tag, count}] from GET /api/tags
+let currentCollectionData = null;
+let smartShelfSortOverride = null; // {sort, dir} temporary override for active smart shelf view
+let wishlistCache = [];
 
 const adopted = new Set();  // legacy localStorage progress already offered to the server
 
 let selectMode = false;
 const selectedIds = new Set();
+function isBulkEligible() {
+  return ["library", "collection", "smart_shelf", "author"].includes(currentView) && metaFilter !== "series";
+}
 function updateBulkBar() {
-  const eligible = currentView === "library" && metaFilter !== "series";
+  const eligible = isBulkEligible();
   $("#bulk-toggle").hidden = !eligible;
   if (!eligible && selectMode) { selectMode = false; selectedIds.clear(); }
   const showBar = selectMode && eligible;
@@ -257,6 +268,141 @@ function updateBulkBar() {
   $("#bulk-status").disabled = none;
   $("#bulk-col").disabled = none;
   $("#bulk-del").disabled = none;
+  const colRm = $("#bulk-col-remove");
+  if (colRm) {
+    const canRmCol = currentView === "collection" && !!(currentCollectionData?.own || currentCollectionData?.can_edit);
+    colRm.hidden = !canRmCol;
+    colRm.disabled = none || !canRmCol;
+  }
+  const tagAdd = $("#bulk-tag-add");
+  if (tagAdd) tagAdd.disabled = none;
+  const tagRm = $("#bulk-tag-remove");
+  if (tagRm) tagRm.disabled = none;
+  const remeta = $("#bulk-remeta");
+  if (remeta) remeta.disabled = none;
+  const grp = $("#bulk-group");
+  if (grp) grp.disabled = selectedIds.size < 2;
+}
+
+function bookMatchesQuery(b, rawQ) {
+  const q = (rawQ || "").trim().toLowerCase();
+  if (!q) return true;
+  const terms = q.split(/\s+/).filter(Boolean);
+  const hay = [
+    b.title, b.authors, b.categories, b.series, b.isbn, b.description,
+    b.language, b.year, b.ext, b.tags, b.review,
+  ].filter((v) => v != null && v !== "").join(" ").toLowerCase();
+  return terms.every((t) => hay.includes(t));
+}
+
+function bookHasExactTag(b, tag) {
+  if (!tag) return true;
+  const target = tag.trim().toLowerCase();
+  return String(b.tags || "")
+    .split(",")
+    .map((t) => t.trim().toLowerCase())
+    .filter(Boolean)
+    .includes(target);
+}
+
+function updateSearchScopeUI() {
+  const input = $("#search");
+  const bar = $("#search-scope-bar");
+  const lbl = $("#search-scope-label");
+  if (!bar || !lbl || !input) return;
+  const q = input.value.trim();
+  let scopeName = "";
+  if (currentView === "collection" && currentCollectionData?.name) scopeName = currentCollectionData.name;
+  else if (currentView === "smart_shelf" && currentSmartShelfData?.name) scopeName = currentSmartShelfData.name;
+  else if (currentView === "wishlist") scopeName = "Wishlist";
+  else if (currentView === "library") {
+    if (shelfFilter && FILTER_NAMES[shelfFilter]) scopeName = FILTER_NAMES[shelfFilter];
+    else if (tagFilter) scopeName = `Tag: ${tagFilter}`;
+    else if (categoryFilter) scopeName = `Category: ${categoryFilter}`;
+    else if (langFilter) scopeName = `Language: ${langFilter}`;
+    else if (seriesFilter) scopeName = `Series: ${seriesFilter}`;
+  }
+  if (currentView === "collection" && currentCollectionData?.name) input.placeholder = `Search ${currentCollectionData.name}`;
+  else if (currentView === "smart_shelf" && currentSmartShelfData?.name) input.placeholder = `Search ${currentSmartShelfData.name}`;
+  else if (currentView === "wishlist") input.placeholder = "Search wishlist";
+  else input.placeholder = "Search library";
+  const showBar = !!scopeName && (!!q || currentView === "library" && (!!tagFilter || !!categoryFilter || !!langFilter || !!seriesFilter));
+  bar.hidden = !showBar;
+  if (showBar) lbl.textContent = q ? `Searching “${q}” in ${scopeName}` : `Filtered by ${scopeName}`;
+}
+
+async function loadPersonalTags() {
+  try {
+    const rows = await api("/api/tags");
+    personalTags = Array.isArray(rows) ? rows : [];
+  } catch { return; }
+  renderTagChips();
+  renderSdTagSuggestions();
+}
+
+function renderTagChips() {
+  const wrap = $("#tag-chips");
+  if (!wrap) return;
+  const show = currentView === "library" && metaFilter !== "series" && personalTags.length > 0;
+  wrap.hidden = !show;
+  if (!show) return;
+  wrap.innerHTML = "";
+  const lbl = document.createElement("span");
+  lbl.className = "chip-label result-sub";
+  lbl.textContent = "Personal tags:";
+  wrap.append(lbl);
+  for (const t of personalTags.slice(0, 24)) {
+    const chip = document.createElement("button");
+    chip.type = "button";
+    const active = tagFilter && tagFilter.toLowerCase() === t.tag.toLowerCase();
+    chip.className = "chip" + (active ? " active" : "");
+    chip.textContent = `${t.tag} (${t.count})`;
+    chip.onclick = () => {
+      tagFilter = active ? null : t.tag;
+      categoryFilter = null; langFilter = null; seriesFilter = null;
+      renderTagChips();
+      loadShelf($("#search").value);
+    };
+    wrap.append(chip);
+  }
+}
+
+function renderSdTagSuggestions() {
+  const dl = $("#sd-tags-datalist");
+  if (dl) {
+    dl.innerHTML = "";
+    for (const t of personalTags) {
+      const opt = document.createElement("option");
+      opt.value = t.tag;
+      dl.append(opt);
+    }
+  }
+  const box = $("#sd-tags-suggestions");
+  if (!box) return;
+  box.innerHTML = "";
+  box.hidden = !personalTags.length;
+  if (!personalTags.length) return;
+  const curSet = new Set(
+    String($("#sd-tags")?.value || "").split(",").map((x) => x.trim().toLowerCase()).filter(Boolean)
+  );
+  for (const t of personalTags.slice(0, 16)) {
+    const chip = document.createElement("button");
+    chip.type = "button";
+    const on = curSet.has(t.tag.toLowerCase());
+    chip.className = "chip" + (on ? " active" : "");
+    chip.textContent = t.tag;
+    chip.onclick = () => {
+      const input = $("#sd-tags");
+      if (!input) return;
+      const list = input.value.split(",").map((x) => x.trim()).filter(Boolean);
+      const idx = list.findIndex((x) => x.toLowerCase() === t.tag.toLowerCase());
+      if (idx >= 0) list.splice(idx, 1);
+      else list.push(t.tag);
+      input.value = list.join(", ");
+      renderSdTagSuggestions();
+    };
+    box.append(chip);
+  }
 }
 
 function bookTile(b) {
@@ -356,7 +502,7 @@ async function loadShelf(q = "", resetLimit = true) {
   let books = [];
   let totalHdr = null;
   const grpParam = groupEditions ? "&group_editions=1" : "";
-  const serverPaged = !q.trim() && !shelfFilter && !metaFilter && shelfSort === "recent" && shelfSortDir === "desc";
+  const serverPaged = !q.trim() && !shelfFilter && !metaFilter && !tagFilter && !langFilter && !categoryFilter && !seriesFilter && shelfSort === "recent" && shelfSortDir === "desc";
   if (serverPaged) {
     const r = await transport.fetchRaw(`/api/books?limit=${shelfShownCount}&offset=0${grpParam}`);
     if (!r.ok) throw new Error(r.statusText);
@@ -375,12 +521,25 @@ async function loadShelf(q = "", resetLimit = true) {
     if (metaFilter === "offline") return offlineIds.has(b.id);
     return b.status === metaFilter;
   });
+  if (tagFilter) filtered = filtered.filter((b) => bookHasExactTag(b, tagFilter));
+  if (langFilter) filtered = filtered.filter((b) => (b.language || "").toLowerCase() === langFilter.toLowerCase());
+  if (categoryFilter) filtered = filtered.filter((b) =>
+    String(b.categories || "").split(",").map((c) => c.trim().toLowerCase()).includes(categoryFilter.toLowerCase()));
+  if (seriesFilter) filtered = filtered.filter((b) => (b.series || "").toLowerCase() === seriesFilter.toLowerCase());
   sortBooks(filtered);
   const totalCount = serverPaged && totalHdr != null ? totalHdr : filtered.length;
   const visible = serverPaged ? filtered : filtered.slice(0, shelfShownCount);
   const visIds = new Set(visible.map((x) => x.id));
   for (const id of [...selectedIds]) if (!visIds.has(id)) selectedIds.delete(id);
-  $("#library-title").textContent = FILTER_NAMES[shelfFilter] || "All";
+  $("#library-title").textContent = tagFilter
+    ? `Tag: ${tagFilter}`
+    : categoryFilter
+      ? `Category: ${categoryFilter}`
+      : langFilter
+        ? `Language: ${langFilter}`
+        : seriesFilter
+          ? `Series: ${seriesFilter}`
+          : (FILTER_NAMES[shelfFilter] || "All");
   $("#library-count").textContent = totalCount ? `${totalCount} item${totalCount > 1 ? "s" : ""}` : "";
   $("#shelf-empty").innerHTML = q ? `No results for “${esc(q)}”.`
     : `Nothing here yet.<small>Add books, or use the Book Store to pull them from Z-Library.</small>`;
@@ -395,6 +554,8 @@ async function loadShelf(q = "", resetLimit = true) {
     more.onclick = () => { shelfShownCount += PAGE_LIMIT; loadShelf(q, false); };
     $("#grid").append(more);
   }
+  renderTagChips();
+  updateSearchScopeUI();
   updateBulkBar();
 }
 
@@ -451,8 +612,13 @@ function sortBooks(books) {
 }
 $("#sort-btn").onclick = (e) => openMenu(
   Object.keys(SORT_NAMES).map((key) => ({
-    label: (shelfSort === key ? "✓ " : "") + SORT_NAMES[key],
+    label: ((currentView === "smart_shelf" ? (smartShelfSortOverride?.sort ?? currentSmartShelfData?.sort_by) : shelfSort) === key ? "✓ " : "") + SORT_NAMES[key],
     fn: () => {
+      if (currentView === "smart_shelf") {
+        smartShelfSortOverride = { sort: key, dir: DEFAULT_DIRS[key] || "asc" };
+        rerenderView();
+        return;
+      }
       shelfSort = key;
       shelfSortDir = DEFAULT_DIRS[key] || "asc";
       try { localStorage.setItem("shelfSort", shelfSort); } catch { /* blocked: session-only sort */ }
@@ -462,6 +628,13 @@ $("#sort-btn").onclick = (e) => openMenu(
     },
   })), e.currentTarget);
 $("#sort-dir-btn").onclick = () => {
+  if (currentView === "smart_shelf") {
+    const curDir = smartShelfSortOverride?.dir || DEFAULT_DIRS[currentSmartShelfData?.sort_by] || "desc";
+    const curSort = smartShelfSortOverride?.sort || currentSmartShelfData?.sort_by || "recent";
+    smartShelfSortOverride = { sort: curSort, dir: curDir === "desc" ? "asc" : "desc" };
+    rerenderView();
+    return;
+  }
   shelfSortDir = shelfSortDir === "desc" ? "asc" : "desc";
   lsSet("shelfSortDir", shelfSortDir);
   updateSortDirBtn();
@@ -493,6 +666,74 @@ $("#bulk-status").onchange = async (e) => {
   } catch (err) { toast(err.message, "error"); }
 };
 $("#bulk-col").onclick = () => { if (selectedIds.size) openBulkCollectionDialog([...selectedIds]); };
+$("#bulk-col-remove")?.addEventListener("click", async () => {
+  if (!selectedIds.size || currentView !== "collection" || currentCollectionId == null) return;
+  try {
+    const out = await api("/api/books/bulk", {
+      method: "POST",
+      json: { book_ids: [...selectedIds], action: "collection_remove", collection_id: currentCollectionId },
+    });
+    selectedIds.clear();
+    toast(`Removed ${out.affected} book${out.affected === 1 ? "" : "s"} from collection`, "ok");
+    loadCollections();
+    rerenderView();
+    updateBulkBar();
+  } catch (err) { toast(err.message, "error"); }
+});
+$("#bulk-tag-add")?.addEventListener("click", async () => {
+  if (!selectedIds.size) return;
+  const tag = await promptDialog("Add Personal Tag (comma-separated)");
+  if (!tag) return;
+  try {
+    const out = await api("/api/books/bulk", {
+      method: "POST",
+      json: { book_ids: [...selectedIds], action: "tag_add", tag },
+    });
+    toast(`Tagged ${out.affected} book${out.affected === 1 ? "" : "s"}`, "ok");
+    loadPersonalTags();
+    rerenderView();
+  } catch (err) { toast(err.message, "error"); }
+});
+$("#bulk-tag-remove")?.addEventListener("click", async () => {
+  if (!selectedIds.size) return;
+  const tag = await promptDialog("Remove Personal Tag (comma-separated)");
+  if (!tag) return;
+  try {
+    const out = await api("/api/books/bulk", {
+      method: "POST",
+      json: { book_ids: [...selectedIds], action: "tag_remove", tag },
+    });
+    toast(`Removed tag from ${out.affected} book${out.affected === 1 ? "" : "s"}`, "ok");
+    loadPersonalTags();
+    rerenderView();
+  } catch (err) { toast(err.message, "error"); }
+});
+$("#bulk-remeta")?.addEventListener("click", async () => {
+  if (!selectedIds.size) return;
+  if (!(await confirmDialog("Re-fetch metadata", `Re-fetch metadata for ${selectedIds.size} selected book${selectedIds.size === 1 ? "" : "s"}? Locked fields are preserved.`, "Re-fetch"))) return;
+  try {
+    const out = await api("/api/books/bulk", {
+      method: "POST",
+      json: { book_ids: [...selectedIds], action: "remetadata" },
+    });
+    toast(`Refreshed metadata for ${out.affected} book${out.affected === 1 ? "" : "s"}`, "ok");
+    rerenderView();
+  } catch (err) { toast(err.message, "error"); }
+});
+$("#bulk-group")?.addEventListener("click", async () => {
+  if (selectedIds.size < 2) return;
+  try {
+    const out = await api("/api/books/bulk", {
+      method: "POST",
+      json: { book_ids: [...selectedIds], action: "group" },
+    });
+    selectedIds.clear();
+    selectMode = false;
+    toast(`Linked ${out.affected} edition${out.affected === 1 ? "" : "s"}`, "ok");
+    rerenderView();
+    updateBulkBar();
+  } catch (err) { toast(err.message, "error"); }
+});
 $("#bulk-del").onclick = async () => {
   if (!selectedIds.size) return;
   const n = selectedIds.size;
@@ -670,6 +911,7 @@ async function loadAuthorHub() {
     sec.append(grid);
     box.append(sec);
   }
+  updateBulkBar();
 }
 
 let seriesSeq = 0;
@@ -873,14 +1115,31 @@ function bookMenuItems(b) {
 }
 
 let searchTimer;
-$("#search").oninput = (e) => {
+$("#search").oninput = () => {
   clearTimeout(searchTimer);
   searchTimer = setTimeout(() => {
-    shelfFilter = null;  // search spans the whole library
+    const trashDlg = $("#trash-dialog");
+    if (trashDlg?.open) {
+      if ($("#trash-search")) $("#trash-search").value = $("#search").value;
+      renderTrashRows();
+      return;
+    }
+    if (currentView === "collection") { loadCollection(); return; }
+    if (currentView === "smart_shelf") { loadSmartShelf(); return; }
+    if (currentView === "wishlist") { renderWishlist(); return; }
     if (metaFilter === "series" || metaFilter === "authors") metaFilter = null;
     show("library", null, true);  // keepDrawer: don't yank the drawer out from under typing fingers
   }, 250);
 };
+$("#search-entire-btn")?.addEventListener("click", () => {
+  shelfFilter = null;
+  tagFilter = null;
+  langFilter = null;
+  categoryFilter = null;
+  seriesFilter = null;
+  if (metaFilter === "series" || metaFilter === "authors") metaFilter = null;
+  show("library", null, true);
+});
 
 /* ---------- shelf download (streamed with progress) ---------- */
 async function downloadBook(btn, b, embedMeta = false) {
@@ -1478,8 +1737,9 @@ function syncHash(view) {
 
 function updateSidebarActive() {
   document.querySelectorAll(".side-link").forEach((b) => {
+    const isSeriesBtn = b.dataset.meta === "series";
     const on = b.dataset.view === currentView
-      && (currentView !== "library" || b.dataset.filter === (shelfFilter || "all"))
+      && (currentView !== "library" || (isSeriesBtn ? metaFilter === "series" : (metaFilter !== "series" && b.dataset.filter === (shelfFilter || "all"))))
       && (currentView !== "collection" || +b.dataset.cid === currentCollectionId)
       && (currentView !== "smart_shelf" || +b.dataset.ssid === currentSmartShelfId);
     b.classList.toggle("active", on);
@@ -1489,7 +1749,9 @@ function updateSidebarActive() {
 function show(view, collectionId = null, keepDrawer = false, fromHash = false) {
   if (!keepDrawer) setDrawer(false);
   if (view !== "library" && view !== "authors" && (metaFilter === "series" || metaFilter === "authors")) metaFilter = null;
-  if (view !== "library" && selectMode) { selectMode = false; selectedIds.clear(); }
+  if (view !== currentView && selectMode) { selectMode = false; selectedIds.clear(); }
+  if (view === "smart_shelf" && collectionId != null && collectionId !== currentSmartShelfId) smartShelfSortOverride = null;
+  if (view !== "smart_shelf") smartShelfSortOverride = null;
   currentView = view;
   document.body.classList.toggle("view-store", view === "store");
   if (view === "collection" && collectionId != null) currentCollectionId = collectionId;
@@ -1504,15 +1766,17 @@ function show(view, collectionId = null, keepDrawer = false, fromHash = false) {
   $("#series-groups").hidden = !isSeries;
   $("#author-groups").hidden = !isAuthors;
   $("#author-hub").hidden = !isAuthor;
-  $("#library-view-actions").hidden = isAuthors || isAuthor;
-  $("#sort-btn").hidden = view === "smart_shelf";
-  $("#sort-dir-btn").hidden = view === "smart_shelf";
+  $("#library-view-actions").hidden = isAuthors;
+  $("#sort-btn").hidden = isAuthor;
+  $("#sort-dir-btn").hidden = isAuthor;
   const grpBtn = $("#group-editions-btn");
   if (grpBtn) grpBtn.hidden = view !== "library" || isSeries || isAuthors;
   $("#collection-actions").hidden = view !== "collection";
   $("#smart-shelf-actions").hidden = view !== "smart_shelf";
   $("#author-actions").hidden = !isAuthor;
   $("#meta-chips").hidden = view !== "library" && !isAuthors;
+  renderTagChips();
+  updateSearchScopeUI();
   updateBulkBar();
   if (!fromHash) syncHash(view);
   if (view === "library" || isAuthors) renderMetaChips();
@@ -1595,8 +1859,11 @@ function rerenderView() {
 document.querySelectorAll(".side-link[data-view]").forEach((b) => {
   b.onclick = () => {
     if (b.dataset.view === "library") {
-      shelfFilter = b.dataset.filter === "all" ? null : b.dataset.filter;
-      if (metaFilter === "series" || metaFilter === "authors") metaFilter = null;
+      shelfFilter = b.dataset.filter === "all" || !b.dataset.filter ? null : b.dataset.filter;
+      tagFilter = null; langFilter = null; categoryFilter = null; seriesFilter = null;
+      metaFilter = b.dataset.meta === "series" ? "series" : null;
+    } else if (b.dataset.view === "authors") {
+      metaFilter = "authors";
     }
     show(b.dataset.view, b.dataset.cid ? +b.dataset.cid : null);
   };
@@ -1663,21 +1930,27 @@ async function loadCollections() {
 async function loadCollection() {
   try {
     const c = await api(`/api/collections/${currentCollectionId}`);
+    currentCollectionData = c;
     const isOwn = !!c.own;
     $("#collection-share").hidden = !isOwn;
     $("#collection-rename").hidden = !isOwn;
     $("#collection-delete").hidden = !isOwn;
     const leaveBtn = $("#collection-leave");
     if (leaveBtn) leaveBtn.hidden = isOwn;
-    const books = c.books.slice();
+    const q = $("#search").value.trim();
+    const books = c.books.filter((b) => bookMatchesQuery(b, q));
     sortBooks(books);
     $("#library-title").textContent = c.name;
-    const countTxt = c.books.length ? `${c.books.length} item${c.books.length > 1 ? "s" : ""}` : "";
+    const countTxt = books.length ? `${books.length} item${books.length > 1 ? "s" : ""}` : "";
     const sharedTxt = !isOwn && c.shared_by ? `Shared by ${c.shared_by}` : "";
     $("#library-count").textContent = [countTxt, sharedTxt].filter(Boolean).join(" · ");
-    $("#shelf-empty").innerHTML = `No books in this collection.<small>Use the ⋯ menu on a book cover to add it.</small>`;
-    $("#shelf-empty").hidden = !!c.books.length;
+    $("#shelf-empty").innerHTML = q
+      ? `No results for “${esc(q)}” in ${esc(c.name)}.`
+      : `No books in this collection.<small>Use the ⋯ menu on a book cover to add it.</small>`;
+    $("#shelf-empty").hidden = !!books.length;
     fillTiles($("#grid"), books);
+    updateSearchScopeUI();
+    updateBulkBar();
   } catch {  // deleted elsewhere or not ours — fall back to All
     show("library");
   }
@@ -1947,7 +2220,14 @@ let editingSmartShelfId = null;
 let ssPreviewTimer = null;
 let ssPreviewSeq = 0;
 
+const SS_FORMATS = ["epub", "pdf", "cbz", "mobi", "azw3", "azw", "fb2", "prc"];
+const SS_NO_VALUE_OPS = new Set(["is_set", "is_empty"]);
 const SS_FIELDS = {
+  title: {
+    label: "Title",
+    ops: [["contains", "contains"], ["not_contains", "does not contain"], ["eq", "is"], ["is_empty", "is empty"]],
+    kind: "text", placeholder: "Title text",
+  },
   status: {
     label: "Reading status",
     ops: [["eq", "is"], ["neq", "is not"]],
@@ -1956,32 +2236,33 @@ const SS_FIELDS = {
   },
   rating: {
     label: "Rating (0–5)",
-    ops: [["gte", "≥"], ["lte", "≤"], ["eq", "="], ["gt", ">"], ["lt", "<"]],
+    ops: [["gte", "≥"], ["lte", "≤"], ["eq", "="], ["gt", ">"], ["lt", "<"], ["is_set", "has rating"], ["is_empty", "unrated"]],
     kind: "number", min: 0, max: 5, step: 0.5, placeholder: "4",
   },
   ext: {
     label: "Format",
-    ops: [["eq", "is"], ["in", "in list"]],
-    kind: "text", placeholder: "epub (or epub, pdf)",
+    ops: [["eq", "is"], ["in", "in formats"]],
+    kind: "format",
+    options: SS_FORMATS.map((f) => [f, f.toUpperCase()]),
   },
   language: {
     label: "Language",
-    ops: [["eq", "is"], ["contains", "contains"]],
+    ops: [["eq", "is"], ["neq", "is not"], ["contains", "contains"], ["not_contains", "does not contain"], ["is_set", "is set"], ["is_empty", "is empty"]],
     kind: "text", placeholder: "en",
   },
   authors: {
     label: "Author",
-    ops: [["contains", "contains"]],
+    ops: [["contains", "contains"], ["not_contains", "does not contain"], ["is_set", "is set"], ["is_empty", "is empty"]],
     kind: "text", placeholder: "Author name",
   },
   categories: {
     label: "Categories",
-    ops: [["contains", "contains"]],
+    ops: [["contains", "contains"], ["not_contains", "does not contain"], ["is_set", "is set"], ["is_empty", "is empty"]],
     kind: "text", placeholder: "Science Fiction",
   },
   series: {
     label: "Series",
-    ops: [["contains", "contains"], ["is_set", "is set"], ["is_empty", "is empty"]],
+    ops: [["contains", "contains"], ["not_contains", "does not contain"], ["is_set", "is set"], ["is_empty", "is empty"]],
     kind: "text", placeholder: "Series name",
   },
   year: {
@@ -2000,9 +2281,41 @@ const SS_FIELDS = {
     kind: "number", min: 0, max: 36500, step: 1, placeholder: "30",
   },
   tags: {
-    label: "Tags",
-    ops: [["contains", "contains"]],
+    label: "Personal tags",
+    ops: [["eq", "has exact tag"], ["neq", "missing exact tag"], ["contains", "contains"], ["not_contains", "does not contain"], ["is_set", "is set"], ["is_empty", "is empty"]],
     kind: "text", placeholder: "tag",
+  },
+  ownership: {
+    label: "Ownership",
+    ops: [["eq", "is"], ["neq", "is not"]],
+    kind: "select",
+    options: [["owned", "Owned on my shelf"], ["shared", "Shared with me"]],
+  },
+  in_collection: {
+    label: "In collection",
+    ops: [["is_set", "in any collection"], ["is_empty", "not in any collection"], ["eq", "in collection"], ["neq", "not in collection"]],
+    kind: "text", placeholder: "Collection name or ID",
+  },
+  has_highlights: {
+    label: "Has highlights",
+    ops: [["eq", "is"]],
+    kind: "select",
+    options: [["true", "Yes"], ["false", "No"]],
+  },
+  reread_count: {
+    label: "Re-read count",
+    ops: [["gte", "≥"], ["lte", "≤"], ["eq", "="], ["gt", ">"], ["lt", "<"]],
+    kind: "number", min: 0, max: 1000, step: 1, placeholder: "1",
+  },
+  started_at: {
+    label: "Started date",
+    ops: [["gte", "on or after"], ["lte", "on or before"], ["eq", "on"], ["is_set", "is set"], ["is_empty", "is empty"]],
+    kind: "date",
+  },
+  finished_at: {
+    label: "Finished date",
+    ops: [["gte", "on or after"], ["lte", "on or before"], ["eq", "on"], ["is_set", "is set"], ["is_empty", "is empty"]],
+    kind: "date",
   },
 };
 
@@ -2055,12 +2368,32 @@ async function loadSmartShelf() {
   try {
     const s = await api(`/api/smart-shelves/${currentSmartShelfId}/books`);
     currentSmartShelfData = s;
-    const books = s.books.slice();
+    const q = $("#search").value.trim();
+    const books = s.books.filter((b) => bookMatchesQuery(b, q));
+    if (smartShelfSortOverride) {
+      const prevSort = shelfSort, prevDir = shelfSortDir;
+      shelfSort = smartShelfSortOverride.sort;
+      shelfSortDir = smartShelfSortOverride.dir;
+      sortBooks(books);
+      shelfSort = prevSort;
+      shelfSortDir = prevDir;
+      const btn = $("#sort-dir-btn");
+      if (btn) btn.textContent = smartShelfSortOverride.dir === "desc" ? "↓" : "↑";
+    } else {
+      const btn = $("#sort-dir-btn");
+      if (btn) btn.textContent = (DEFAULT_DIRS[s.sort_by] || "desc") === "desc" ? "↓" : "↑";
+    }
     $("#library-title").textContent = s.name;
-    $("#library-count").textContent = books.length ? `${books.length} item${books.length > 1 ? "s" : ""}` : "";
-    $("#shelf-empty").innerHTML = `No books match these rules.<small>Click "Edit Rules" to adjust the criteria.</small>`;
+    const overrideTxt = smartShelfSortOverride ? `Sorted by ${SORT_NAMES[smartShelfSortOverride.sort] || smartShelfSortOverride.sort} (temporary)` : "";
+    const countTxt = books.length ? `${books.length} item${books.length > 1 ? "s" : ""}` : "";
+    $("#library-count").textContent = [countTxt, overrideTxt].filter(Boolean).join(" · ");
+    $("#shelf-empty").innerHTML = q
+      ? `No results for “${esc(q)}” in ${esc(s.name)}.`
+      : `No books match these rules.<small>Click "Edit Rules" to adjust the criteria.</small>`;
     $("#shelf-empty").hidden = !!books.length;
     fillTiles($("#grid"), books);
+    updateSearchScopeUI();
+    updateBulkBar();
   } catch {
     show("library");
   }
@@ -2096,23 +2429,37 @@ function buildRuleRow(initial = { field: "status", op: "eq", value: "unset" }) {
 
   function syncValVisibility() {
     if (!valEl) return;
-    const hideVal = fieldSel.value === "series" && (opSel.value === "is_set" || opSel.value === "is_empty");
+    const hideVal = SS_NO_VALUE_OPS.has(opSel.value);
     valEl.hidden = hideVal;
   }
 
-  function rebuildOpsAndVal(initOp = null, initVal = null) {
+  function buildValControl(initVal = null) {
     const def = SS_FIELDS[fieldSel.value];
-    opSel.innerHTML = "";
-    for (const [ok, ol] of def.ops) {
-      const o = document.createElement("option");
-      o.value = ok;
-      o.textContent = ol;
-      opSel.append(o);
-    }
-    if (initOp && def.ops.some(([k]) => k === initOp)) opSel.value = initOp;
-
     if (valEl) valEl.remove();
-    if (def.kind === "select") {
+    if (def.kind === "format" && opSel.value === "in") {
+      valEl = document.createElement("div");
+      valEl.className = "ss-rule-val ss-format-picker";
+      const chosen = new Set(
+        Array.isArray(initVal)
+          ? initVal.map((x) => String(x).toLowerCase())
+          : String(initVal || "").split(",").map((x) => x.trim().toLowerCase()).filter(Boolean)
+      );
+      for (const [vk, vl] of def.options) {
+        const lbl = document.createElement("label");
+        lbl.className = "ss-fmt-opt";
+        const cb = document.createElement("input");
+        cb.type = "checkbox";
+        cb.value = vk;
+        cb.checked = chosen.has(vk);
+        cb.addEventListener("change", scheduleSmartPreview);
+        lbl.append(cb, document.createTextNode(vl));
+        valEl.append(lbl);
+      }
+      row.insertBefore(valEl, rmBtn);
+      syncValVisibility();
+      return;
+    }
+    if (def.kind === "select" || def.kind === "format") {
       valEl = document.createElement("select");
       for (const [vk, vl] of def.options) {
         const o = document.createElement("option");
@@ -2120,12 +2467,12 @@ function buildRuleRow(initial = { field: "status", op: "eq", value: "unset" }) {
         o.textContent = vl;
         valEl.append(o);
       }
-      if (initVal != null && def.options.some(([k]) => k === String(initVal))) {
-        valEl.value = String(initVal);
+      if (initVal != null && def.options.some(([k]) => k === String(initVal).toLowerCase())) {
+        valEl.value = String(initVal).toLowerCase();
       }
     } else {
       valEl = document.createElement("input");
-      valEl.type = def.kind === "number" ? "number" : "text";
+      valEl.type = def.kind === "number" ? "number" : (def.kind === "date" ? "date" : "text");
       if (def.min != null) valEl.min = String(def.min);
       if (def.max != null) valEl.max = String(def.max);
       if (def.step != null) valEl.step = String(def.step);
@@ -2142,8 +2489,25 @@ function buildRuleRow(initial = { field: "status", op: "eq", value: "unset" }) {
     syncValVisibility();
   }
 
+  function rebuildOpsAndVal(initOp = null, initVal = null) {
+    const def = SS_FIELDS[fieldSel.value];
+    opSel.innerHTML = "";
+    for (const [ok, ol] of def.ops) {
+      const o = document.createElement("option");
+      o.value = ok;
+      o.textContent = ol;
+      opSel.append(o);
+    }
+    if (initOp && def.ops.some(([k]) => k === initOp)) opSel.value = initOp;
+    buildValControl(initVal);
+  }
+
   fieldSel.onchange = () => { rebuildOpsAndVal(); scheduleSmartPreview(); };
-  opSel.onchange = () => { syncValVisibility(); scheduleSmartPreview(); };
+  opSel.onchange = () => {
+    if (SS_FIELDS[fieldSel.value]?.kind === "format") buildValControl();
+    else syncValVisibility();
+    scheduleSmartPreview();
+  };
 
   row.append(fieldSel, opSel, rmBtn);
   rebuildOpsAndVal(initial.op, initial.value);
@@ -2157,8 +2521,17 @@ function collectSmartRules(strict = false) {
     const op = row.querySelector(".ss-rule-op").value;
     const valEl = row.querySelector(".ss-rule-val");
     const def = SS_FIELDS[field];
-    if (field === "series" && (op === "is_set" || op === "is_empty")) {
+    if (SS_NO_VALUE_OPS.has(op)) {
       rules.push({ field, op });
+      continue;
+    }
+    if (field === "ext" && op === "in" && valEl?.classList.contains("ss-format-picker")) {
+      const list = [...valEl.querySelectorAll("input[type=checkbox]:checked")].map((cb) => cb.value.toLowerCase());
+      if (!list.length) {
+        if (strict) throw new Error("Please select at least one format.");
+        continue;
+      }
+      rules.push({ field, op, value: list });
       continue;
     }
     const raw = (valEl?.value ?? "").trim();
@@ -2173,6 +2546,8 @@ function collectSmartRules(strict = false) {
         continue;
       }
       rules.push({ field, op, value: num });
+    } else if (field === "has_highlights") {
+      rules.push({ field, op, value: raw === "true" });
     } else if (field === "ext" && op === "in") {
       const list = raw.split(",").map((x) => x.trim().toLowerCase()).filter(Boolean);
       if (!list.length) {
@@ -2190,6 +2565,7 @@ function collectSmartRules(strict = false) {
 async function runSmartPreview() {
   const seq = ++ssPreviewSeq;
   const el = $("#ss-preview-count");
+  const listEl = $("#ss-preview-list");
   let rules;
   try { rules = collectSmartRules(false); } catch { return; }
   try {
@@ -2199,8 +2575,27 @@ async function runSmartPreview() {
     });
     if (seq !== ssPreviewSeq) return;
     el.textContent = `${res.count} matching book${res.count === 1 ? "" : "s"}`;
+    if (listEl) {
+      const books = Array.isArray(res.books) ? res.books : [];
+      listEl.innerHTML = "";
+      listEl.hidden = !books.length;
+      for (const b of books) {
+        const item = document.createElement("div");
+        item.className = "ss-preview-item";
+        const t = document.createElement("strong");
+        t.textContent = b.title || "Untitled";
+        const m = document.createElement("span");
+        m.className = "result-sub";
+        m.textContent = [b.authors, (b.ext || "").toUpperCase(), b.year || ""].filter(Boolean).join(" · ");
+        item.append(t, m);
+        listEl.append(item);
+      }
+    }
   } catch (err) {
-    if (seq === ssPreviewSeq) el.textContent = err.message;
+    if (seq === ssPreviewSeq) {
+      el.textContent = err.message;
+      if (listEl) { listEl.innerHTML = ""; listEl.hidden = true; }
+    }
   }
 }
 
@@ -2623,8 +3018,82 @@ function populateSd(b) {
     };
     sdAuthors.append(btn);
   });
-  const bits = [(b.ext || "").toUpperCase(), b.size ? fmtBytes(b.size) : "", b.isbn ? `ISBN ${b.isbn}` : "", b.language || ""].filter(Boolean);
-  $("#sd-facts").textContent = bits.join(" · ");
+  const factsEl = $("#sd-facts");
+  factsEl.innerHTML = "";
+  const appendSep = () => { if (factsEl.childNodes.length) factsEl.append(document.createTextNode(" · ")); };
+  if (b.ext) factsEl.append(document.createTextNode(String(b.ext).toUpperCase()));
+  if (b.size) { appendSep(); factsEl.append(document.createTextNode(fmtBytes(b.size))); }
+  if (b.isbn) { appendSep(); factsEl.append(document.createTextNode(`ISBN ${b.isbn}`)); }
+  if (b.language) {
+    appendSep();
+    const langBtn = document.createElement("button");
+    langBtn.type = "button";
+    langBtn.className = "meta-filter-link";
+    langBtn.textContent = b.language;
+    langBtn.title = `Filter shelf by language: ${b.language}`;
+    langBtn.onclick = () => {
+      $("#shelf-detail-dialog").close();
+      langFilter = b.language; tagFilter = null; categoryFilter = null; seriesFilter = null; metaFilter = null;
+      show("library");
+    };
+    factsEl.append(langBtn);
+  }
+  if (b.series) {
+    appendSep();
+    const serBtn = document.createElement("button");
+    serBtn.type = "button";
+    serBtn.className = "meta-filter-link";
+    serBtn.textContent = `${b.series}${b.series_index != null ? ` #${b.series_index}` : ""}`;
+    serBtn.title = `Filter shelf by series: ${b.series}`;
+    serBtn.onclick = () => {
+      $("#shelf-detail-dialog").close();
+      seriesFilter = b.series; tagFilter = null; langFilter = null; categoryFilter = null; metaFilter = null;
+      show("library");
+    };
+    factsEl.append(serBtn);
+  }
+  const catsList = String(b.categories || "").split(",").map((c) => c.trim()).filter(Boolean);
+  if (catsList.length) {
+    appendSep();
+    catsList.forEach((cat, idx) => {
+      if (idx > 0) factsEl.append(document.createTextNode(", "));
+      const catBtn = document.createElement("button");
+      catBtn.type = "button";
+      catBtn.className = "meta-filter-link";
+      catBtn.textContent = cat;
+      catBtn.title = `Filter shelf by category: ${cat}`;
+      catBtn.onclick = () => {
+        $("#shelf-detail-dialog").close();
+        categoryFilter = cat; tagFilter = null; langFilter = null; seriesFilter = null; metaFilter = null;
+        show("library");
+      };
+      factsEl.append(catBtn);
+    });
+  }
+  const tagLinksEl = $("#sd-tag-links");
+  if (tagLinksEl) {
+    tagLinksEl.innerHTML = "";
+    const tagList = String(b.tags || "").split(",").map((t) => t.trim()).filter(Boolean);
+    tagLinksEl.hidden = !tagList.length;
+    if (tagList.length) {
+      const lbl = document.createElement("span");
+      lbl.className = "result-sub";
+      lbl.textContent = "Personal tags:";
+      tagLinksEl.append(lbl);
+      for (const tg of tagList) {
+        const tb = document.createElement("button");
+        tb.type = "button";
+        tb.className = "chip sd-tag-chip";
+        tb.textContent = tg;
+        tb.onclick = () => {
+          $("#shelf-detail-dialog").close();
+          tagFilter = tg; categoryFilter = null; langFilter = null; seriesFilter = null; metaFilter = null;
+          show("library");
+        };
+        tagLinksEl.append(tb);
+      }
+    }
+  }
   const img = $("#sd-cover");
   img.src = b.cover_ext ? `/api/books/${b.id}/cover?v=${b.cover_v ?? 0}` : "";
   img.hidden = !b.cover_ext;
@@ -2637,6 +3106,7 @@ function populateSd(b) {
   $("#sd-started-at").value = b.started_at || "";
   $("#sd-finished-at").value = b.finished_at || "";
   $("#sd-tags").value = b.tags || "";
+  renderSdTagSuggestions();
   $("#sd-review").value = b.review || "";
   const rc = b.reread_count || 0;
   $("#sd-reread-count").textContent = rc ? `Re-reads: ${rc}` : "Reading log";
@@ -2709,6 +3179,8 @@ $("#sd-journal-form").onsubmit = async (e) => {
     sdBook.tags = out.tags;
     sdBook.review = out.review;
     $("#sd-tags").value = out.tags || "";
+    loadPersonalTags();
+    populateSd(sdBook);
     rerenderView();
     toast("Journal saved", "ok");
   } catch (err) { $("#sd-error").textContent = err.message; }
@@ -2827,19 +3299,41 @@ $("#sd-form").onsubmit = async (e) => {
     isbn: $("#sd-in-isbn").value.trim(),
     description: $("#sd-in-desc").value.trim(),
   };
+  const prevBook = { ...sdBook };
+  const changedFields = [];
+  for (const k of ["title", "authors", "series", "series_index", "categories", "year", "language", "isbn", "description"]) {
+    const oldNorm = prevBook[k] === undefined || prevBook[k] === null ? "" : String(prevBook[k]).trim();
+    const newNorm = payload[k] === undefined || payload[k] === null ? "" : String(payload[k]).trim();
+    if (oldNorm !== newNorm) changedFields.push(k);
+  }
   try {
     const updated = await api(`/api/books/${sdBook.id}`, { method: "PATCH", json: payload });
+    if ($("#sd-autolock")?.checked && changedFields.length) {
+      const nextLocks = [...new Set([...parseLockedFields(prevBook), ...changedFields])];
+      try {
+        const lockOut = await api(`/api/books/${sdBook.id}/locks`, {
+          method: "PUT",
+          json: { locked_fields: nextLocks },
+        });
+        updated.locked_fields_list = lockOut.locked_fields || nextLocks;
+        updated.locked_fields = JSON.stringify(updated.locked_fields_list);
+      } catch {}
+    }
     copySdUserFields(updated, sdBook);
     populateSd(updated);
     rerenderView();
-    toast("Metadata saved", "ok");
+    toast(changedFields.length && $("#sd-autolock")?.checked ? "Metadata saved & edited fields locked" : "Metadata saved", "ok");
   } catch (err) { $("#sd-error").textContent = err.message; }
 };
+$("#sd-tags")?.addEventListener("input", renderSdTagSuggestions);
 $("#sd-remeta").onclick = async () => {
   if (!sdBook) return;
   $("#sd-remeta").disabled = true;
   try {
-    await api(`/api/books/${sdBook.id}/remetadata`, { method: "POST", json: { query: $("#sd-in-title").value.trim() } });
+    const t = $("#sd-in-title").value.trim();
+    const a = $("#sd-in-authors").value.trim();
+    const query = a && t ? `${a} - ${t}` : (t || a);
+    await api(`/api/books/${sdBook.id}/remetadata`, { method: "POST", json: { query } });
     await openShelfDetail(sdBook);
     rerenderView();
     toast("Metadata refreshed", "ok");
@@ -2913,9 +3407,12 @@ function renderMmFields(cand) {
     const titleSpan = document.createElement("span");
     titleSpan.className = "mm-field-key";
     titleSpan.textContent = label + (locked.has(key) ? " (locked)" : "");
+    const curVal = mmBook?.[key];
+    const curStr = curVal === null || curVal === undefined || curVal === "" ? "—" : String(curVal);
     const valSpan = document.createElement("span");
     valSpan.className = "mm-field-val";
-    valSpan.textContent = String(val);
+    const changed = curStr !== String(val);
+    valSpan.innerHTML = `<span class="mm-cur-val">${esc(curStr)}</span><span class="mm-arrow" aria-hidden="true">→</span><span class="mm-cand-val${changed ? " is-diff" : ""}">${esc(String(val))}</span>`;
     row.append(cb, titleSpan, valSpan);
     box.appendChild(row);
   }
@@ -3001,18 +3498,22 @@ function renderMmResults() {
 async function runMetaMatchSearch() {
   if (!mmBook) return;
   const q = $("#mm-query").value.trim();
+  const isbn = ($("#mm-isbn")?.value || "").trim();
   $("#mm-search").disabled = true;
   $("#mm-status").textContent = "Searching Hardcover, Google Books & Open Library…";
   $("#mm-results").innerHTML = "";
   renderMmFields(null);
   try {
-    const qs = q ? `?q=${encodeURIComponent(q)}` : "";
+    const params = new URLSearchParams();
+    if (q) params.set("q", q);
+    if (isbn) params.set("isbn", isbn);
+    const qs = params.toString() ? `?${params.toString()}` : "";
     const out = await api(`/api/books/${mmBook.id}/metadata/candidates${qs}`);
     mmCandidates = out.candidates || [];
     mmSelectedIdx = mmCandidates.length ? 0 : -1;
     $("#mm-status").textContent = mmCandidates.length
       ? `${mmCandidates.length} match${mmCandidates.length === 1 ? "" : "es"} found — select one to choose fields`
-      : "No matches found. Try adjusting the title or author query.";
+      : "No matches found. Try adjusting the title, author, or ISBN query.";
     renderMmResults();
     if (mmSelectedIdx >= 0) renderMmFields(mmCandidates[mmSelectedIdx]);
   } catch (err) {
@@ -3028,6 +3529,7 @@ $("#sd-match-meta").onclick = () => {
   mmCandidates = [];
   mmSelectedIdx = -1;
   $("#mm-query").value = [sdBook.title !== "Unknown title" ? sdBook.title : "", sdBook.authors || ""].filter(Boolean).join(" ").trim();
+  if ($("#mm-isbn")) $("#mm-isbn").value = sdBook.isbn || "";
   $("#meta-match-dialog").showModal();
   runMetaMatchSearch();
 };
@@ -4394,6 +4896,7 @@ async function boot() {
     drainOfflineOutbox();
     loadCollections();
     loadSmartShelves();
+    loadPersonalTags();
     refreshTrashBadge();
     if (sso === "linked" || ssoTab === "sso") {
       show("admin", null, false, true);
@@ -4454,13 +4957,23 @@ $("#wl-cancel-edit")?.addEventListener("click", resetWishlistForm);
 
 async function loadWishlist() {
   $("#wl-error").textContent = "";
-  let items = [];
-  try { items = await api("/api/wishlist"); }
+  try { wishlistCache = await api("/api/wishlist"); }
   catch (err) { $("#wl-error").textContent = err.message; return; }
+  renderWishlist();
+}
+
+function renderWishlist() {
+  const q = currentView === "wishlist" ? $("#search").value.trim().toLowerCase() : "";
+  const items = q
+    ? wishlistCache.filter((it) =>
+        `${it.title || ""} ${it.authors || ""} ${it.series || ""} ${it.isbn || ""} ${it.notes || ""}`.toLowerCase().includes(q)
+      )
+    : wishlistCache;
   $("#wishlist-count").textContent = items.length ? `${items.length} item${items.length === 1 ? "" : "s"}` : "";
   $("#wishlist-empty").hidden = items.length > 0;
   const box = $("#wishlist-list");
   box.innerHTML = "";
+  updateSearchScopeUI();
   for (const it of items) {
     const card = document.createElement("div");
     card.className = "wl-card";

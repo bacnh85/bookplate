@@ -327,10 +327,19 @@ def _compile_rule(rule: Any, idx: int, params: dict[str, Any]) -> str:
         return f"m.status = :{pname}" if op == "eq" else f"(m.status IS NULL OR m.status != :{pname})"
 
     if field == "rating":
+        if op == "is_empty":
+            return "(m.rating IS NULL OR m.rating <= 0)"
+        if op == "is_set":
+            return "(m.rating IS NOT NULL AND m.rating > 0)"
         if op not in _NUM_OPS:
             raise ValidationError(f"invalid op '{op}' for rating")
-        params[pname] = _parse_num(val, "rating", min_v=0.0, max_v=5.0)
-        return f"COALESCE(m.rating, 0) {_NUM_OPS[op]} :{pname}"
+        num = _parse_num(val, "rating", min_v=0.0, max_v=5.0)
+        if op == "eq" and num == 0:
+            return "(m.rating IS NULL OR m.rating = 0)"
+        params[pname] = num
+        if op in ("lte", "lt"):
+            return f"(m.rating IS NOT NULL AND m.rating > 0 AND m.rating {_NUM_OPS[op]} :{pname})"
+        return f"(m.rating IS NOT NULL AND m.rating {_NUM_OPS[op]} :{pname})"
 
     if field == "ext":
         if op == "eq":
@@ -356,38 +365,76 @@ def _compile_rule(rule: Any, idx: int, params: dict[str, Any]) -> str:
         raise ValidationError(f"invalid op '{op}' for ext")
 
     if field == "language":
+        if op == "is_set":
+            return "(b.language IS NOT NULL AND TRIM(b.language) != '')"
+        if op == "is_empty":
+            return "(b.language IS NULL OR TRIM(b.language) = '')"
         s = _parse_nonempty_str(val, "language").lower()
         if op == "eq":
             params[pname] = s
-            return f"LOWER(b.language) = :{pname}"
+            return f"LOWER(COALESCE(b.language, '')) = :{pname}"
+        if op == "neq":
+            params[pname] = s
+            return f"LOWER(COALESCE(b.language, '')) != :{pname}"
         if op == "contains":
             params[pname] = f"%{_like_esc(s)}%"
-            return f"LOWER(b.language) LIKE :{pname} ESCAPE '\\'"
+            return f"LOWER(COALESCE(b.language, '')) LIKE :{pname} ESCAPE '\\'"
+        if op == "not_contains":
+            params[pname] = f"%{_like_esc(s)}%"
+            return f"LOWER(COALESCE(b.language, '')) NOT LIKE :{pname} ESCAPE '\\'"
         raise ValidationError(f"invalid op '{op}' for language")
 
+    if field == "title":
+        if op == "is_empty":
+            return "(b.title IS NULL OR TRIM(b.title) = '')"
+        if op == "is_set":
+            return "(b.title IS NOT NULL AND TRIM(b.title) != '')"
+        s = _parse_nonempty_str(val, "title").lower()
+        if op == "eq":
+            params[pname] = s
+            return f"LOWER(COALESCE(b.title, '')) = :{pname}"
+        if op == "contains":
+            params[pname] = f"%{_like_esc(s)}%"
+            return f"LOWER(COALESCE(b.title, '')) LIKE :{pname} ESCAPE '\\'"
+        if op == "not_contains":
+            params[pname] = f"%{_like_esc(s)}%"
+            return f"LOWER(COALESCE(b.title, '')) NOT LIKE :{pname} ESCAPE '\\'"
+        raise ValidationError(f"invalid op '{op}' for title")
+
     if field == "authors":
-        if op != "contains":
+        if op == "is_set":
+            return "(b.authors IS NOT NULL AND TRIM(b.authors) != '')"
+        if op == "is_empty":
+            return "(b.authors IS NULL OR TRIM(b.authors) = '')"
+        if op not in ("contains", "not_contains"):
             raise ValidationError(f"invalid op '{op}' for authors")
         s = _parse_nonempty_str(val, "authors").lower()
         params[pname] = f"%{_like_esc(s)}%"
-        return f"LOWER(b.authors) LIKE :{pname} ESCAPE '\\'"
+        kw = "LIKE" if op == "contains" else "NOT LIKE"
+        return f"LOWER(COALESCE(b.authors, '')) {kw} :{pname} ESCAPE '\\'"
 
     if field == "categories":
-        if op != "contains":
+        if op == "is_set":
+            return "(b.categories IS NOT NULL AND TRIM(b.categories) != '')"
+        if op == "is_empty":
+            return "(b.categories IS NULL OR TRIM(b.categories) = '')"
+        if op not in ("contains", "not_contains"):
             raise ValidationError(f"invalid op '{op}' for categories")
         s = _parse_nonempty_str(val, "categories").lower()
         params[pname] = f"%{_like_esc(s)}%"
-        return f"LOWER(b.categories) LIKE :{pname} ESCAPE '\\'"
+        kw = "LIKE" if op == "contains" else "NOT LIKE"
+        return f"LOWER(COALESCE(b.categories, '')) {kw} :{pname} ESCAPE '\\'"
 
     if field == "series":
         if op == "is_set":
             return "(b.series IS NOT NULL AND TRIM(b.series) != '')"
         if op == "is_empty":
             return "(b.series IS NULL OR TRIM(b.series) = '')"
-        if op == "contains":
+        if op in ("contains", "not_contains"):
             s = _parse_nonempty_str(val, "series").lower()
             params[pname] = f"%{_like_esc(s)}%"
-            return f"LOWER(COALESCE(b.series, '')) LIKE :{pname} ESCAPE '\\'"
+            kw = "LIKE" if op == "contains" else "NOT LIKE"
+            return f"LOWER(COALESCE(b.series, '')) {kw} :{pname} ESCAPE '\\'"
         raise ValidationError(f"invalid op '{op}' for series")
 
     if field == "year":
@@ -419,11 +466,117 @@ def _compile_rule(rule: Any, idx: int, params: dict[str, Any]) -> str:
         return f"(julianday('now') - julianday({added_expr})) {_NUM_OPS[op]} :{pname}"
 
     if field == "tags":
-        if op != "contains":
-            raise ValidationError(f"invalid op '{op}' for tags")
-        s = _parse_nonempty_str(val, "tags").lower()
-        params[pname] = f"%{_like_esc(s)}%"
-        return f"LOWER(COALESCE(m.tags, '')) LIKE :{pname} ESCAPE '\\'"
+        if op == "is_empty":
+            return "(m.tags IS NULL OR TRIM(m.tags) = '')"
+        if op == "is_set":
+            return "(m.tags IS NOT NULL AND TRIM(m.tags) != '')"
+        if op in ("eq", "neq"):
+            s = _parse_nonempty_str(val, "tags").lower()
+            params[pname] = s
+            exact_sql = (
+                "EXISTS (WITH RECURSIVE _ts(t, r) AS ("
+                "SELECT '', LOWER(COALESCE(m.tags, '')) || ',' "
+                "UNION ALL "
+                "SELECT TRIM(SUBSTR(r, 1, INSTR(r, ',') - 1)), SUBSTR(r, INSTR(r, ',') + 1) "
+                "FROM _ts WHERE r != ''"
+                f") SELECT 1 FROM _ts WHERE t = :{pname})"
+            )
+            return exact_sql if op == "eq" else f"NOT {exact_sql}"
+        if op in ("contains", "not_contains"):
+            s = _parse_nonempty_str(val, "tags").lower()
+            params[pname] = f"%{_like_esc(s)}%"
+            kw = "LIKE" if op == "contains" else "NOT LIKE"
+            return f"LOWER(COALESCE(m.tags, '')) {kw} :{pname} ESCAPE '\\'"
+        raise ValidationError(f"invalid op '{op}' for tags")
+
+    if field == "ownership":
+        if op not in ("eq", "neq"):
+            raise ValidationError(f"invalid op '{op}' for ownership")
+        if not isinstance(val, str) or val.strip().lower() not in ("owned", "shared"):
+            raise ValidationError("ownership value must be 'owned' or 'shared'")
+        is_owned = val.strip().lower() == "owned"
+        want_owned = is_owned if op == "eq" else not is_owned
+        return "ub.user_id IS NOT NULL" if want_owned else "ub.user_id IS NULL"
+
+    if field == "in_collection":
+        if op == "is_set":
+            return (
+                "EXISTS (SELECT 1 FROM collection_books cb "
+                "JOIN collections c ON c.id=cb.collection_id "
+                "WHERE cb.book_id=b.id AND c.user_id=:uid)"
+            )
+        if op == "is_empty":
+            return (
+                "NOT EXISTS (SELECT 1 FROM collection_books cb "
+                "JOIN collections c ON c.id=cb.collection_id "
+                "WHERE cb.book_id=b.id AND c.user_id=:uid)"
+            )
+        if op in ("eq", "neq"):
+            raw_v = str(val).strip() if val is not None else ""
+            if not raw_v:
+                raise ValidationError("collection id or name required for in_collection")
+            if raw_v.isdigit():
+                params[pname] = int(raw_v)
+                match_sql = (
+                    "EXISTS (SELECT 1 FROM collection_books cb "
+                    "JOIN collections c ON c.id=cb.collection_id "
+                    f"WHERE cb.book_id=b.id AND c.id=:{pname} "
+                    "AND (c.user_id=:uid OR EXISTS (SELECT 1 FROM collection_shares cs "
+                    "WHERE cs.collection_id=c.id AND cs.to_user=:uid)))"
+                )
+            else:
+                params[pname] = raw_v.lower()
+                match_sql = (
+                    "EXISTS (SELECT 1 FROM collection_books cb "
+                    "JOIN collections c ON c.id=cb.collection_id "
+                    f"WHERE cb.book_id=b.id AND LOWER(c.name)=:{pname} "
+                    "AND (c.user_id=:uid OR EXISTS (SELECT 1 FROM collection_shares cs "
+                    "WHERE cs.collection_id=c.id AND cs.to_user=:uid)))"
+                )
+            return match_sql if op == "eq" else f"NOT {match_sql}"
+        raise ValidationError(f"invalid op '{op}' for in_collection")
+
+    if field == "has_highlights":
+        exists_sql = "EXISTS (SELECT 1 FROM annotations a WHERE a.user_id=:uid AND a.book_id=b.id)"
+        if op == "is_set":
+            return exists_sql
+        if op == "is_empty":
+            return f"NOT {exists_sql}"
+        if op in ("eq", "neq"):
+            if isinstance(val, bool):
+                want = val
+            elif isinstance(val, str) and val.strip().lower() in ("true", "false", "1", "0", "yes", "no"):
+                want = val.strip().lower() in ("true", "1", "yes")
+            else:
+                raise ValidationError("has_highlights value must be boolean")
+            if op == "neq":
+                want = not want
+            return exists_sql if want else f"NOT {exists_sql}"
+        raise ValidationError(f"invalid op '{op}' for has_highlights")
+
+    if field == "reread_count":
+        if op not in _NUM_OPS:
+            raise ValidationError(f"invalid op '{op}' for reread_count")
+        params[pname] = _parse_int(val, "reread_count", min_v=0, max_v=1000)
+        return f"COALESCE(m.reread_count, 0) {_NUM_OPS[op]} :{pname}"
+
+    if field in ("started_at", "finished_at"):
+        col = f"m.{field}"
+        if op == "is_set":
+            return f"({col} IS NOT NULL AND TRIM({col}) != '')"
+        if op == "is_empty":
+            return f"({col} IS NULL OR TRIM({col}) = '')"
+        if op not in ("gte", "lte", "eq"):
+            raise ValidationError(f"invalid op '{op}' for {field}")
+        s = _parse_nonempty_str(val, field)
+        try:
+            iso = services.validate_iso_date(s)
+        except ValueError as exc:
+            raise ValidationError(str(exc)) from exc
+        if not iso:
+            raise ValidationError(f"valid YYYY-MM-DD date required for {field}")
+        params[pname] = iso
+        return f"({col} IS NOT NULL AND TRIM({col}) != '' AND {col} {_NUM_OPS[op]} :{pname})"
 
     raise ValidationError(f"unsupported rule field '{field}'")
 
@@ -497,30 +650,38 @@ def _validate_shelf_name(raw_name: str) -> str:
     return name
 
 
-def _shelf_row_to_dict(con: sqlite3.Connection, user_id: int, row: sqlite3.Row) -> dict:
+def _shelf_row_to_dict(
+    con: sqlite3.Connection,
+    user_id: int,
+    row: sqlite3.Row,
+    *,
+    include_count: bool = True,
+) -> dict:
     rules = json.loads(row["rules_json"] or "{}")
     if not rules:
         rules = {"match": "all", "rules": []}
-    books = evaluate_smart_shelf(con, user_id, rules, row["sort_by"])
+    book_count: int | None = None
+    if include_count:
+        book_count = len(evaluate_smart_shelf(con, user_id, rules, row["sort_by"]))
     return {
         "id": row["id"],
         "name": row["name"],
         "rules": rules,
         "sort_by": row["sort_by"],
-        "book_count": len(books),
+        "book_count": book_count,
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
     }
 
 
-def list_smart_shelves(user_id: int) -> list[dict]:
-    """List smart shelves owned by `user_id` with current matching book counts."""
+def list_smart_shelves(user_id: int, *, include_counts: bool = False) -> list[dict]:
+    """List smart shelves owned by `user_id`; skip full rule evaluation unless `include_counts` is True."""
     with db.conn() as con:
         rows = con.execute(
             "SELECT * FROM smart_shelves WHERE user_id=? ORDER BY name COLLATE NOCASE",
             (user_id,),
         ).fetchall()
-        return [_shelf_row_to_dict(con, user_id, r) for r in rows]
+        return [_shelf_row_to_dict(con, user_id, r, include_count=include_counts) for r in rows]
 
 
 def preview_smart_shelf(
