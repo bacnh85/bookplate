@@ -188,13 +188,16 @@ class StatsTests(unittest.TestCase):
         with self.assertRaises(errors.ValidationError):
             main.update_my_timezone(main.TimezoneReq(timezone="Mars/Olympus_Mons"), {"id": self.u1})
 
-        # Seed a session right at the start of Pacific/Kiritimati's local "today".
-        # Because Pacific/Kiritimati (UTC+14) is 26h ahead of Etc/GMT+12 (UTC-12),
-        # that instant is always "today" in Kiritimati and strictly before "today" in Etc/GMT+12.
+        # Pick two fixed-offset IANA timezones 2 hours apart that share the same
+        # current local date with >= 1h margin from midnight at every UTC hour.
         now_utc = datetime.now(timezone.utc)
-        tz_east = ZoneInfo("Pacific/Kiritimati")
-        kirit_today = now_utc.astimezone(tz_east).date()
-        ts_east = datetime(kirit_today.year, kirit_today.month, kirit_today.day, 0, 1, tzinfo=tz_east)
+        if 2 <= now_utc.hour < 22:
+            tz_east_name, tz_west_name = "Etc/GMT-1", "Etc/GMT+1"  # UTC+1, UTC-1
+        else:
+            tz_east_name, tz_west_name = "Etc/GMT-6", "Etc/GMT-4"  # UTC+6, UTC+4
+        tz_east = ZoneInfo(tz_east_name)
+        east_today = now_utc.astimezone(tz_east).date()
+        ts_east = datetime(east_today.year, east_today.month, east_today.day, 0, 30, tzinfo=tz_east)
         ts_sql = ts_east.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
         with db.conn() as con:
             con.execute(
@@ -202,16 +205,16 @@ class StatsTests(unittest.TestCase):
                 (self.u1, self.b1, 25, ts_sql),
             )
 
-        out = main.update_my_timezone(main.TimezoneReq(timezone="Pacific/Kiritimati"), {"id": self.u1})
-        self.assertEqual(out, {"ok": True, "timezone": "Pacific/Kiritimati"})
+        out = main.update_my_timezone(main.TimezoneReq(timezone=tz_east_name), {"id": self.u1})
+        self.assertEqual(out, {"ok": True, "timezone": tz_east_name})
         goals_east = reading_activity.get_reading_goals(self.u1)
         stats_east = reading_activity.get_reading_stats(self.u1)
         self.assertEqual(goals_east["minutes_today"], 25)
         self.assertEqual(stats_east["streak_days"], 1)
-        self.assertEqual(stats_east["days"][-1]["date"], kirit_today.isoformat())
+        self.assertEqual(stats_east["days"][-1]["date"], east_today.isoformat())
         self.assertEqual(stats_east["days"][-1]["minutes"], 25.0)
 
-        main.update_my_timezone(main.TimezoneReq(timezone="Etc/GMT+12"), {"id": self.u1})
+        main.update_my_timezone(main.TimezoneReq(timezone=tz_west_name), {"id": self.u1})
         goals_west = reading_activity.get_reading_goals(self.u1)
         stats_west = reading_activity.get_reading_stats(self.u1)
         self.assertEqual(goals_west["minutes_today"], 0)
