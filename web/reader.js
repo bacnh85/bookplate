@@ -333,16 +333,48 @@ document.addEventListener("focusin", (e) => {
 
 /* ---- annotations: highlights, notes, bookmarks ---- */
 const annos = new Map();  // id -> {id, cfi, text, note, color, kind, shared, is_own, username}
-const annosByValue = new Map();  // cfi -> anno (show-annotation only hands us the value)
+const annosByKey = new Map();  // "anno:<id>" -> anno (unique overlay key across Book Club members)
+const annosByValue = new Map();  // cfi -> anno (fallback preferring is_own)
 let includeSharedAnnos = lsGet("reader-anno-shared") === "1";
 if ($("#anno-include-shared")) $("#anno-include-shared").checked = includeSharedAnnos;
 let selTimer = null, selRange = null, selCfi = "", selText = "", selIndex = -1;
 let readerFormat = createNoopFormat({ isPdf: book.ext === "pdf" });
 
+function annoOverlayKey(a) {
+  return a?.id != null ? `anno:${a.id}` : a?.cfi;
+}
+
+function indexAnnotation(a) {
+  annos.set(a.id, a);
+  const k = annoOverlayKey(a);
+  if (k) annosByKey.set(k, a);
+  if (!annosByValue.has(a.cfi) || a.is_own !== false) annosByValue.set(a.cfi, a);
+}
+
+function unindexAnnotation(a) {
+  annos.delete(a.id);
+  const k = annoOverlayKey(a);
+  if (k) annosByKey.delete(k);
+  if (annosByValue.get(a.cfi)?.id === a.id) {
+    annosByValue.delete(a.cfi);
+    for (const other of annos.values()) {
+      if (other.cfi === a.cfi && (!annosByValue.has(a.cfi) || other.is_own !== false)) {
+        annosByValue.set(a.cfi, other);
+      }
+    }
+  }
+}
+
+function lookupAnnotation(keyOrValue) {
+  if (!keyOrValue) return null;
+  return annosByKey.get(keyOrValue) ?? annosByValue.get(keyOrValue) ?? null;
+}
+
 async function loadAnnotations() {
   if (!readerFormat.supportsAnnotations && !readerFormat.supportsBookmarks) return;
   const prev = [...annos.values()];
   annos.clear();
+  annosByKey.clear();
   annosByValue.clear();
   readerFormat.clearAllAnnotations(prev);
   let items = [];
@@ -350,10 +382,11 @@ async function loadAnnotations() {
   try { items = await transport.request(`/api/books/${id}/annotations${qs}`); } catch { return; }
   for (const a of items) {
     if (a.is_own === undefined) a.is_own = true;
-    annos.set(a.id, a);
-    if (!annosByValue.has(a.cfi) || a.is_own) annosByValue.set(a.cfi, a);
+    indexAnnotation(a);
   }
-  await readerFormat.syncAllAnnotations(annos.values());
+  // Draw shared annotations first so own highlights sit on top for hit-testing on identical CFIs
+  const ordered = [...annos.values()].sort((a, b) => Number(a.is_own !== false) - Number(b.is_own !== false));
+  await readerFormat.syncAllAnnotations(ordered);
 }
 
 /* selection popover — coordinate mapping across blob iframes is flaky, so this
@@ -475,7 +508,8 @@ async function saveHighlightWithColor(color, kind = "highlight") {
     method: "POST", json: { cfi: selCfi, text: selText, kind, color },
   }).catch(() => null);
   if (!a) return;
-  annos.set(a.id, a); annosByValue.set(a.cfi, a);
+  a.is_own = true;
+  indexAnnotation(a);
   readerFormat.drawAnnotation(a);
   hideSelPop(); getActiveSelection()?.removeAllRanges?.();
 }
@@ -712,8 +746,8 @@ $("#note-del").onclick = async () => {
   if (!a) return;
   hideNotePop();
   await transport.request(`/api/annotations/${a.id}`, { method: "DELETE" }).catch(() => {});
-  annos.delete(a.id); annosByValue.delete(a.cfi);
-  readerFormat.removeAnnotation(a.cfi);
+  unindexAnnotation(a);
+  readerFormat.removeAnnotation(a);
 };
 $("#note-save").onclick = async () => {
   const note = $("#note-text").value.trim();
@@ -748,7 +782,7 @@ $("#note-save").onclick = async () => {
     if (!a) throw new Error("Empty response");
     hideNotePop();
     a.is_own = true;
-    annos.set(a.id, a); annosByValue.set(a.cfi, a);
+    indexAnnotation(a);
     readerFormat.drawAnnotation(a);
     hideSelPop(); getActiveSelection()?.removeAllRanges?.();
   } catch (err) {
@@ -761,7 +795,7 @@ $("#note-save").onclick = async () => {
 
 /* tap an existing highlight -> open inline note/color/delete popover */
 function onShowAnnotation(e) {
-  const a = annosByValue.get(e.detail.value);
+  const a = lookupAnnotation(e.detail.key ?? e.detail.value);
   if (!a) return;
   openNotePop({ anno: a, color: a.color || "yellow", kind: a.kind || "highlight", note: a.note || "" });
 }
@@ -773,7 +807,7 @@ async function toggleBookmark() {
   const existing = [...annos.values()].find(a => a.is_own !== false && a.kind === "bookmark" && a.cfi === cfi);
   if (existing) {
     transport.request(`/api/annotations/${existing.id}`, { method: "DELETE" }).catch(() => {});
-    annos.delete(existing.id); annosByValue.delete(existing.cfi);
+    unindexAnnotation(existing);
     $("#btn-bookmark").classList.remove("active");
   } else {
     const a = await transport.request(`/api/books/${id}/annotations`, {
@@ -781,7 +815,7 @@ async function toggleBookmark() {
     }).catch(() => null);
     if (!a) return;
     a.is_own = true;
-    annos.set(a.id, a); annosByValue.set(a.cfi, a);
+    indexAnnotation(a);
     $("#btn-bookmark").classList.add("active");
   }
 }
@@ -850,8 +884,8 @@ function renderAnnoList() {
       del.onclick = async (e) => {
         e.stopPropagation();
         await transport.request(`/api/annotations/${a.id}`, { method: "DELETE" }).catch(() => {});
-        annos.delete(a.id); annosByValue.delete(a.cfi);
-        readerFormat.removeAnnotation(a.cfi);
+        unindexAnnotation(a);
+        readerFormat.removeAnnotation(a);
         renderAnnoList(); syncBookmarkBtn();
       };
       row.append(del);
@@ -1464,7 +1498,7 @@ async function openFoliate(file) {
     view,
     Overlayer,
     getAnnotations: () => [...annos.values()],
-    getAnnotationByValue: (v) => annosByValue.get(v),
+    getAnnotationByValue: (v) => lookupAnnotation(v),
     onOpenAnnotation: (a) => openNotePop({
       anno: a,
       color: a.color || "yellow",
@@ -1571,7 +1605,10 @@ async function openFoliate(file) {
   // annotation wiring: draw HOW (colors), re-draw when a section's overlay is
   // (re)created (annotations only render in the open section), tap -> manage
   view.addEventListener("draw-annotation", (e) => readerFormat.handleDrawAnnotationEvent(e.detail));
-  view.addEventListener("create-overlay", () => readerFormat.handleCreateOverlay(annos.values()));
+  view.addEventListener("create-overlay", () => {
+    const ordered = [...annos.values()].sort((a, b) => Number(a.is_own !== false) - Number(b.is_own !== false));
+    readerFormat.handleCreateOverlay(ordered);
+  });
   view.addEventListener("show-annotation", onShowAnnotation);
   view.addEventListener("external-link", (e) => {
     if (!/^https?:\/\//i.test(e.detail?.href_ || "")) e.preventDefault();

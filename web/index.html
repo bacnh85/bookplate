@@ -301,7 +301,7 @@ addEventListener("load", () => setTimeout(() => {
           </div>
           <div class="admin-tabs nb-tabs" role="tablist">
             <button class="btn-ghost nb-tab active" data-nb-tab="highlights" role="tab" aria-selected="true" type="button">Highlights</button>
-            <button class="btn-ghost nb-tab" data-nb-tab="club" role="tab" aria-selected="false" type="button">Book Club</button>
+            <button class="btn-ghost nb-tab" data-nb-tab="club" role="tab" aria-selected="false" type="button" title="Household-wide opt-in annotations shared per book">Book Club</button>
             <button class="btn-ghost nb-tab" data-nb-tab="vocab" role="tab" aria-selected="false" type="button">Vocabulary</button>
             <button class="btn-ghost nb-tab" data-nb-tab="review" role="tab" aria-selected="false" type="button">Daily Review<span id="nb-tab-review-badge" class="nav-badge" hidden></span></button>
           </div>
@@ -314,6 +314,9 @@ addEventListener("load", () => setTimeout(() => {
                   <option value="all">All sources</option>
                   <option value="shelf">On shelf</option>
                   <option value="external">External (unlinked)</option>
+                </select>
+                <select id="nb-hl-member" aria-label="Filter by Book Club member" hidden>
+                  <option value="">All members</option>
                 </select>
                 <select id="nb-hl-color" aria-label="Filter by color">
                   <option value="">Any color</option>
@@ -329,7 +332,7 @@ addEventListener("load", () => setTimeout(() => {
                   <option value="underline">Underlines</option>
                   <option value="bookmark">Bookmarks</option>
                 </select>
-                <label class="nb-fav-filter"><input type="checkbox" id="nb-hl-fav"> Favorites</label>
+                <label class="nb-fav-filter" id="nb-hl-fav-wrap"><input type="checkbox" id="nb-hl-fav"> Favorites</label>
               </span>
               <span class="result-sub" id="nb-hl-count"></span>
             </div>
@@ -457,6 +460,13 @@ addEventListener("load", () => setTimeout(() => {
                 <button class="btn-ghost" id="logout-all-btn" type="button">Sign out everywhere</button>
               </div>
             </form>
+            <div id="my-public-links-sec">
+              <h3>My Public Links</h3>
+              <p class="result-sub">Audit and revoke all active, expired, or orphaned download-only links you created for books and collections.</p>
+              <div class="error-line" id="my-public-links-error" role="alert"></div>
+              <div id="my-public-links-list" class="admin-table"></div>
+              <div class="empty" id="my-public-links-empty" hidden>No public links created yet.</div>
+            </div>
           </section>
 
           <section id="admin-users">
@@ -859,6 +869,7 @@ addEventListener("load", () => setTimeout(() => {
       <div id="sd-facts" class="result-sub"></div>
       <div class="sd-controls">
         <button class="btn-primary" id="sd-read" type="button">Read</button>
+        <button class="btn-ghost" id="sd-export-obsidian" type="button">Export Obsidian notes</button>
         <label class="btn-ghost sd-upload-label" id="sd-replace-wrap" hidden>Replace file<input type="file" id="sd-replace-file" class="visually-hidden" accept=".pdf,.epub,.mobi,.azw,.azw3,.prc,.fb2,.cbz"></label>
         <button class="btn-ghost" id="sd-broadcast" type="button" hidden>Email to all…</button>
         <select id="sd-status" aria-label="Reading status">
@@ -928,7 +939,6 @@ addEventListener("load", () => setTimeout(() => {
       <button class="btn-ghost" id="sd-recover" type="button">Re-fetch cover</button>
       <button class="btn-ghost lock-btn" id="sd-lock-cover" type="button" data-lock-field="cover" aria-pressed="false" title="Lock cover from auto-refresh">🔓 Cover</button>
       <label class="btn-ghost sd-upload-label">Upload cover<input type="file" id="sd-cover-file" class="visually-hidden" accept="image/jpeg,image/png,image/webp,image/gif"></label>
-      <button class="btn-ghost" id="sd-export-obsidian" type="button">Export Obsidian notes</button>
     </div>
     <form id="sd-form" class="sd-form">
       <div class="sd-field">

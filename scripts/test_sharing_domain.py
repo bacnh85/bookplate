@@ -532,6 +532,57 @@ class PublicLinksDomainTests(unittest.TestCase):
             with self.assertRaises(errors.NotFoundError):
                 sharing.resolve_book_in_link(con, cl, other_bid)
 
+    def test_collection_public_link_excludes_non_owned_shared_books(self):
+        from app import sharing
+
+        owned_bid = _mk_book("Alice Owned", self.alice["id"], "8" * 64)
+        bob_bid = _mk_book("Bob Private Shared", self.bob["id"], "9" * 64)
+        sharing.share_book(self.bob["id"], bob_bid, "alice")
+        with db.conn() as con:
+            cid = con.execute(
+                "INSERT INTO collections(user_id, name) VALUES(?,?)",
+                (self.alice["id"], "Mixed Pack"),
+            ).lastrowid
+            con.execute("INSERT INTO collection_books(collection_id, book_id) VALUES(?,?)", (cid, owned_bid))
+            con.execute("INSERT INTO collection_books(collection_id, book_id) VALUES(?,?)", (cid, bob_bid))
+
+        col_link = sharing.create_public_link(
+            self.alice["id"], target_type="collection", target_id=cid
+        )
+        with db.conn() as con:
+            cl = sharing.resolve_public_link(con, col_link["token"])
+            _, cbooks = sharing.target_books_for_link(con, cl)
+            self.assertEqual([b["id"] for b in cbooks], [owned_bid])
+            with self.assertRaises(errors.NotFoundError):
+                sharing.resolve_book_in_link(con, cl, bob_bid)
+            with self.assertRaises(errors.NotFoundError):
+                sharing.consume_public_link_download(con, cl, bob_bid)
+
+    def test_resolve_public_link_rejects_disabled_creator(self):
+        from app import sharing
+
+        bid = _mk_book("Owner Book", self.alice["id"], "a" * 64)
+        with db.conn() as con:
+            cid = con.execute(
+                "INSERT INTO collections(user_id, name) VALUES(?,?)",
+                (self.alice["id"], "Owner Col"),
+            ).lastrowid
+            con.execute("INSERT INTO collection_books(collection_id, book_id) VALUES(?,?)", (cid, bid))
+
+        book_link = sharing.create_public_link(self.alice["id"], target_type="book", target_id=bid)
+        col_link = sharing.create_public_link(self.alice["id"], target_type="collection", target_id=cid)
+
+        with db.conn() as con:
+            con.execute("UPDATE users SET status='disabled' WHERE id=?", (self.alice["id"],))
+            with self.assertRaises(errors.NotFoundError):
+                sharing.resolve_public_link(con, book_link["token"])
+            with self.assertRaises(errors.NotFoundError):
+                sharing.resolve_public_link(con, col_link["token"])
+
+            con.execute("UPDATE users SET status='pending' WHERE id=?", (self.alice["id"],))
+            with self.assertRaises(errors.NotFoundError):
+                sharing.resolve_public_link(con, book_link["token"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

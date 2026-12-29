@@ -377,6 +377,9 @@ def resolve_public_link(con, token: str) -> dict:
     if not row or row["revoked_at"] is not None:
         raise NotFoundError("not found")
     link = dict(row)
+    owner = con.execute("SELECT status FROM users WHERE id=?", (link["user_id"],)).fetchone()
+    if not owner or owner["status"] != "active":
+        raise NotFoundError("not found")
     exp_dt = _parse_utc_ts(link.get("expires_at"))
     if exp_dt is not None and exp_dt <= datetime.now(timezone.utc):
         raise GoneError("share link expired")
@@ -408,12 +411,15 @@ def target_books_for_link(con, link: dict) -> tuple[str, list[dict]]:
     if not col:
         raise NotFoundError("not found")
     rows = con.execute(
-        f"""SELECT b.* FROM books b
-            JOIN collection_books cb ON cb.book_id=b.id
-            WHERE cb.collection_id=?
-              AND b.id IN ({services.visible_book_ids_sql("?")})
-            ORDER BY cb.added_at DESC, b.id DESC""",
-        (link["target_id"], link["user_id"], link["user_id"], link["user_id"]),
+        """SELECT b.* FROM books b
+           JOIN collection_books cb ON cb.book_id=b.id
+           WHERE cb.collection_id=?
+             AND EXISTS (
+               SELECT 1 FROM user_books ub
+               WHERE ub.user_id=? AND ub.book_id=b.id AND ub.deleted_at IS NULL
+             )
+           ORDER BY cb.added_at DESC, b.id DESC""",
+        (link["target_id"], link["user_id"]),
     ).fetchall()
     return col["name"], [dict(r) for r in rows]
 
@@ -427,11 +433,14 @@ def resolve_book_in_link(con, link: dict, book_id: int) -> dict:
             raise NotFoundError("not found")
         return dict(b)
     b = con.execute(
-        f"""SELECT b.* FROM books b
-            JOIN collection_books cb ON cb.book_id=b.id
-            WHERE cb.collection_id=? AND b.id=?
-              AND b.id IN ({services.visible_book_ids_sql("?")})""",
-        (link["target_id"], book_id, link["user_id"], link["user_id"], link["user_id"]),
+        """SELECT b.* FROM books b
+           JOIN collection_books cb ON cb.book_id=b.id
+           WHERE cb.collection_id=? AND b.id=?
+             AND EXISTS (
+               SELECT 1 FROM user_books ub
+               WHERE ub.user_id=? AND ub.book_id=b.id AND ub.deleted_at IS NULL
+             )""",
+        (link["target_id"], book_id, link["user_id"]),
     ).fetchone()
     if not b:
         raise NotFoundError("not found")
