@@ -202,4 +202,209 @@ assert.equal(eoc.childNodes[0].nodeValue, "IGNORED");
 wrapPdfTextSpan(textLayer, 6, 11, () => new MockEl("mark", "bp-pdf-search"));
 assert.equal(textLayer.text(), "Hello world!IGNORED");
 
+// 5. Reflowable TTS (web/foliate-js/tts.js) behavioral tests + view.js scrollToAnchor wrapping
+{
+  const ttsSrc = read("web/foliate-js/tts.js");
+  assert.ok(
+    ttsSrc.includes('mark[name="${CSS.escape(mark)}"]'),
+    "web/foliate-js/tts.js #getMarkElement missing closing bracket in attribute selector",
+  );
+
+  // Stub minimal DOM globals needed to instantiate and exercise TTS in Node
+  const origXMLSerializer = globalThis.XMLSerializer;
+  const origCSS = globalThis.CSS;
+  const origRange = globalThis.Range;
+  const origDocument = globalThis.document;
+  const origNodeFilter = globalThis.NodeFilter;
+  try {
+    globalThis.XMLSerializer = class {
+      serializeToString(d) { return d.__text || ""; }
+    };
+    globalThis.CSS = { escape: (s) => String(s) };
+    globalThis.Range = { END_TO_START: 3, START_TO_START: 0 };
+    globalThis.NodeFilter = { SHOW_TEXT: 4, SHOW_ELEMENT: 1, FILTER_ACCEPT: 1, FILTER_REJECT: 2, FILTER_SKIP: 3 };
+    const makeMockRange = (id = 0, text = "") => ({
+      id,
+      text,
+      commonAncestorContainer: { tagName: "P", lang: "en", parentElement: null, getAttributeNS: () => null },
+      startContainer: { tagName: "P", parentElement: null, getAttributeNS: () => null },
+      endContainer: { tagName: "P", parentElement: null, getAttributeNS: () => null },
+      collapsed: false,
+      setStart(n) {
+        this.id = n.__range?.id ?? this.id;
+        this.text = n.__range?.text ?? this.text;
+        this.commonAncestorContainer = n;
+        this.startContainer = n;
+      },
+      setEndBefore() {},
+      setEndAfter() {},
+      insertNode() {},
+      cloneRange() { return makeMockRange(this.id, this.text); },
+      compareBoundaryPoints(_how, other) { return this.id - other.id; },
+      intersectsNode() { return true; },
+      getClientRects() { return []; },
+      toString() { return this.text; },
+      cloneContents() {
+        return {
+          textContent: this.text,
+          childNodes: [],
+          nodeType: 11,
+          nodeName: "#document-fragment",
+        };
+      },
+    });
+    const fakeBlocks = [
+      makeMockRange(0, "First sentence."),
+      makeMockRange(1, "Second sentence."),
+      makeMockRange(2, "Third sentence."),
+    ];
+    let queriedSelector = "";
+    const fakeNodes = fakeBlocks.map((r) => ({
+      nodeType: 1,
+      tagName: "P",
+      localName: "p",
+      lang: "en",
+      textContent: r.text,
+      __range: r,
+      parentElement: null,
+      childNodes: [],
+      getAttributeNS: () => null,
+    }));
+    const fakeDocWithSelect = {
+      body: {
+        lang: "en",
+        getAttributeNS: () => null,
+        tagName: "BODY",
+        parentElement: null,
+        childNodes: fakeNodes,
+        firstChild: fakeNodes[0],
+        lastChild: fakeNodes[fakeNodes.length - 1],
+      },
+      createRange: () => makeMockRange(0, ""),
+      createTreeWalker() {
+        let i = 0;
+        return {
+          nextNode: () => {
+            if (i < fakeNodes.length) {
+              const n = fakeNodes[i++];
+              this.currentNode = n;
+              return n;
+            }
+            return null;
+          },
+          firstChild: () => null,
+          nextSibling: () => null,
+          parentNode: () => null,
+          currentNode: null,
+        };
+      },
+      querySelector(sel) { queriedSelector = sel; return null; },
+    };
+    const fakeMarkEl = {
+      dataset: {},
+      setAttribute() {},
+      setAttributeNS() {},
+      append() {},
+    };
+    globalThis.document = {
+      createElement: () => ({ ...fakeMarkEl, dataset: {} }),
+      implementation: {
+        createDocument: () => ({
+          documentElement: {
+            replaceWith() {},
+            setAttribute() {},
+            setAttributeNS() {},
+            append() {},
+          },
+          createElementNS: () => ({ ...fakeMarkEl }),
+          importNode: () => ({}),
+          querySelector(sel) { queriedSelector = sel; return null; },
+          __text: "<speak>ok</speak>",
+        }),
+      },
+      createRange: () => makeMockRange(0, ""),
+    };
+
+    const { TTS } = await import("../web/foliate-js/tts.js");
+    const highlighted = [];
+    const fakeWalker = function* (range, makeSeg) {
+      const text = range.text ?? range.textContent ?? "";
+      yield* makeSeg([text], () => range.cloneRange?.() ?? makeMockRange(0, text));
+    };
+    const tts = new TTS(
+      fakeDocWithSelect,
+      fakeWalker,
+      (r) => highlighted.push(r.id),
+      "sentence",
+    );
+    const s0 = tts.start();
+    assert.ok(s0, "tts.start() should return SSML");
+    assert.deepEqual(highlighted, [0], "tts.start() must invoke highlight on first block");
+    assert.equal(tts.currentRange?.id, 0);
+
+    // next(false) during active playback must highlight
+    const s1 = tts.next(false);
+    assert.ok(s1);
+    assert.deepEqual(highlighted, [0, 1], "tts.next(false) must invoke highlight during active playback");
+    assert.equal(tts.currentRange?.id, 1);
+
+    // next(false, false) for lookahead prefetch must NOT move highlight prematurely
+    const s2 = tts.next(false, false);
+    assert.ok(s2);
+    assert.deepEqual(highlighted, [0, 1], "tts.next(false, false) must NOT highlight prefetched item");
+    assert.equal(tts.currentRange?.id, 2);
+
+    // from(range) starts at the matching block and highlights it
+    highlighted.length = 0;
+    const sf = tts.from(makeMockRange(1, "Second sentence."));
+    assert.ok(sf);
+    assert.deepEqual(highlighted, [1], "tts.from(range) must highlight starting block/mark");
+    assert.equal(queriedSelector, 'mark[name="0"]', "from() must query mark with valid CSS attribute selector");
+
+    // from(outOfRange) must return undefined cleanly instead of throwing
+    assert.equal(tts.from(makeMockRange(99, "Past end")), undefined);
+    assert.equal(tts.currentRange, null);
+  } finally {
+    globalThis.XMLSerializer = origXMLSerializer;
+    globalThis.CSS = origCSS;
+    globalThis.Range = origRange;
+    globalThis.document = origDocument;
+    globalThis.NodeFilter = origNodeFilter;
+  }
+
+  // view.js must always call scrollToAnchor(range, true) even when custom highlight is passed
+  const viewJs = read("web/foliate-js/view.js");
+  assert.ok(
+    viewJs.includes("scrollToAnchor(range, true)") && viewJs.includes("const onHighlight ="),
+    "web/foliate-js/view.js initTTS must wrap custom highlight with scrollToAnchor(range, true)",
+  );
+}
+
+// 6. FixedLayout scrolled flow for PDFs
+{
+  assert.ok(
+    fxlJs.includes("'flow'") && fxlJs.includes("case 'flow':"),
+    "web/foliate-js/fixed-layout.js must observe and handle flow attribute",
+  );
+  assert.ok(
+    fxlJs.includes("scrolled"),
+    "web/foliate-js/fixed-layout.js must implement scrolled flow mode",
+  );
+}
+
+// 7. Ticket 05 reader.html & reader.js wiring checks
+{
+  assert.ok(readerHtml.includes('id="translate-vocab-word"'), "reader.html missing #translate-vocab-word editable input");
+  assert.ok(readerHtml.includes('class="reflow-only"'), "reader.html missing .reflow-only markers for PDF type-panel");
+  assert.ok(readerJs.includes("supportsBookmarks"), "reader.js missing CBZ supportsBookmarks handling");
+  assert.ok(readerJs.includes("parseCbzPageIndex"), "reader.js missing parseCbzPageIndex import/usage");
+  assert.ok(readerJs.includes("getPageText"), "reader.js missing PDF TTS getPageText integration");
+  assert.ok(readerJs.includes("NEURAL_LOOKAHEAD"), "reader.js missing Neural TTS lookahead prefetch");
+  assert.ok(readerJs.includes("tts.from("), "reader.js missing tts.from(view.lastLocation.range)");
+  assert.ok(readerJs.includes("translate-vocab-word"), "reader.js missing #translate-vocab-word wiring");
+  assert.ok(readerJs.includes("\\p{L}"), "reader.js #sel-define must use Unicode-aware letter matching");
+  assert.ok(!readerJs.includes("if (!lastDefine || !lastDefine.definition) return;"),
+    "reader.js #dict-save-vocab must allow saving without a dictionary definition");
+}
+
 console.log("test_reader_tools_ui.mjs: ok");

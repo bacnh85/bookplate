@@ -361,6 +361,51 @@ class ReaderToolsTests(unittest.TestCase):
             [],
         )
 
+    def test_define_word_non_ascii_and_validation(self):
+        # Non-ASCII words (Vietnamese, accented European, CJK, Cyrillic) return 200 gracefully
+        for raw_word, expected in [
+            ("Việt", "việt"),
+            ("«café»", "café"),
+            ("日本語。", "日本語"),
+            ("привет!", "привет"),
+            ("naïve", "naïve"),
+            ("từ", "từ"),
+        ]:
+            with patch.object(main, "fetch_bytes") as mock_fetch:
+                r = self.client.get(f"/api/define?word={raw_word}", headers=self.u1_hdr)
+                self.assertEqual(r.status_code, 200, f"failed for {raw_word!r}: {r.text}")
+                self.assertEqual(r.json(), {"word": expected, "meanings": []})
+                mock_fetch.assert_not_called()
+
+        # Punctuation-only, empty, control chars, or >64 chars still return 400
+        for bad in ("123!", "---", "   ", "abc\x00def", "a" * 65):
+            r = self.client.get("/api/define", params={"word": bad}, headers=self.u1_hdr)
+            self.assertEqual(r.status_code, 400, f"expected 400 for {bad!r}, got {r.status_code}")
+
+        # ASCII English word still hits upstream dictionary proxy
+        fake_dict = json.dumps([{"meanings": [{"partOfSpeech": "noun", "definitions": [{"definition": "A bound set of pages."}]}]}]).encode()
+        with patch.object(main, "fetch_bytes", return_value=fake_dict) as mock_fetch:
+            r = self.client.get("/api/define?word=%22Book,%22", headers=self.u1_hdr)
+            self.assertEqual(r.status_code, 200)
+            self.assertEqual(r.json()["word"], "book")
+            self.assertEqual(r.json()["meanings"], [{"part": "noun", "definition": "A bound set of pages."}])
+            mock_fetch.assert_called_once()
+
+    def test_tts_rate_limit_allows_fast_playback_burst(self):
+        settings.set("tts.enabled", "1")
+        settings.set("tts.base_url", self.stub.url)
+        settings.set("tts.api_key", "sk-tts-burst")
+        # Clear any prior rate limit buckets for this user
+        auth.reset_rate_limit("tts", str(self.u1_id)) if hasattr(auth, "reset_rate_limit") else None
+        # 80 rapid requests (fast 2x playback + lookahead prefetch) must not trip HTTP 429
+        for i in range(80):
+            r = self.client.post(
+                "/api/tts",
+                headers=self.u1_hdr,
+                json={"text": f"Sentence {i}.", "speed": 2.0},
+            )
+            self.assertEqual(r.status_code, 200, f"request {i} tripped {r.status_code}: {r.text}")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
