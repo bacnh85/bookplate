@@ -78,9 +78,10 @@ def _mk_book(
     cover_bytes: bytes | None = None,
     cover_ext: str | None = None,
     work_group_id: str | None = None,
+    sha: str | None = None,
 ) -> tuple[int, str]:
     payload = data if data is not None else f"body-{title}-{owner_id}-{os.urandom(4).hex()}".encode()
-    sha = f"sha-{os.urandom(8).hex()}"
+    sha = sha or f"sha-{os.urandom(8).hex()}"
     p = storage.book_path(sha, ext)
     p.write_bytes(payload)
     c_mtime = None
@@ -627,7 +628,7 @@ class LibraryShelfTests(unittest.TestCase):
         self.assertEqual(vocab_restored[0]["book_id"], b1)
         self.assertFalse(vocab_restored[0]["is_external"])
 
-        # Permanent purge DOES prune collection_books
+        # Permanent purge DOES prune collection_books AND outbound direct shares
         library.remove_book(alice["id"], b1, trash=True)
         library.purge_from_trash(alice["id"], b1)
         with db.conn() as con:
@@ -637,6 +638,65 @@ class LibraryShelfTests(unittest.TestCase):
                     (col["id"], b1),
                 ).fetchone()
             )
+            self.assertIsNone(
+                con.execute(
+                    "SELECT 1 FROM shares WHERE book_id=? AND from_user=?",
+                    (b1, alice["id"]),
+                ).fetchone()
+            )
+        with self.assertRaises(errors.NotFoundError):
+            library.get_book(bob["id"], b1)
+
+    def test_hard_delete_and_trash_purge_revoke_outbound_shares_and_prevent_reupload_resurrection(self):
+        from app import sharing
+        from app.storage import book_path
+
+        alice = _mk_user(f"share-del-alice-{os.urandom(3).hex()}")
+        bob = _mk_user(f"share-del-bob-{os.urandom(3).hex()}")
+        carol = _mk_user(f"share-del-carol-{os.urandom(3).hex()}")
+
+        # 1. Direct hard delete revokes outbound share, cleans unreferenced book + files,
+        #    and re-inserting the same sha256 does not resurrect the old share.
+        b_hard, sha_hard = _mk_book(alice["id"], title="Hard Deleted Shared Book")
+        sharing.share_book(alice["id"], b_hard, bob["username"])
+        self.assertEqual(library.get_book(bob["id"], b_hard)["id"], b_hard)
+
+        library.remove_book(alice["id"], b_hard, trash=False)
+        with self.assertRaises(errors.NotFoundError):
+            library.get_book(bob["id"], b_hard)
+        with db.conn() as con:
+            self.assertIsNone(con.execute("SELECT 1 FROM shares WHERE book_id=?", (b_hard,)).fetchone())
+            self.assertIsNone(con.execute("SELECT 1 FROM books WHERE id=?", (b_hard,)).fetchone())
+        self.assertFalse(book_path(sha_hard, "epub", mkdir=False).exists())
+
+        # Re-upload with identical sha256 must NOT be visible to Bob.
+        b_reup, _ = _mk_book(alice["id"], title="Reuploaded Copy", sha=sha_hard)
+        with self.assertRaises(errors.NotFoundError):
+            library.get_book(bob["id"], b_reup)
+
+        # 2. Empty Trash revokes outbound shares for trashed books while keeping active books' shares.
+        b_trashed, _ = _mk_book(alice["id"], title="Trashed Shared Book")
+        b_active, _ = _mk_book(alice["id"], title="Active Shared Book")
+        sharing.share_book(alice["id"], b_trashed, bob["username"])
+        sharing.share_book(alice["id"], b_active, bob["username"])
+        library.remove_book(alice["id"], b_trashed, trash=True)
+        res = library.empty_trash(alice["id"])
+        self.assertEqual(res["purged"], 1)
+        with self.assertRaises(errors.NotFoundError):
+            library.get_book(bob["id"], b_trashed)
+        self.assertEqual(library.get_book(bob["id"], b_active)["id"], b_active)
+
+        # 3. Multiple owners: Alice deleting her copy does not revoke Carol's copy or Carol's share.
+        b_multi, _ = _mk_book(alice["id"], title="Multi Owner Shared Book")
+        with db.conn() as con:
+            con.execute(
+                "INSERT INTO user_books(user_id, book_id) VALUES(?,?)",
+                (carol["id"], b_multi),
+            )
+        sharing.share_book(carol["id"], b_multi, bob["username"])
+        library.remove_book(alice["id"], b_multi, trash=False)
+        self.assertEqual(library.get_book(carol["id"], b_multi)["id"], b_multi)
+        self.assertEqual(library.get_book(bob["id"], b_multi)["id"], b_multi)
 
     def test_purge_sole_owned_book_demotes_annotations_to_external_clippings(self):
         from app import notebook
