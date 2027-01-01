@@ -402,6 +402,7 @@ def purge_from_trash(user_id: int, book_id: int) -> dict:
         if not row:
             raise NotFoundError("not found in trash")
         con.execute("DELETE FROM user_books WHERE user_id=? AND book_id=?", (user_id, book_id))
+        con.execute("DELETE FROM shares WHERE from_user=? AND book_id=?", (user_id, book_id))
         services.prune_book_collection_memberships(con, book_id, user_id)
         unlink_targets = services.cleanup_unreferenced_books(con, [book_id])
     for p in unlink_targets:
@@ -424,6 +425,7 @@ def empty_trash(user_id: int) -> dict:
             bid = row["id"]
             trashed_ids.append(bid)
             con.execute("DELETE FROM user_books WHERE user_id=? AND book_id=?", (user_id, bid))
+            con.execute("DELETE FROM shares WHERE from_user=? AND book_id=?", (user_id, bid))
             services.prune_book_collection_memberships(con, bid, user_id)
             purged += 1
         unlink_targets = services.cleanup_unreferenced_books(con, trashed_ids)

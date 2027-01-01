@@ -402,6 +402,7 @@ def soft_or_hard_remove_book(con, book_id: int, user_id: int, *, trash: bool = F
             )
             return []
     con.execute("DELETE FROM user_books WHERE user_id=? AND book_id=?", (user_id, book_id))
+    con.execute("DELETE FROM shares WHERE from_user=? AND book_id=?", (user_id, book_id))
     con.execute("DELETE FROM shares WHERE to_user=? AND book_id=?", (user_id, book_id))
     prune_book_collection_memberships(con, book_id, user_id)
     return cleanup_unreferenced_books(con, [book_id])
